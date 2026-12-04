@@ -1,0 +1,19 @@
+# Example key database for bluestation-subscriber-service, referenced by `keys` in the main config.
+#
+# Base stations retrieve these CCKs with the GetCcks query. This requires the
+# CckQuery authorization in the service config, which is granted by default unless
+# `authorizations` is set to a list that omits it, e.g.:
+#   authorizations = ["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"]
+# and the CckQuery usage in the base station's [[netcom]] section.
+
+# CCK valid from the start
+[[cck]]
+cck_id = 1237                       # CCK identifier, 0..=65535
+key = "0123456789ABCDEF0123"        # 80-bit key, 20 hex digits
+
+# CCK valid from the given TDMA time
+# (h: hyperframe, m: multiframe 1-60, f: frame 1-18, t: timeslot 1-4)
+[[cck]]
+cck_id = 1238
+key = "00112233445566778899"
+valid_from = { h = 1000, m = 1, f = 1, t = 1 }

@@ -1,0 +1,51 @@
+# Example configuration for bluestation-network-core
+#
+# Run with:
+#   bluestation-network-core network-core.toml
+#
+# Base stations connect with their regular [brew] section, pointed at this core:
+#
+#   [brew]
+#   host = "core.example.org"
+#   port = 9005
+#   tls = false                 # true requires `cert`/`key` below, see TLS note
+#   username = "site-a"         # a string without ':', matching a [[client]] username
+#   password = "secret"
+#   # use_digest_auth = false   # the default; the core only supports HTTP Basic auth
+#
+# The core then routes group calls, individual calls and SDS between all connected base
+# stations. Base station settings such as whitelisted_ssis, feature_sds_enabled and
+# local_ssi_ranges still decide what each base station sends to the core.
+
+# File references resolve relative to this configuration file; absolute paths are preserved.
+# Base stations allowed to connect, see authorized-clients.toml.
+authorized_clients_file = "./authorized-clients.toml"
+
+# OPTIONAL: a separate file with [[netcom]] sections (the format below), appended to those
+# in this file. infra_helper keeps the generated connections there.
+# remote_servers_file = "./remote-servers.toml"
+
+# Address to accept base-station connections on.
+listen = "127.0.0.1:9005"
+
+# OPTIONAL: TLS. Both must be set together. Base stations can set [brew] ca_cert
+# to the private CA certificate in PEM format, or trust it through the system store.
+# cert = "./core-cert.pem"
+# key = "./core-key.pem"
+
+# OPTIONAL: timers, in seconds (defaults shown).
+# [timers]
+# idle_timeout_secs = 45      # drop a base station that sends nothing (it pings every 10 s)
+# group_tx_timeout_secs = 10  # end a group transmission whose talker sends nothing
+# setup_timeout_secs = 60     # release an individual call not connected in time
+# sds_timeout_secs = 30       # fail SDS whose payload or delivery report does not arrive in time
+
+# OPTIONAL: netcom endpoints this core connects to, in the same format as a base station's
+# [[netcom]] sections. A control service granted "Telemetry" can query this core's
+# capabilities and subscribe to its SystemState telemetry. A core modified to answer
+# custom requests also accepts "CustomRequest".
+# [[netcom]]
+# host = "localhost"
+# port = 9001
+# use_tls = false
+# authorizations = ["Telemetry"]

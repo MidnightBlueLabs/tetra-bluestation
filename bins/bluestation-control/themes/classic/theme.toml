@@ -1,0 +1,7 @@
+name = "classic"
+title = "Classic"
+description = "The original BlueStation dashboard look: blue top bar, system fonts."
+version = "1.0.0"
+author = "BlueStation"
+color_scheme = "light"
+stylesheets = ["theme.css"]

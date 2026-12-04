@@ -7,7 +7,7 @@ use tetra_core::{expect_value, let_field};
 /// Clause 21.2.2.4 BL-UDATA
 #[derive(Debug, Clone)]
 pub struct BlUdata {
-    // 1
+    /// 1 bit
     pub has_fcs: bool,
 }
 

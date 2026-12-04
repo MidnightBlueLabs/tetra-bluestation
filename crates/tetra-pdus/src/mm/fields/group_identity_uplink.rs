@@ -7,17 +7,17 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 pub struct GroupIdentityUplink {
     // 1
     // pub attach_detach_type_identifier: bool,
-    // 3 opt
+    /// 3 bit, optional
     pub class_of_usage: Option<u8>,
-    // 2 opt
+    /// 2 bit, optional
     pub group_identity_detachment_uplink: Option<u8>,
     // 2
     // pub group_identity_address_type: u8,
-    // 24 opt
+    /// 24 bit, optional
     pub gssi: Option<u32>,
-    // 24 opt
+    /// 24 bit, optional
     pub address_extension: Option<u32>,
-    // 24 opt
+    /// 24 bit, optional
     pub vgssi: Option<u32>,
 }
 

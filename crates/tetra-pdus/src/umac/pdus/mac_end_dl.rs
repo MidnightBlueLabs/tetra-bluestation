@@ -1,27 +1,28 @@
 use core::fmt;
 
-use tetra_core::BitBuffer;
 use tetra_core::pdu_parse_error::PduParseErr;
+use tetra_core::{BitBuffer, expect_pdu_type};
 
+use crate::umac::enums::mac_pdu_type::MacPduType;
 use crate::umac::fields::basic_slotgrant::BasicSlotgrant;
 use crate::umac::fields::channel_allocation::ChanAllocElement;
 
 /// Clause 21.4.3.3 MAC-END (downlink)
 #[derive(Debug, Clone)]
 pub struct MacEndDl {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 1
+    /// 1 bit
     pub pos_of_grant: u8,
-    /// 6 bits, depending on modulation some interesting length calculation may need to be applied
+    /// 6 bit, depending on modulation some interesting length calculation may need to be applied
     pub length_ind: u8,
     // 1
     // pub slot_granting_flag: bool,
-    // 8 opt
+    /// 8 bit, optional
     pub slot_granting_element: Option<BasicSlotgrant>,
     // 1
     // pub chan_alloc_flag: bool,
-    // 999 opt
+    /// To be implemented
     pub chan_alloc_element: Option<ChanAllocElement>,
 }
 
@@ -36,7 +37,9 @@ impl MacEndDl {
         };
 
         // required constant mac_pdu_type
-        assert!(buf.read_field(2, "mac_pdu_type")? == 1);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::MacFragMacEnd)?;
+
         // required constant pdu_subtype
         assert!(buf.read_field(1, "pdu_subtype")? == 1);
         s.fill_bits = buf.read_field(1, "fill_bits")? != 0;
@@ -57,16 +60,17 @@ impl MacEndDl {
         Ok(s)
     }
 
+    /// Header length in bits with the given optional elements.
     pub fn compute_hdr_len(slot_grant: Option<BasicSlotgrant>, chan_alloc: Option<ChanAllocElement>) -> usize {
-            2 + // MAC PDU type
-            1 + // MAC PDU subtype
-            1 + // Fill bit indication
-            1 + // Position of grant
-            6 + // Length indication
-            1 + // Slot granting flag
-            (if slot_grant.is_some() { 8 } else { 0 }) + // Slot granting element TODO: Confirm length? 6?
-            1 + // Channel allocation flag
-            (if chan_alloc.is_some() { chan_alloc.unwrap().compute_len() } else { 0 }) // Channel allocation element
+        2 + // MAC PDU type
+        1 + // MAC PDU subtype
+        1 + // Fill bit indication
+        1 + // Position of grant
+        6 + // Length indication
+        1 + // Slot granting flag
+        (if slot_grant.is_some() { 8 } else { 0 }) + // Slot granting element TODO: Confirm length? 6?
+        1 + // Channel allocation flag
+        (if chan_alloc.is_some() { chan_alloc.unwrap().compute_len() } else { 0 }) // Channel allocation element
     }
 
     pub fn to_bitbuf(&self, buf: &mut BitBuffer) {

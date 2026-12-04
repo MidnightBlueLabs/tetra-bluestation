@@ -11,37 +11,37 @@ use crate::umac::fields::ts_common_frames::TsCommonFrames;
 /// Clause 21.4.4.1 SYSINFO
 #[derive(Debug, Clone)]
 pub struct MacSysinfo {
-    // 12
+    /// 12 bit
     pub main_carrier: u16,
-    // 4
+    /// 4 bit
     pub freq_band: u8,
-    // 2
+    /// 2 bit
     pub freq_offset_index: u8,
-    // 3
+    /// 3 bit
     pub duplex_spacing: u8,
-    // 1
+    /// 1 bit
     pub reverse_operation: bool,
-    // 2 Number of common secondary control channels on CA main carrier
+    /// 2 bit, Number of common secondary control channels on CA main carrier
     pub num_of_csch: u8,
-    // 3
+    /// 3 bit
     pub ms_txpwr_max_cell: u8,
-    // 4
+    /// 4 bit
     pub rxlev_access_min: u8,
-    // 4
+    /// 4 bit
     pub access_parameter: u8,
-    // 4
+    /// 4 bit
     pub radio_dl_timeout: u8,
     // 1, if false, has hyperframe number
     // pub has_cck_field: bool,
-    // 16 opt
+    /// 16 bit, optional
     pub cck_id: Option<u16>,
-    // 16 opt
+    /// 16 bit, optional
     pub hyperframe_number: Option<u16>,
-    // 2
+    /// 2 bit
     pub option_field: SysinfoOptFieldFlag,
-    // 20 opt
+    /// 20 bit, optional
     pub ts_common_frames: Option<TsCommonFrames>,
-    // 20 opt
+    /// 20 bit, optional
     pub default_access_code: Option<SysinfoDefaultDefForAccessCodeA>,
     pub ext_services: Option<SysinfoExtendedServices>,
 }
@@ -143,10 +143,12 @@ impl MacSysinfo {
         if let Some(cck_id) = self.cck_id {
             buf.write_bits(1, 1);
             buf.write_bits(cck_id as u64, 16);
-        } else {
+        } else if let Some(hf) = self.hyperframe_number {
             buf.write_bits(0, 1);
-            buf.write_bits(self.hyperframe_number.unwrap() as u64, 16);
-        }
+            buf.write_bits(hf as u64, 16);
+        } else {
+            unreachable!("check already performed");
+        };
 
         // Write option field
         buf.write_bits(self.option_field as u64, 2);

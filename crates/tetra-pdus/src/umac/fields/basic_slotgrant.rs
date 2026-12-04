@@ -7,9 +7,9 @@ use crate::umac::enums::{basic_slotgrant_cap_alloc::BasicSlotgrantCapAlloc, basi
 /// 21.5.6 Basic slot granting
 #[derive(Debug, Clone)]
 pub struct BasicSlotgrant {
-    // 4
+    /// 4 bit
     pub capacity_allocation: BasicSlotgrantCapAlloc,
-    // 4
+    /// 4 bit
     pub granting_delay: BasicSlotgrantGrantingDelay,
 }
 

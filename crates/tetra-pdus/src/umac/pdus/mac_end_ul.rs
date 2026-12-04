@@ -1,27 +1,29 @@
 use core::fmt;
 
 use tetra_core::pdu_parse_error::PduParseErr;
-use tetra_core::{BitBuffer, expect_failed, expect_value};
+use tetra_core::{BitBuffer, expect_failed, expect_pdu_type, expect_value};
 
+use crate::umac::enums::mac_pdu_type::MacPduType;
 use crate::umac::enums::reservation_requirement::ReservationRequirement;
 
 /// Clause 21.4.2.5 MAC-END (uplink)
 #[derive(Debug, Clone)]
 pub struct MacEndUl {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 6
-    // If 2-bits length_ind_cap_req < 0b11, field holds 6-bit length indication
+    /// 6 bit, shared with reservation_req: 0b000001 to 0b101110 is a length indication,
+    /// 0b11xxxx a reservation requirement, 0b000000 and 0b101111 are reserved
     pub length_ind: Option<u8>,
-    // If 2-bits length_ind_cap_req == 0b11, then reservation_req field holds 4  data bits
+    /// 4 bit, the xxxx of 0b11xxxx in the shared 6-bit field
     pub reservation_req: Option<ReservationRequirement>,
 }
 
 impl MacEndUl {
     pub fn from_bitbuf(buf: &mut BitBuffer) -> Result<Self, PduParseErr> {
         // required constant mac_pdu_type
-        let mac_pdu_type = buf.read_field(2, "mac_pdu_type")?;
-        assert!(mac_pdu_type == 1);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::MacFragMacEnd)?;
+
         // required constant pdu_subtype
         let pdu_subtype = buf.read_field(1, "pdu_subtype")?;
         assert!(pdu_subtype == 1);
@@ -33,11 +35,11 @@ impl MacEndUl {
         } else if length_ind_cap_req < 0b101111 {
             // Length indication
             (Some(length_ind_cap_req as u8), None)
-        } else if length_ind_cap_req < 0x110000 {
+        } else if length_ind_cap_req < 0b110000 {
             // reserved value, return error
             return expect_failed!(length_ind_cap_req, "length_ind_cap_req reserved value");
         } else {
-            // 0x110000 or higher, cap req
+            // 0b110000 or higher, cap req
             let val = length_ind_cap_req & 0b001111;
             let res_req = ReservationRequirement::try_from(val).map_err(|_| PduParseErr::InvalidValue {
                 field: "reservation_req",
@@ -87,5 +89,19 @@ impl fmt::Display for MacEndUl {
             write!(f, "  reservation_req: {}", reservation_req)?;
         }
         write!(f, "}}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_reservation_requirement() {
+        // MAC PDU type 01, subtype 1, no fill bits, 0b11 + Req2Slots
+        let mut buffer = BitBuffer::from_bitstr("0110110010");
+        let pdu = MacEndUl::from_bitbuf(&mut buffer).unwrap();
+        assert_eq!(pdu.length_ind, None);
+        assert_eq!(pdu.reservation_req, Some(ReservationRequirement::Req2Slots));
     }
 }

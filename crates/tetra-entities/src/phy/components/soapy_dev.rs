@@ -2,7 +2,8 @@
 //! between SDR device and modulator/demodulator code.
 
 use rustfft;
-use tetra_config::bluestation::SharedConfig;
+use std::sync::atomic::AtomicBool;
+use tetra_config::bluestation_bs::{SharedConfig, StackMode};
 
 use tetra_pdus::phy::traits::rxtx_dev::RxSlotBits;
 use tetra_pdus::phy::traits::rxtx_dev::RxTxDev;
@@ -15,6 +16,7 @@ use super::demodulator;
 use super::dsp_types::*;
 use super::fcfb;
 use super::modulator;
+use super::rx_buffer::{RxBlockBuffer, check_running};
 use super::soapyio;
 
 pub struct SdrConfig<'a> {
@@ -49,7 +51,6 @@ impl RxTxDevSoapySdr {
     pub fn new(cfg: &SharedConfig) -> Self {
         let mut fft_planner = rustfft::FftPlanner::new();
 
-        // TODO FIXME currently no MS and MON support in the below statement; need to fix
         let config_guard = cfg.config();
         let soapy_cfg = config_guard
             .as_ref()
@@ -72,10 +73,21 @@ impl RxTxDevSoapySdr {
             ul_corrected / 1e6
         );
 
-        let phy_config = soapy_dev::PhyConfig {
-            bs_dl_frequencies: &[dl_corrected],
-            bs_ul_frequencies: &[ul_corrected],
-            ..Default::default()
+        // Monitor mode demodulates the downlink and uplink of the carrier as one pair.
+        let monitor_pair = (dl_corrected, Some(ul_corrected));
+
+        let phy_config = match config_guard.stack_mode {
+            // Monitor mode captures the downlink and uplink of the carrier from one wideband RX,
+            // demodulating both. It never transmits, so no BS downlink frequencies are configured.
+            StackMode::Mon => soapy_dev::PhyConfig {
+                monitor_frequencies: std::slice::from_ref(&monitor_pair),
+                ..Default::default()
+            },
+            _ => soapy_dev::PhyConfig {
+                bs_dl_frequencies: std::slice::from_ref(&dl_corrected),
+                bs_ul_frequencies: std::slice::from_ref(&ul_corrected),
+                ..Default::default()
+            },
         };
 
         let mut sdr = soapyio::SoapyIo::new(cfg).unwrap();
@@ -100,9 +112,9 @@ impl RxTxDevSoapySdr {
     /// Process a block of received signal.
     /// Return true if processing can be continued,
     /// false if a slot has been demodulated and rxtx_timeslot should return.
-    fn process_rx_block(&mut self) -> Result<bool, RxTxDevError> {
+    fn process_rx_block(&mut self, running: Option<&AtomicBool>) -> Result<bool, RxTxDevError> {
         if let Some(rx_dsp) = &mut self.rx_dsp {
-            rx_dsp.process_block(&mut self.sdr)
+            rx_dsp.process_block(|buffer| self.sdr.receive(buffer), running)
         } else {
             Ok(false)
         }
@@ -115,7 +127,11 @@ impl RxTxDevSoapySdr {
     fn process_tx_block(&mut self, tx_slot: &[TxSlotBits]) -> Result<bool, RxTxDevError> {
         if let Some(tx_dsp) = &mut self.tx_dsp {
             if self.sdr.tx_possible() {
-                tx_dsp.process_block(&mut self.sdr, self.rx_dsp.as_ref().map(|rx_dsp| rx_dsp.rx_block_count), tx_slot)
+                tx_dsp.process_block(
+                    &mut self.sdr,
+                    self.rx_dsp.as_ref().map(|rx_dsp| rx_dsp.rx_buffer.block_count),
+                    tx_slot,
+                )
             } else {
                 Ok(false)
             }
@@ -131,12 +147,26 @@ impl RxTxDev for RxTxDevSoapySdr {
         tx_slot: &[TxSlotBits],
         // TODO multiple demodulators
     ) -> Result<Vec<Option<RxSlotBits<'a>>>, RxTxDevError> {
-        // First generate as much TX signal as possible at the moment.
-        while self.process_tx_block(tx_slot)? {}
+        self.rxtx_timeslot_interruptible(tx_slot, None)
+    }
 
-        while self.process_rx_block()? {
+    fn rxtx_timeslot_interruptible(
+        &mut self,
+        tx_slot: &[TxSlotBits],
+        running: Option<&AtomicBool>,
+    ) -> Result<Vec<Option<RxSlotBits<'_>>>, RxTxDevError> {
+        check_running(running)?;
+        // First generate as much TX signal as possible at the moment.
+        while self.process_tx_block(tx_slot)? {
+            check_running(running)?;
+        }
+
+        while self.process_rx_block(running)? {
+            check_running(running)?;
             // Continue producing TX signal if possible.
-            while self.process_tx_block(tx_slot)? {}
+            while self.process_tx_block(tx_slot)? {
+                check_running(running)?;
+            }
         }
 
         if let Some(rx_dsp) = &mut self.rx_dsp {
@@ -150,11 +180,7 @@ impl RxTxDev for RxTxDevSoapySdr {
 struct RxDsp {
     rx_fcfb: fcfb::AnalysisInputProcessor,
 
-    rx_block_size: fcfb::InputBlockSize,
-    rx_buffer: Vec<ComplexSample>,
-    /// How much of rx_buffer has been filled
-    rx_buffer_i: usize,
-    rx_block_count: fcfb::BlockCount,
+    rx_buffer: RxBlockBuffer,
 
     monitors: Vec<MonitorDlUlPair>,
     ul_demodulators: Vec<DemodulatorChannel>,
@@ -173,15 +199,16 @@ impl RxDsp {
             overlap: fcfb::Overlap::O1_4,
         };
 
+        Self::with_params(fft_planner, rx_fcfb_params, phy_config)
+    }
+
+    fn with_params(fft_planner: &mut FftPlanner, rx_fcfb_params: fcfb::AnalysisInputParameters, phy_config: &PhyConfig) -> Self {
         let fcfb = fcfb::AnalysisInputProcessor::new(fft_planner, rx_fcfb_params);
         let rx_block_size = fcfb.input_block_size();
 
         Self {
-            rx_block_size,
-            rx_buffer: vec![num::zero(); rx_block_size.overlap + rx_block_size.new],
-            rx_buffer_i: 0,
+            rx_buffer: RxBlockBuffer::new(rx_block_size),
             rx_fcfb: fcfb,
-            rx_block_count: 0,
 
             monitors: phy_config
                 .monitor_frequencies
@@ -202,86 +229,46 @@ impl RxDsp {
         }
     }
 
-    fn process_block(&mut self, sdr: &mut soapyio::SoapyIo) -> Result<bool, RxTxDevError> {
-        self.receive_block(sdr)?;
+    fn process_block(
+        &mut self,
+        read: impl FnMut(&mut [ComplexSample]) -> Result<soapyio::RxRead, RxTxDevError>,
+        running: Option<&AtomicBool>,
+    ) -> Result<bool, RxTxDevError> {
+        if self.rx_buffer.receive(read, running)? {
+            // Discard history spanning a discontinuity, including overflows for which
+            // the driver provides no usable timestamps. Monitor timing must be reacquired.
+            for pair in &mut self.monitors {
+                pair.dl.demodulator = demodulator::Demodulator::new(demodulator::Mode::DlUnsynchronized);
+                if let Some(ul) = &mut pair.ul {
+                    ul.demodulator = demodulator::Demodulator::new(demodulator::Mode::Idle);
+                }
+            }
+            for ul in &mut self.ul_demodulators {
+                ul.demodulator = demodulator::Demodulator::new(demodulator::Mode::Ul);
+            }
+        }
+        check_running(running)?;
 
-        let fcfb_result = self.rx_fcfb.process(&self.rx_buffer[..], self.rx_block_count);
+        let block_count = self.rx_buffer.block_count;
+        let fcfb_result = self.rx_fcfb.process(&self.rx_buffer.samples, block_count);
 
         let mut continue_processing = true;
 
         for pair in self.monitors.iter_mut() {
-            let continue_dl = pair.dl.process(fcfb_result, self.rx_block_count);
+            let continue_dl = pair.dl.process(fcfb_result, block_count);
             if let Some(ul) = &mut pair.ul {
                 ul.demodulator.sync_to_demodulator(&pair.dl.demodulator);
-                continue_processing = ul.process(fcfb_result, self.rx_block_count) && continue_processing;
+                continue_processing = ul.process(fcfb_result, block_count) && continue_dl && continue_processing;
             } else {
                 continue_processing = continue_dl && continue_processing;
             }
         }
 
         for demod in self.ul_demodulators.iter_mut() {
-            continue_processing = demod.process(fcfb_result, self.rx_block_count) && continue_processing;
+            continue_processing = demod.process(fcfb_result, block_count) && continue_processing;
         }
 
         Ok(continue_processing)
-    }
-
-    fn receive_block(&mut self, sdr: &mut soapyio::SoapyIo) -> Result<(), RxTxDevError> {
-        self.rx_block_count += 1;
-
-        // Copy overlapping part from previous block to the beginning
-        self.rx_buffer
-            .copy_within(self.rx_block_size.new..self.rx_block_size.new + self.rx_block_size.overlap, 0);
-        self.rx_buffer_i = self.rx_block_size.overlap;
-
-        loop {
-            let result = sdr.receive(&mut self.rx_buffer[self.rx_buffer_i..])?;
-
-            let block_size = self.rx_block_size.new as SampleCount;
-            let expected_count = self.rx_block_count as SampleCount * block_size + self.rx_buffer_i as SampleCount;
-            let samples_lost = result.count - expected_count;
-            if samples_lost != 0 {
-                // Samples have been lost.
-                // Mark RX buffer as empty and skip the right number of samples
-                // to receive the next full processing block in the next iteration.
-
-                // Expected sample count for the next read,
-                // assuming no more samples are lost.
-                let next_count = result.count + result.len as SampleCount;
-                // div_euclid always rounds down (towards negative numbers),
-                // so use it with negations to round up to the next block.
-                let next_possible_block = -next_count.div_euclid(-block_size) + 1;
-                let next_block_beginning = next_possible_block * block_size;
-
-                let mut samples_to_skip = next_block_beginning - next_count;
-
-                tracing::warn!(
-                    "Lost {} samples, skipping {} more samples and {} processing blocks",
-                    samples_lost,
-                    samples_to_skip,
-                    next_possible_block - self.rx_block_count
-                );
-
-                self.rx_block_count = next_possible_block;
-                self.rx_buffer_i = 0;
-
-                // Repeat reads until the correct number of samples has been skipped.
-                while samples_to_skip > 0 {
-                    let result = sdr.receive(&mut self.rx_buffer[0..samples_to_skip as usize])?;
-                    samples_to_skip -= result.len as SampleCount;
-                }
-            } else {
-                self.rx_buffer_i += result.len;
-                if self.rx_buffer_i == self.rx_buffer.len() {
-                    // tracing::trace!("Received processing block {} ({} samples in SDR buffer)",
-                    //     self.rx_block_count,
-                    //     // incorrect if time is not available but does not really matter
-                    //     sdr.rx_current_count().unwrap_or(0) - (result.count + result.len as SampleCount - 1),
-                    // );
-                    return Ok(());
-                }
-            }
-        }
     }
 
     fn take_slot_bits<'a>(&'a mut self) -> Vec<Option<RxSlotBits<'a>>> {
@@ -503,4 +490,94 @@ impl ModulatorChannel {
 struct MonitorDlUlPair {
     dl: DemodulatorChannel,
     ul: Option<DemodulatorChannel>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soapyio::{RxRead, RxResult};
+    use std::sync::atomic::Ordering;
+
+    fn monitor() -> RxDsp {
+        RxDsp::with_params(
+            &mut FftPlanner::new(),
+            fcfb::AnalysisInputParameters {
+                fft_size: 144,
+                center_frequency: 0.0,
+                sample_rate: 72_000.0,
+                overlap: fcfb::Overlap::O1_4,
+            },
+            &PhyConfig {
+                monitor_frequencies: &[(0.0, Some(0.0))],
+                ..Default::default()
+            },
+        )
+    }
+
+    fn silent_samples(dst: &mut [ComplexSample], count: &mut SampleCount) -> RxRead {
+        dst.fill(ComplexSample::ZERO);
+        let result = RxResult {
+            len: dst.len(),
+            count: *count,
+        };
+        *count += dst.len() as SampleCount;
+        RxRead::Samples(result)
+    }
+
+    #[test]
+    fn continuous_input_without_sync_is_cancellable() {
+        let mut dsp = monitor();
+        let running = AtomicBool::new(true);
+        let mut count = 0;
+        let mut reads = 0;
+        loop {
+            let result = dsp.process_block(
+                |dst| {
+                    reads += 1;
+                    if reads == 100 {
+                        running.store(false, Ordering::Relaxed);
+                    }
+                    Ok(silent_samples(dst, &mut count))
+                },
+                Some(&running),
+            );
+            match result {
+                Ok(more) => {
+                    assert!(more, "no synchronized slots should be produced");
+                    assert!(dsp.take_slot_bits().iter().all(Option::is_none));
+                }
+                Err(error) => {
+                    assert_eq!(error, RxTxDevError::Cancelled);
+                    break;
+                }
+            }
+        }
+        assert_eq!(reads, 100);
+    }
+
+    #[test]
+    fn overflow_resets_both_monitor_demodulators_even_without_timestamp_gap() {
+        let mut dsp = monitor();
+        dsp.monitors[0].dl.demodulator = demodulator::Demodulator::new(demodulator::Mode::Dl);
+        dsp.monitors[0].ul.as_mut().unwrap().demodulator = demodulator::Demodulator::new(demodulator::Mode::Ul);
+        let mut count = 0;
+        let mut overflow = true;
+        for _ in 0..100 {
+            assert!(
+                dsp.process_block(
+                    |dst| {
+                        if overflow {
+                            overflow = false;
+                            Ok(RxRead::Overflow)
+                        } else {
+                            Ok(silent_samples(dst, &mut count))
+                        }
+                    },
+                    None
+                )
+                .unwrap()
+            );
+            assert!(dsp.take_slot_bits().iter().all(Option::is_none));
+        }
+    }
 }

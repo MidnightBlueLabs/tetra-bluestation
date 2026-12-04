@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — BlueStation Control</title>
+  <link rel="stylesheet" href="/assets/base.css">
+  <!--theme:head-->
+  <script type="module" src="/assets/login.js"></script>
+</head>
+<body class="login">
+  <main class="login-card">
+    <div class="login-brand"><!--theme:logo--><span class="brand-name">BlueStation</span><span class="brand-product">Control</span></div>
+    <h1>Sign in</h1>
+    <p class="login-lede">Operator access to the network control service.</p>
+    <form id="login-form" autocomplete="on">
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" required maxlength="128"></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+      <button class="button button--primary button--block" type="submit">Sign in</button>
+      <p id="login-error" class="form-error" role="alert"></p>
+    </form>
+  </main>
+  <p class="login-foot"><a href="https://github.com/MidnightBlueLabs/tetra-bluestation" target="_blank" rel="noopener noreferrer">TETRA BlueStation on GitHub</a></p>
+</body>
+</html>

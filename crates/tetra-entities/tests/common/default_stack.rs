@@ -1,5 +1,6 @@
-use tetra_config::bluestation::{CfgCellInfo, CfgNetInfo, CfgPhyIo, PhyBackend, StackConfig, StackMode};
-use tetra_core::{freqs::FreqInfo, ranges::SortedDisjointSsiRanges};
+use tetra_config::bluestation_bs::{CfgCellInfo, CfgNetInfo, CfgPhyIo, CfgSecurity, PhyBackend, StackConfig, StackMode};
+use tetra_core::{freqs::FreqInfo, ssiset::SsiSet};
+use tetra_crypto::components::aie;
 
 /// Creates a default config for testing. It can still be modified as needed
 /// before passing it to the ComponentTest constructor
@@ -13,12 +14,17 @@ pub fn default_test_config_bs() -> StackConfig {
     StackConfig {
         stack_mode: StackMode::Bs,
         debug_log: None,
+        node_id: None,
         phy_io,
         net: net_info,
         cell: cell_info,
+        // Tests switch the cell to class 3 at runtime and may use every compiled-in algorithm
+        security: CfgSecurity {
+            aie_enabled_algs: aie::COMPILED_ALGS.to_vec(),
+            ..CfgSecurity::default()
+        },
         brew: None,
-        telemetry: None,
-        control: None,
+        netcom: Vec::new(),
     }
 }
 
@@ -39,6 +45,7 @@ pub fn default_net_info() -> CfgNetInfo {
 
 pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
     CfgCellInfo {
+        allow_subscriber_service_unavailable: false,
         colour_code: 1,
         location_area: 2,
         main_carrier: freq_info.carrier,
@@ -50,8 +57,6 @@ pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
         neighbor_cell_broadcast: 0,
         late_entry_supported: false,
         subscriber_class: 65535, // All subscriber classes allowed
-        registration: true,
-        deregistration: true,
         priority_cell: false,
         no_minimum_mode: false,
         migration: false,
@@ -59,7 +64,7 @@ pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
         voice_service: true,
         circuit_mode_data_service: false,
         sndcp_service: false,
-        aie_service: false,
+        cck: None,
         advanced_link: false,
         system_code: 3, // 3 = ETSI EN 300 392-2 V3.1.1
         sharing_mode: 0,
@@ -67,7 +72,7 @@ pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
         u_plane_dtx: false,
         frame_18_ext: false,
         ms_txpwr_max_cell: 4,
-        local_ssi_ranges: SortedDisjointSsiRanges::from_vec_ssirange(vec![]),
+        local_ssi_ranges: SsiSet::new(),
         timezone: None,
     }
 }

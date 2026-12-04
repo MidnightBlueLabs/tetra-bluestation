@@ -1,5 +1,5 @@
-use tetra_core::{BitBuffer, Layer2Service, Sap, TetraAddress, tetra_entities::TetraEntity};
-use tetra_saps::{SapMsg, SapMsgInner, lmm::LmmMleUnitdataReq};
+use tetra_core::{BitBuffer, TetraAddress, tetra_entities::TetraEntity};
+use tetra_saps::{Layer2Service, Sap, SapMsg, SapMsgInner, lmm::LmmMleUnitdataReq};
 
 use tetra_pdus::mm::{enums::mm_pdu_type_ul::MmPduTypeUl, pdus::mm_pdu_function_not_supported::MmPduFunctionNotSupported};
 
@@ -34,7 +34,7 @@ pub fn make_ul_mm_pdu_function_not_supported(
             layer2service: Layer2Service::Todo,
             stealing_permission: false,
             stealing_repeats_flag: false,
-            encryption_flag: false,
+            aie_encryption: false,
             is_null_pdu: false,
             tx_reporter: None,
         }),

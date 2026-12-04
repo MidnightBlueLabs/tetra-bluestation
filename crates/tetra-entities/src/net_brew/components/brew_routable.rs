@@ -1,4 +1,4 @@
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::SharedConfig;
 
 /// Returns true if the Brew component is active
 #[inline]
@@ -9,16 +9,7 @@ pub fn is_active(config: &SharedConfig) -> bool {
 /// Returns true if the SDS over Brew feature is enabled
 #[inline]
 pub fn feature_sds_enabled(config: &SharedConfig) -> bool {
-    config.config().brew.as_ref().map_or(false, |brew| brew.feature_sds_enabled)
-}
-
-/// Returns true if the configured Brew server is TetraPack (core.tetrapack.online)
-fn is_tetrapack(config: &SharedConfig) -> bool {
-    if let Some(brew_config) = &config.config().brew {
-        brew_config.host == "core.tetrapack.online"
-    } else {
-        false
-    }
+    config.config().brew.as_ref().is_some_and(|brew| brew.feature_sds_enabled)
 }
 
 /// Determine if a given GSSI should be routed over Brew, or is restricted to local handling
@@ -50,11 +41,12 @@ pub fn is_brew_gssi_routable(config: &SharedConfig, ssi: u32) -> bool {
 /// Determine if a given ISSI should be sent to the Brew server.
 /// On TetraPack, ISSIs must be exactly 7 digits (1_000_000..=9_999_999). Other servers allow all ISSIs.
 pub fn is_brew_issi_routable(config: &SharedConfig, issi: u32) -> bool {
-    if config.config().brew.is_none() {
+    let cfg = config.config();
+    let Some(brew_config) = &cfg.brew else {
         return false;
-    }
-    if is_tetrapack(config) {
-        issi >= 1_000_000 && issi <= 9_999_999
+    };
+    if brew_config.is_tetrapack() {
+        (1_000_000..=9_999_999).contains(&issi)
     } else {
         true
     }

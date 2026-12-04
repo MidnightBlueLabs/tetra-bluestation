@@ -8,9 +8,9 @@ use crate::cmce::enums::short_report_type::ShortReportType;
 /// This PDU shall be used to report on the progress of previously received SDS data
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SdsShortReport {
-    /// 2 bits
+    /// 2 bit
     short_report_type: ShortReportType,
-    /// 8 bits. The same value as in the corresponding request PDU
+    /// 8 bit, The same value as in the corresponding request PDU
     message_reference: u8,
 }
 

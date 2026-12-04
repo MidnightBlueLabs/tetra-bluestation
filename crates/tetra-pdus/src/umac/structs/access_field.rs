@@ -2,6 +2,7 @@ use crate::umac::enums::access_code::AccessCode;
 use crate::umac::structs::base_frame_length::BaseFrameLength;
 use core::fmt;
 
+/// Clause 21.5.1 Access field, 6 bits
 #[derive(Debug, Clone, Copy)]
 pub struct AccessField {
     pub access_code: AccessCode,
@@ -20,6 +21,7 @@ impl TryFrom<u64> for AccessField {
 }
 
 impl AccessField {
+    /// The 6-bit raw value.
     pub fn into_raw(self) -> u64 {
         (self.access_code.into_raw() << 4) | self.base_frame_len.into_raw()
     }

@@ -1,0 +1,27 @@
+# Example authorized clients file for bluestation-subscriber-service, referenced by
+# `authorized_clients_file` in subscriber-service.toml. Every server (control, subscriber
+# service, network core) uses this format for the nodes that may connect to it.
+#
+# One [[client]] per node that may connect:
+#
+#   username        HTTP Basic Auth username of the node's [[netcom]] entry for this
+#                   service. A string without ':' (required)
+#   password_hash   Salted Argon2 hash of that password, as "$argon2id$..." (required).
+#                   Generate an entry with:
+#                     infra_helper generate-credential --format client
+#   label           OPTIONAL: display name. Default: the username
+#   node_type       What the node is, normally "BaseStation" (required)
+#   authorizations  Queries the node may make (required), a subset of
+#                   ["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"].
+#                   Other queries are refused. CckQuery and SubscriberStoreQuery hand out
+#                   key material: grant them only to nodes that need them. A service
+#                   modified to answer custom requests also accepts "CustomRequest".
+#
+# Credentials below are 1000001 / "secret-a". Do not use them in production.
+
+[[client]]
+username = "1000001"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$uCljnK/fHC0nxmUdE5eLjg$kC/fDCGWxrXthoCLRdqHNZShIw1uIbKAUaxfYKmeYcY"
+label = "Site A"
+node_type = "BaseStation"
+authorizations = ["MsAuthQuery", "GroupStoreQuery", "CckQuery"]

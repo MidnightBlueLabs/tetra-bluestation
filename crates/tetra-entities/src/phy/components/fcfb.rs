@@ -194,7 +194,7 @@ impl AnalysisInputProcessor {
     ///
     /// block_count should increment by 1 for each processing block.
     /// It is used to implement blockwise phase rotation
-    /// (see https://ieeexplore.ieee.org/document/6834830).
+    /// (see <https://ieeexplore.ieee.org/document/6834830>).
     /// Passing it as a parameter allows input blocks to be skipped
     /// (for example, due to missing samples from a receiver)
     /// while keeping correct phase relationship between blocks.

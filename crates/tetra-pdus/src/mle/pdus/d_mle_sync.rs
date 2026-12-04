@@ -5,15 +5,15 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 /// Clause 18.4.2.1
 #[derive(Debug, Clone)]
 pub struct DMleSync {
-    // 10 Country code
+    /// 10 bit, Country code
     pub mcc: u16,
-    // 14
+    /// 14 bit
     pub mnc: u16,
-    // 2
+    /// 2 bit
     pub neighbor_cell_broadcast: u8,
-    // 2
+    /// 2 bit
     pub cell_load_ca: u8,
-    // 1
+    /// 1 bit
     pub late_entry_supported: bool,
 }
 

@@ -1,0 +1,52 @@
+# File references resolve relative to this configuration file; absolute paths are preserved.
+# bluestation-control-service configuration. Pass it as the first argument:
+#   bluestation-control-service control.toml
+
+# Address to accept netcom connections from nodes (base stations, subscriber
+# services, network cores) on.
+listen = "127.0.0.1:9002"
+
+# OPTIONAL: TLS for the netcom listener. Both must be set together, and nodes
+# then need use_tls = true (plus ca_cert for a self-signed certificate).
+# cert = "./control-cert.pem"
+# key = "./control-key.pem"
+
+# Nodes allowed to connect, with their HTTP Basic Auth credentials and node type.
+# See authorized-clients.toml. Every declared node is shown from startup on, and is
+# remembered in the database indefinitely.
+authorized_clients_file = "./authorized-clients.toml"
+
+# Development only, instead of authorized_clients_file: accept any node without credentials.
+# Such nodes are forgotten when they disconnect.
+# allow_anonymous = true
+
+[database]
+# SQLite database with the telemetry, connection and command history. Created if missing.
+path = "./control.sqlite"
+# Do not store the periodic SystemState samples of nodes (one per node every 5 s).
+# The dashboard then only shows the samples received since the service started.
+dont_log_client_systemstate = false
+
+# OPTIONAL: web dashboard, the operator interface for inspecting and controlling
+# nodes. Without it, the service runs headless (logging only) until Ctrl-C.
+# [web]
+# listen = "127.0.0.1:8443"
+# HTTPS: both must be set together. infra_helper generate-configs issues these,
+# signed by its private CA; import that CA's ca-cert.pem into your browser.
+# Without them the dashboard uses plain HTTP: then keep it on a loopback address,
+# or put it behind a TLS-terminating reverse proxy, as passwords and session
+# cookies are otherwise sent in the clear.
+# cert = "./webserver-cert.pem"
+# key = "./webserver-key.pem"
+# One entry per user, as printed by: infra_helper generate-credential
+# users = [
+#     "admin:$argon2id$v=19$m=19456,t=2,p=1$...",
+# ]
+# Sessions end after this much inactivity, and at the latest after the maximum lifetime.
+# session_idle_timeout_secs = 1800
+# session_max_lifetime_secs = 43200
+# Dashboard theme, by name. Built in: "daylight" (default) and "classic".
+# theme = "daylight"
+# OPTIONAL: folder of additional themes, one sub-folder per theme (see the README).
+# A theme there overrides a built-in theme of the same name.
+# themes_dir = "./themes"

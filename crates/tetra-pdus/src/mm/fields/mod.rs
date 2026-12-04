@@ -1,3 +1,9 @@
+pub mod authentication_downlink;
+pub mod authentication_uplink;
+pub mod cck_information;
+pub mod cck_location_area_information;
+pub mod ciphering_parameters;
+pub mod ck_provision_information;
 pub mod class_of_ms;
 pub mod energy_saving_information;
 pub mod group_identity_attachment;
@@ -5,3 +11,4 @@ pub mod group_identity_downlink;
 pub mod group_identity_location_accept;
 pub mod group_identity_location_demand;
 pub mod group_identity_uplink;
+pub mod security_downlink;

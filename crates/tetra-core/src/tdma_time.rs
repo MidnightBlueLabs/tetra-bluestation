@@ -1,4 +1,14 @@
+//! TDMA time: [`TdmaTime`] (hyperframe/multiframe/frame/timeslot), [`SharedTdmaTime`] for reading
+//! the stack time from other threads, and macros converting frames, multiframes and hyperframes
+//! to timeslots.
+//!
+//! A frame has 4 timeslots, a multiframe 18 frames, a hyperframe 60 multiframes (ETSI EN 300 392-2
+//! clause 9.3). Timeslot, frame and multiframe numbers start at 1. The integer form
+//! ([`TdmaTime::to_int`]) counts timeslots from 0/1/1/1 and wraps at [`TIME_INT_WRAP`].
+
 use core::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -132,6 +142,33 @@ impl fmt::Display for TdmaTime {
 impl fmt::Debug for TdmaTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:5}/{:02}/{:02}/{}", self.h, self.m, self.f, self.t)
+    }
+}
+
+/// Cloneable, lock-free copy of a [`TdmaTime`], for threads outside the stack that need to
+/// read the stack's current time without access to its state.
+#[derive(Clone, Default)]
+pub struct SharedTdmaTime(Arc<AtomicI32>);
+
+impl SharedTdmaTime {
+    pub fn new(time: TdmaTime) -> Self {
+        Self(Arc::new(AtomicI32::new(time.to_int())))
+    }
+
+    #[inline]
+    pub fn load(&self) -> TdmaTime {
+        TdmaTime::from_int(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn store(&self, time: TdmaTime) {
+        self.0.store(time.to_int(), Ordering::Relaxed);
+    }
+}
+
+impl fmt::Debug for SharedTdmaTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SharedTdmaTime({:?})", self.load())
     }
 }
 

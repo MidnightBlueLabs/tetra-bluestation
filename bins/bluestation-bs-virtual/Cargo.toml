@@ -1,0 +1,45 @@
+[package]
+name = "bluestation-bs-virtual"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bluestation-bs-virtual"
+path = "src/main.rs"
+
+[dependencies]
+tetra-core = { workspace = true }
+tetra-config = { workspace = true }
+# Not used in code; forwards the `aie-*` features
+tetra-crypto = { workspace = true }
+tetra-entities = { workspace = true }
+tetra-netcom = { workspace = true }
+tetra-pdus = { workspace = true }
+tetra-saps = { workspace = true }
+
+tetra-acelp = { workspace = true }
+
+clap = { workspace = true }
+cpal = { workspace = true }
+ctrlc = { workspace = true, features = ["termination"] }
+serde = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+crossbeam-channel = { workspace = true }
+uuid = { workspace = true }
+
+[features]
+default = ["aie-all"]
+
+# Air interface encryption algorithms compiled in (all by default), as in bluestation-bs. The
+# virtual base station has no air interface and always runs in security class 1.
+aie-tea1 = ["tetra-crypto/aie-tea1"]
+aie-tea2 = ["tetra-crypto/aie-tea2"]
+aie-tea3 = ["tetra-crypto/aie-tea3"]
+aie-all = ["tetra-crypto/aie-all"]

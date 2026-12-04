@@ -1,20 +1,23 @@
 use core::fmt;
 
-use tetra_core::BitBuffer;
 use tetra_core::pdu_parse_error::PduParseErr;
+use tetra_core::{BitBuffer, expect_pdu_type};
+
+use crate::umac::enums::mac_pdu_type::MacPduType;
 
 /// Clause 21.4.5 MAC-U-SIGNAL
 #[derive(Debug, Clone)]
 pub struct MacUSignal {
-    // 1
+    /// 1 bit
     pub second_half_stolen: bool,
 }
 
 impl MacUSignal {
     pub fn from_bitbuf(buf: &mut BitBuffer) -> Result<Self, PduParseErr> {
         // required constant mac_pdu_type
-        let mac_pdu_type = buf.read_field(2, "mac_pdu_type")?;
-        assert!(mac_pdu_type == 3);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::SuppMacUSignal)?;
+
         let second_half_stolen = buf.read_field(1, "second_half_stolen")? != 0;
 
         Ok(MacUSignal { second_half_stolen })

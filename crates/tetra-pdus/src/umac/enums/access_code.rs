@@ -1,6 +1,7 @@
 use core::fmt;
 use std::fmt::Display;
 
+/// Clause 21.5.1 Access code, A to D
 #[derive(Debug, Clone, Copy)]
 pub enum AccessCode {
     AccessCodeA,
@@ -24,6 +25,7 @@ impl TryFrom<u64> for AccessCode {
 }
 
 impl AccessCode {
+    /// The 2-bit raw value.
     pub fn into_raw(self) -> u64 {
         match self {
             AccessCode::AccessCodeA => 0b00,

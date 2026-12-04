@@ -183,7 +183,7 @@ body:
         Please avoid screenshots for logs.
       render: shell
       placeholder: |
-        $ ./target/release/tetra-bluestation ./example_config/config.toml
+        $ ./target/release/tetra-bluestation ./example_configs/config.toml
         <full output here>
     validations:
       required: true

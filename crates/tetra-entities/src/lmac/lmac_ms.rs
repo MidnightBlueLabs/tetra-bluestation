@@ -1,11 +1,12 @@
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::{SharedConfig, StackMode, StackState};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{PhyBlockNum, PhyBlockType, Sap, TdmaTime, unimplemented_log};
+use tetra_core::{TdmaTime, unimplemented_log};
 use tetra_saps::tmv::TmvUnitdataInd;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tp::TpUnitdataInd;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{PhyBlockNum, PhyBlockType};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use crate::lmac::components::{errorcontrol, scrambler};
 
@@ -33,8 +34,15 @@ pub struct CurBurst {
     pub blk2_stolen: bool,
 }
 
+/// The LMAC entity of an MS, receive only.
+///
+/// Decodes downlink blocks: AACH, BSCH, BNCH, SCH/F, SCH/HD and STCH. Except for the BSCH, this
+/// needs the scrambling code of the cell, set through a TMV-CONFIGURE request, as the monitor
+/// does. The AACH goes to UMAC with [`MessagePrio::Immediate`], as it determines how the
+/// rest of the timeslot is decoded. Traffic reception and transmission are not implemented.
 pub struct LmacMs {
     config: SharedConfig,
+    state: StackState,
 
     /// Retrieved from SYNC frame
     scrambling_code: Option<u32>,
@@ -52,9 +60,10 @@ pub struct LmacMs {
 }
 
 impl LmacMs {
-    pub fn new(config: SharedConfig) -> Self {
+    pub fn new(config: SharedConfig, state: StackState) -> Self {
         Self {
             config,
+            state,
             scrambling_code: None,
             tchans: [LmacTrafficChan::default(); 64],
             cur_burst: CurBurst::default(),
@@ -86,7 +95,7 @@ impl LmacMs {
                 pdu: type1,
                 block_num: PhyBlockNum::Undefined,
                 logical_channel: LogicalChannel::Aach,
-                crc_pass: true,
+                crc_pass: None,
                 scrambling_code,
             }),
         };
@@ -108,11 +117,13 @@ impl LmacMs {
         }
 
         // Sanity check: this should not be a mandatory BSCH block
-        assert!(
-            !(t.is_mandatory_bsch() && blk.block_num == PhyBlockNum::Block1),
-            "Mandatory BSCH block should be be SB1, not {:?}",
-            blk.block_type
-        );
+        if t.is_mandatory_bsch() && blk.block_num == PhyBlockNum::Block1 {
+            if self.config.config().stack_mode == StackMode::Mon {
+                tracing::warn!("Mandatory BSCH block should be SB1, not {:?}", blk.block_type);
+            } else {
+                panic!("Mandatory BSCH block should be SB1, not {:?}", blk.block_type);
+            }
+        }
 
         // SB2 is broadcast if scheduled according to time
         if blk.block_type == PhyBlockType::SB2 && t.is_mandatory_bnch() {
@@ -155,17 +166,12 @@ impl LmacMs {
             tracing::debug!(
                 "rx_blk_cp {:?} {} type1 {:?}",
                 lchan,
-                if lchan != LogicalChannel::Aach {
-                    if crc_pass { "CRC: OK" } else { "CRC: WRONG" }
-                } else {
-                    ""
-                },
+                if crc_pass { "CRC: OK" } else { "CRC: WRONG" },
                 type1bits
             );
 
-            // TODO FIXME, for now, we're not passing broken CRC msgs up
-            // If we see purpose, we may pass it up in the future
-            if !crc_pass {
+            // Active stacks discard failed CRCs; a passive monitor retains them for diagnosis.
+            if !crc_pass && self.config.config().stack_mode != StackMode::Mon {
                 return;
             }
 
@@ -185,7 +191,7 @@ impl LmacMs {
                     pdu: type1bits,
                     block_num,
                     logical_channel: lchan,
-                    crc_pass,
+                    crc_pass: Some(crc_pass),
                     scrambling_code: scramb_code,
                 }),
             };
@@ -273,7 +279,8 @@ impl TetraEntityTrait for LmacMs {
         }
     }
 
-    fn tick_start(&mut self, _queue: &mut MessageQueue, ts: TdmaTime) {
+    fn tick_start(&mut self, _queue: &mut MessageQueue) {
+        let ts = self.state.get_dl_time();
         // Reset current burst state
         self.cur_burst = CurBurst::default();
 

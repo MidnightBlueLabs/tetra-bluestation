@@ -1,0 +1,37 @@
+# Sample systemd service file for bluestation-bs-virtual
+#
+# Installation: (as root or with sudo)
+# - adapt your user/group and paths, sample assumes:
+#   - user/group are both "user",
+#   - installation in /home/user/tetra-bluestation
+#   - configuration in /home/user/bluestation-bs-virtual-config.toml
+# - copy file to "/etc/systemd/system"
+# - execute "systemctl daemon-reload"
+#
+# Usage:
+# - start service with "systemctl start bluestation-bs-virtual"
+# - show state with "systemctl status bluestation-bs-virtual"
+# - stop service with "systemctl stop bluestation-bs-virtual"
+# - to enable start at boot, execute: "systemctl enable bluestation-bs-virtual"
+# - to disable start at boot, execute: "systemctl disable bluestation-bs-virtual"
+# - see log with "journalctl -u bluestation-bs-virtual --output=cat -f"
+
+[Unit]
+Description=TETRA BlueStation virtual base station service
+After=network.target
+Wants=network.target
+
+[Service]
+User=user
+Group=user
+Type=simple
+WorkingDirectory=/home/user/tetra-bluestation/
+ExecStart=/home/user/tetra-bluestation/target/release/bluestation-bs-virtual /home/user/bluestation-bs-virtual-config.toml
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+# Voice playback with an [audio] section needs access to the sound card
+#SupplementaryGroups=audio
+
+[Install]
+WantedBy=multi-user.target

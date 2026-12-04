@@ -1,7 +1,7 @@
-use tetra_config::bluestation::SharedConfig;
-use tetra_core::{BitBuffer, Sap, SsiType, TetraAddress, tetra_entities::TetraEntity};
+use tetra_config::bluestation_bs::SharedConfig;
+use tetra_core::{BitBuffer, SsiType, TetraAddress, tetra_entities::TetraEntity};
 use tetra_pdus::mle::{enums::mle_protocol_discriminator::MleProtocolDiscriminator, pdus::d_nwrk_broadcast::DNwrkBroadcast};
-use tetra_saps::{SapMsg, SapMsgInner, tla::TlaTlUnitdataReqBl};
+use tetra_saps::{Sap, SapMsg, SapMsgInner, tla::TlaTlUnitdataReqBl};
 
 use crate::{MessageQueue, mle::components::network_time};
 

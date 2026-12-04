@@ -1,0 +1,35 @@
+# Sample systemd service file for bluestation-control
+#
+# Installation: (as root or with sudo)
+# - adapt your user/group and paths, sample assumes:
+#   - user/group are both "user",
+#   - installation in /home/user/tetra-bluestation
+#   - configuration in /home/user/control.toml
+# - copy file to "/etc/systemd/system"
+# - execute "systemctl daemon-reload"
+#
+# Usage:
+# - start service with "systemctl start bluestation-control"
+# - show state with "systemctl status bluestation-control"
+# - stop service with "systemctl stop bluestation-control"
+# - to enable start at boot, execute: "systemctl enable bluestation-control"
+# - to disable start at boot, execute: "systemctl disable bluestation-control"
+# - see log with "journalctl -u bluestation-control --output=cat -f"
+
+[Unit]
+Description=TETRA BlueStation control service
+After=network.target
+Wants=network.target
+
+[Service]
+User=user
+Group=user
+Type=simple
+WorkingDirectory=/home/user/tetra-bluestation/
+ExecStart=/home/user/tetra-bluestation/target/release/bluestation-control-service /home/user/control.toml
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

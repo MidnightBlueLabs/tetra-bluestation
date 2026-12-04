@@ -1,4 +1,5 @@
-use tetra_core::{BitBuffer, PhyBlockType};
+use tetra_core::BitBuffer;
+use tetra_saps::PhyBlockType;
 use tetra_saps::tmv::TmvUnitdataReq;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tp::TpUnitdataInd;
@@ -288,7 +289,7 @@ pub fn encode_tp(mut prim: TmvUnitdataReq, blk_num: u8) -> BitBuffer {
 
 /// Decode traffic plane from type5 to type1 bits (ACELP codec order). Reverse of `encode_tp()`:
 /// descramble → deinterleave → split UEP → Class0 copy, Class1+2 depuncture+Viterbi → CRC → reassemble → reorder.
-/// Returns (Option<BitBuffer>, bool): 274 ACELP bits if successful, CRC check result for Class 2.
+/// Returns `(Option<BitBuffer>, bool)`: 274 ACELP bits if successful, CRC check result for Class 2.
 pub fn decode_tp(lchan: LogicalChannel, type5_block: BitBuffer, scrambling_code: u32) -> (Option<BitBuffer>, bool) {
     assert_eq!(lchan, LogicalChannel::TchS);
 
@@ -437,7 +438,8 @@ pub fn decode_aach(buf: BitBuffer, scrambling_code: u32) -> BitBuffer {
 
 #[cfg(test)]
 mod tests {
-    use tetra_core::{BurstType, PhyBlockNum, TrainingSequence, debug::setup_logging_verbose};
+    use tetra_core::debug::setup_logging_verbose;
+    use tetra_saps::{BurstType, PhyBlockNum, TrainingSequence};
 
     use super::*;
 

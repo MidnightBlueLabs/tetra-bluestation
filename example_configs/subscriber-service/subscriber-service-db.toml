@@ -1,0 +1,36 @@
+# Example subscriber database for bluestation-auth
+#
+# Referenced by `database` in the main subscriber-service config.
+# One [[record]] per subscriber. Only `ssi` is required:
+#
+#   ssi      24-bit SSI of the subscriber
+#   tei      OPTIONAL: Terminal Equipment Identity. Default: unset
+#   enabled  OPTIONAL: whether the subscriber may use the network. Default: true
+#   key_k    OPTIONAL: 128-bit authentication key K as 32 hex digits. Sent to
+#            the base station along with a positive verdict. Default: unset
+#   groups   OPTIONAL: groups the subscriber may attach to. Default: "all"
+#              groups = "all"                      every group
+#              groups = [[91, 91], [100, 199]]     inclusive [start, end] ranges
+#              groups = [91, 2000001]              specific GSSIs
+#            Ranges and GSSIs may be mixed in one list; [] allows no groups.
+#
+# AuthAuthorizeSsi answers false for unknown SSIs and for records with
+# enabled = false, true otherwise. GetSubscribers returns the ssi and groups of
+# every enabled record (tei and key_k are never sent).
+
+[[record]]
+ssi = 1000001
+
+[[record]]
+ssi = 1000002
+tei = 0x123456789ABCDEF
+groups = [[91, 91], [2000000, 2000099]]
+
+[[record]]
+ssi = 1000003
+groups = [91, 2000001]
+
+# Provisioned but currently disabled
+[[record]]
+ssi = 1000009
+enabled = false

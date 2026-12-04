@@ -1,0 +1,106 @@
+/* Daylight: warm paper, ink text, one petrol accent; quiet hairlines instead of heavy shadows.
+   Set in IBM Plex Sans and IBM Plex Mono (SIL Open Font License 1.1, see fonts/OFL.txt). */
+
+@font-face {
+  font-family: "IBM Plex Sans"; font-style: normal; font-weight: 400; font-display: swap;
+  src: url("fonts/IBMPlexSans-Regular-Latin1.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Sans"; font-style: normal; font-weight: 500; font-display: swap;
+  src: url("fonts/IBMPlexSans-Medium-Latin1.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Sans"; font-style: normal; font-weight: 600; font-display: swap;
+  src: url("fonts/IBMPlexSans-SemiBold-Latin1.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Mono"; font-style: normal; font-weight: 400; font-display: swap;
+  src: url("fonts/IBMPlexMono-Regular-Latin1.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Mono"; font-style: normal; font-weight: 500; font-display: swap;
+  src: url("fonts/IBMPlexMono-Medium-Latin1.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+
+:root {
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --bg: #f7f6f2;
+  --surface: #ffffff;
+  --surface-sunken: #f3f1ec;
+  --border: #e4e1d8;
+  --border-strong: #cfcabd;
+  --text: #1d232b;
+  --text-muted: #5b6470;
+  --text-faint: #8d929a;
+
+  --accent: #0f6e78;
+  --accent-hover: #0a5860;
+  --accent-text: #ffffff;
+  --accent-soft: #e3f0ef;
+
+  --topbar-bg: #fbfaf7;
+  --topbar-chip-bg: #f1efe9;
+  --sidebar-bg: #f7f6f2;
+
+  --online: #2f7d4f;
+  --online-soft: #e3f1e7;
+  --online-ink: #25633f;
+  --stale: #b7791f;
+  --stale-soft: #f8eedb;
+  --stale-ink: #7d5214;
+  --stale-hatch: rgba(183, 121, 31, 0.07);
+  --unknown: #8f96a1;
+  --unknown-soft: #efeee9;
+  --error: #b3402b;
+  --error-soft: #f8e6e1;
+  --error-ink: #993523;
+
+  --link-control: #8395ab;
+  --link-brew: #8c5b85;
+  --link-netcom: #0f6e78;
+  --graph-bg: #fdfcfa;
+  --graph-grid: #e6e2d8;
+
+  --topbar-height: 5.75rem;
+
+  --radius: 8px;
+  --radius-sm: 5px;
+  --shadow: 0 1px 2px rgba(29, 35, 43, 0.04);
+}
+
+::selection { background: #cfe5e3; }
+
+/* A thin accent rule marks where you are. */
+.nav-item.active { box-shadow: inset 2px 0 0 var(--accent); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+.brand-name { font-weight: 600; }
+
+/* A larger logo: three times the base size in the top bar, four times on the sign-in page. */
+.brand-logo { width: 5.25rem; height: 5.25rem; }
+.login-card { width: min(28rem, 100%); }
+.login-brand { gap: 0.75rem; }
+.login-brand .brand-logo { width: 8rem; height: 8rem; }
+.login-brand .brand-name, .login-brand .brand-product { font-size: 1.4rem; }
+
+/* Instrument-panel figures. */
+.kpi-value { font-family: var(--font-mono); font-weight: 500; letter-spacing: -0.02em; }
+.kpi { border-top: 2px solid var(--border-strong); }
+.kpi[data-tone="warn"] { border-top-color: var(--stale); }
+.kpi[data-tone="error"] { border-top-color: var(--error); }
+
+.panel-head { background: linear-gradient(var(--surface), #fcfbf8); }
+table.data th { background: #fcfbf8; }
+
+/* The sign-in page sits on the same dotted grid as the network graph. */
+body.login {
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--graph-grid) 1px, transparent 1.2px);
+  background-size: 22px 22px;
+}
+.login-card { box-shadow: 0 1px 2px rgba(29, 35, 43, 0.04), 0 12px 32px -12px rgba(29, 35, 43, 0.12); }

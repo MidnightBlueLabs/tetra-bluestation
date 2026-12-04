@@ -1,0 +1,22 @@
+[package]
+name = "tetra-netcom-wire"
+description = "Netcom wire format: message types, codec and protocol version lock"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Only bitcode and serde: stack types must not reach the wire format.
+[dependencies]
+bitcode = { workspace = true }
+serde = { workspace = true }
+
+[build-dependencies]
+proc-macro2 = { workspace = true }
+sha2 = { workspace = true }
+
+# The custom message example in the crate documentation encodes its payloads as JSON.
+[dev-dependencies]
+serde_json = { workspace = true }

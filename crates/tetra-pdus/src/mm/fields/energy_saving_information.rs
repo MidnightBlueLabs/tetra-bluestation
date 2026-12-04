@@ -8,11 +8,11 @@ use crate::mm::enums::energy_saving_mode::EnergySavingMode;
 
 #[derive(Debug, Clone)]
 pub struct EnergySavingInformation {
-    // 3
+    /// 3 bit
     pub energy_saving_mode: EnergySavingMode,
-    // 5, when energy saving mode is "Stay alive" this field has no meaning and is set to 0
+    /// 5 bit, when energy saving mode is "Stay alive" this field has no meaning and is set to 0
     pub frame_number: Option<u8>,
-    // 6, when energy saving mode is "Stay alive" this field has no meaning and is set to 0
+    /// 6 bit, when energy saving mode is "Stay alive" this field has no meaning and is set to 0
     pub multiframe_number: Option<u8>,
 }
 

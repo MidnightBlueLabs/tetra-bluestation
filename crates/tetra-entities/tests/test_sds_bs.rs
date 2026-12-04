@@ -2,9 +2,9 @@ mod common;
 
 use std::time::Duration;
 
-use tetra_config::bluestation::{CfgBrew, StackMode};
+use tetra_config::bluestation_bs::{CfgBrew, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, debug};
+use tetra_core::{BitBuffer, SsiType, TdmaTime, TetraAddress, debug};
 use tetra_pdus::cmce::enums::party_type_identifier::PartyTypeIdentifier;
 use tetra_pdus::cmce::enums::pre_coded_status::PreCodedStatus;
 use tetra_pdus::cmce::pdus::u_sds_data::USdsData;
@@ -12,18 +12,22 @@ use tetra_pdus::cmce::pdus::u_status::UStatus;
 use tetra_saps::control::enums::sds_user_data::SdsUserData;
 use tetra_saps::control::sds::CmceSdsData;
 use tetra_saps::lcmc::LcmcMleUnitdataInd;
-use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use crate::common::ComponentTest;
 
 /// Helper: register a subscriber ISSI in the StackState subscriber registry
 fn register_subscriber(test: &mut ComponentTest, issi: u32) {
-    test.config.state_write().subscribers.register(issi);
+    test.state.with_subscribers(|s| {
+        s.register(issi, None, None);
+    })
 }
 
 /// Helper: affiliate a subscriber with a GSSI in the StackState subscriber registry
 fn affiliate_subscriber(test: &mut ComponentTest, issi: u32, gssi: u32) {
-    test.config.state_write().subscribers.affiliate(issi, gssi);
+    test.state.with_subscribers(|s| {
+        s.group_attach(issi, gssi);
+    })
 }
 
 /// Helper: build a U-SDS-DATA message from a source ISSI to a dest SSI with 16-bit payload
@@ -48,6 +52,7 @@ fn build_u_sds_data_msg(source_issi: u32, dest_ssi: u32, payload: u16) -> SapMsg
         src: TetraEntity::Mle,
         dest: TetraEntity::Cmce,
         msg: SapMsgInner::LcmcMleUnitdataInd(LcmcMleUnitdataInd {
+            aie_encryption: false,
             sdu,
             handle: 1,
             endpoint_id: 1,
@@ -117,8 +122,10 @@ fn test_sds_brew_forward() {
         host: "test.local".into(),
         port: 3000,
         tls: false,
+        ca_cert: None,
         username: None,
         password: None,
+        use_digest_auth: false,
         reconnect_delay: Duration::from_secs(1),
         jitter_initial_latency_frames: 0,
         feature_sds_enabled: true,
@@ -281,6 +288,7 @@ fn test_u_status_forwarded_as_d_status() {
         src: TetraEntity::Mle,
         dest: TetraEntity::Cmce,
         msg: SapMsgInner::LcmcMleUnitdataInd(LcmcMleUnitdataInd {
+            aie_encryption: false,
             sdu,
             handle: 1,
             endpoint_id: 1,
@@ -319,8 +327,10 @@ fn test_u_status_brew_forward() {
         host: "test.local".into(),
         port: 3000,
         tls: false,
+        ca_cert: None,
         username: None,
         password: None,
+        use_digest_auth: false,
         reconnect_delay: Duration::from_secs(1),
         jitter_initial_latency_frames: 0,
         feature_sds_enabled: true,
@@ -355,6 +365,7 @@ fn test_u_status_brew_forward() {
         src: TetraEntity::Mle,
         dest: TetraEntity::Cmce,
         msg: SapMsgInner::LcmcMleUnitdataInd(LcmcMleUnitdataInd {
+            aie_encryption: false,
             sdu,
             handle: 1,
             endpoint_id: 1,
@@ -422,6 +433,7 @@ fn test_u_status_unregistered_dest_dropped() {
         src: TetraEntity::Mle,
         dest: TetraEntity::Cmce,
         msg: SapMsgInner::LcmcMleUnitdataInd(LcmcMleUnitdataInd {
+            aie_encryption: false,
             sdu,
             handle: 1,
             endpoint_id: 1,

@@ -7,9 +7,9 @@ use tetra_core::{expect_value, let_field};
 /// Clause 21.2.2.1 BL-ACK
 #[derive(Debug, Clone)]
 pub struct BlAck {
-    // 1
+    /// 1 bit
     pub has_fcs: bool,
-    // 1
+    /// 1 bit
     pub nr: u8,
     // pub tl_sdu: Option<BitBuffer>,
     // pub fcs: Option<u32>

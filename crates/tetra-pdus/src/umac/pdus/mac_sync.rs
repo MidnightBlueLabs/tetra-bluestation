@@ -6,9 +6,9 @@ use tetra_core::{BitBuffer, TdmaTime, assert_warn};
 /// Clause 21.4.4.2
 #[derive(Debug, Clone)]
 pub struct MacSync {
-    // 4
+    /// 4 bit
     pub system_code: u8,
-    // 6
+    /// 6 bit
     pub colour_code: u8,
     // // 2
     // pub t: u8,
@@ -17,13 +17,13 @@ pub struct MacSync {
     // // 6
     // pub m: u8,
     pub time: TdmaTime,
-    // 2
+    /// 2 bit
     pub sharing_mode: u8,
-    // 3
+    /// 3 bit
     pub ts_reserved_frames: u8,
-    // 1
+    /// 1 bit
     pub u_plane_dtx: bool,
-    // 1
+    /// 1 bit
     pub frame_18_ext: bool,
     // 1
     // pub reserved: bool,

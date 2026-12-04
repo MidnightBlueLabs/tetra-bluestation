@@ -1,3 +1,8 @@
+//! Helpers for the optional type 2, 3 and 4 elements of MLE, CMCE, MM and SNDCP PDUs, following
+//! the PDU encoding rules of ETSI EN 300 392-2 annex E.
+//!
+//! [`delimiters`] reads and writes the o-, p- and m-bits; [`typed`] reads and writes whole elements.
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Type4FieldGeneric {
     pub field_id: u64,
@@ -13,6 +18,8 @@ pub struct Type3FieldGeneric {
     pub len: usize,
     /// Up to 64 bits of data (later bits are discarded)
     pub data: u64,
+    /// Full element bits, MSB first, len bits, last byte zero-padded.
+    pub raw: Vec<u8>,
 }
 
 /// Helper functions for dealing with type2, type3 and type4 fields for MLE, CMCE, MM and SNDCP PDUs.
@@ -50,6 +57,7 @@ pub mod delimiters {
     }
 }
 
+/// Parse and write complete type 2, 3 and 4 elements, including their delimiter bits.
 pub mod typed {
     use crate::{
         bitbuffer::BitBuffer,
@@ -79,6 +87,44 @@ pub mod typed {
                 // Field not present
                 tracing::trace!("parse_type2_generic no_field      {:20}: {}", field_name, buffer.dump_bin());
                 Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Parse a Type-2 element into a vec
+    /// Returns Ok(true) if encountered and read
+    /// Returns Ok(false) if the element is not present
+    /// Returns Err() if the buffer ended
+    pub fn parse_type2_slice(
+        obit: bool,
+        buffer: &mut BitBuffer,
+        dest: &mut [u8],
+        num_bits: usize,
+        field_name: &'static str,
+    ) -> Result<bool, PduParseErr> {
+        if !obit {
+            return Ok(false);
+        }
+        match delimiters::read_pbit(buffer) {
+            Ok(true) => {
+                // Field present
+                tracing::trace!("parse_type2_slice field_present {:20}: {}", field_name, buffer.dump_bin());
+                match buffer.read_bits_into_slice(dest, num_bits) {
+                    Some(_) => {
+                        // Success, return the vec
+                        Ok(true)
+                    }
+                    None => {
+                        // Buf ended
+                        Err(PduParseErr::BufferEnded { field: Some(field_name) })
+                    }
+                }
+            }
+            Ok(false) => {
+                // Field not present
+                tracing::trace!("parse_type2_slice no_field      {:20}: {}", field_name, buffer.dump_bin());
+                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -126,6 +172,28 @@ pub mod typed {
             }
             None => {
                 tracing::trace!("write_type2_generic no_field {}", buffer.dump_bin());
+                delimiters::write_pbit(buffer, 0);
+            }
+        }
+    }
+
+    /// Write one Type-2 element.
+    /// If `value` is `Some(v)`, writes P-bit=1 then `len` bits of `v`. If `None`, writes P-bit=0.
+    pub fn write_type2_slice(obit: bool, buffer: &mut BitBuffer, value: Option<&[u8]>, len: usize) {
+        // No optional elements
+        if !obit {
+            assert!(value.is_none(), "Type2 element cannot be present when obit is false");
+            return;
+        }
+
+        match value {
+            Some(v) => {
+                tracing::trace!("write_type2_slice field_present {}", buffer.dump_bin());
+                delimiters::write_pbit(buffer, 1);
+                buffer.write_from_slice(v, len);
+            }
+            None => {
+                tracing::trace!("write_type2_slice no_field {}", buffer.dump_bin());
                 delimiters::write_pbit(buffer, 0);
             }
         }
@@ -223,26 +291,30 @@ pub mod typed {
                 });
             }
         };
-        let read_bits = if len_bits > 64 { 64 } else { len_bits };
-        let data = match buffer.read_bits(read_bits) {
-            Some(x) => x,
-            None => {
-                return Err(PduParseErr::BufferEnded {
-                    field: Some("parse_type3_generic data"),
-                });
+        // Read the full element, MSB first, so elements longer than 64 bits keep all bits.
+        // data holds the first 64 bits for callers that read short numeric fields.
+        let mut raw = vec![0u8; len_bits.div_ceil(8)];
+        let mut data: u64 = 0;
+        for i in 0..len_bits {
+            let bit = match buffer.read_bits(1) {
+                Some(b) => b as u8,
+                None => {
+                    return Err(PduParseErr::BufferEnded {
+                        field: Some("parse_type3_generic data"),
+                    });
+                }
+            };
+            raw[i / 8] |= bit << (7 - (i % 8));
+            if i < 64 {
+                data = (data << 1) | bit as u64;
             }
-        };
-
-        // Seek forward to end of element, if larger than 64 bits
-        if len_bits > 64 {
-            tracing::warn!("Type3 element {} length {} exceeds 64 bits, data truncated", id, len_bits);
-            buffer.seek_rel(len_bits as isize - 64);
         }
 
         Ok(Some(Type3FieldGeneric {
             field_id: id,
             len: len_bits,
             data,
+            raw,
         }))
     }
 
@@ -387,7 +459,14 @@ pub mod typed {
             // Write mbit and 4-bit field ID, then write length, then the element itself
             write_type34_header_generic(buffer, id);
             buffer.write_bits(elem.len as u64, 11);
-            buffer.write_bits(elem.data, elem.len);
+            if elem.len <= 64 {
+                buffer.write_bits(elem.data, elem.len);
+            } else {
+                for i in 0..elem.len {
+                    let byte = elem.raw.get(i / 8).copied().unwrap_or(0);
+                    buffer.write_bit((byte >> (7 - (i % 8))) & 1);
+                }
+            }
         } else {
             // Don't write anything (no mbit)
             tracing::trace!("write_type3_generic no_field {}", buffer.dump_bin());
@@ -605,5 +684,41 @@ pub mod typed {
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn type3_generic_round_trips_over_64_bits() {
+            // 24-digit external number = 96 bits, MSB-first nibbles 0..24.
+            let mut raw = vec![0u8; 12];
+            for i in 0..24u8 {
+                let nib = i % 10;
+                raw[(i / 2) as usize] |= if i % 2 == 0 { nib << 4 } else { nib };
+            }
+            let field = Type3FieldGeneric {
+                field_id: 2,
+                len: 96,
+                data: 0,
+                raw: raw.clone(),
+            };
+
+            let mut buf = BitBuffer::new_autoexpand(32);
+            write_type3_generic(true, &mut buf, &Some(field), 2u64).unwrap();
+            buf.seek(0);
+            let parsed = parse_type3_generic(true, &mut buf, 2u64).unwrap().unwrap();
+
+            assert_eq!(parsed.len, 96);
+            assert_eq!(parsed.raw, raw);
+            // data holds the first 64 bits MSB-first.
+            let mut expected_data: u64 = 0;
+            for i in 0..64 {
+                let bit = (raw[i / 8] >> (7 - (i % 8))) & 1;
+                expected_data = (expected_data << 1) | bit as u64;
+            }
+            assert_eq!(parsed.data, expected_data);
+        }
     }
 }

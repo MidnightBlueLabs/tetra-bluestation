@@ -1,4 +1,4 @@
-use tetra_core::{BitBuffer, SsiType, TdmaTime, TetraAddress, Todo};
+use tetra_core::{BitBuffer, SsiType, TdmaTime, TetraAddress};
 
 const DEFRAG_BUF_INITIAL_LEN: usize = 512;
 
@@ -15,7 +15,8 @@ pub struct DefragBuffer {
     pub t_first: TdmaTime,
     pub t_last: TdmaTime,
     pub num_frags: usize,
-    pub aie_info: Option<Todo>,
+    /// Set if the first fragment was encrypted, which applies to all fragments
+    pub encrypted: bool,
     pub buffer: BitBuffer,
 }
 
@@ -30,7 +31,7 @@ impl DefragBuffer {
             t_first: TdmaTime::default(),
             t_last: TdmaTime::default(),
             num_frags: 0,
-            aie_info: None,
+            encrypted: false,
             buffer: BitBuffer::new_autoexpand(DEFRAG_BUF_INITIAL_LEN),
         }
     }
@@ -44,7 +45,7 @@ impl DefragBuffer {
         self.t_first = TdmaTime::default();
         self.t_last = TdmaTime::default();
         self.num_frags = 0;
-        self.aie_info = None;
+        self.encrypted = false;
         self.buffer = BitBuffer::new_autoexpand(DEFRAG_BUF_INITIAL_LEN);
     }
 }

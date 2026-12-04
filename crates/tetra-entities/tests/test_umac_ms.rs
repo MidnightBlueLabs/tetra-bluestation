@@ -1,10 +1,11 @@
 mod common;
 
-use tetra_config::bluestation::StackMode;
+use tetra_config::bluestation_bs::StackMode;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, PhyBlockNum, Sap, debug};
-use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
+use tetra_core::{BitBuffer, debug};
+use tetra_saps::PhyBlockNum;
 use tetra_saps::tmv::{TmvUnitdataInd, enums::logical_chans::LogicalChannel};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use crate::common::ComponentTest;
 
@@ -27,7 +28,7 @@ fn test_umac_ms() {
             ),
             block_num: PhyBlockNum::Block1,
             logical_channel: LogicalChannel::SchHd,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };
@@ -65,7 +66,7 @@ fn test_umac_frag() {
             ),
             block_num: PhyBlockNum::Block1,
             logical_channel: LogicalChannel::SchHd,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };
@@ -82,7 +83,7 @@ fn test_umac_frag() {
             ),
             block_num: PhyBlockNum::Block1,
             logical_channel: LogicalChannel::SchHd,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };
@@ -120,7 +121,7 @@ fn test_sysinfo() {
             ),
             block_num: PhyBlockNum::Block2,
             logical_channel: LogicalChannel::Bnch,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };
@@ -154,7 +155,7 @@ fn test_sync() {
             // pdu: BitBuffer::from_bitstr("000100000111100100111110000000000110011000000000000101111001"),
             block_num: PhyBlockNum::Block1,
             logical_channel: LogicalChannel::Bsch,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };
@@ -186,7 +187,7 @@ fn test_resource() {
             ),
             block_num: PhyBlockNum::Both,
             logical_channel: LogicalChannel::SchF,
-            crc_pass: true,
+            crc_pass: Some(true),
             scrambling_code: 0,
         }),
     };

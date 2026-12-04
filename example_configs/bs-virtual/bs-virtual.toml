@@ -1,0 +1,81 @@
+# Example configuration for bluestation-bs-virtual
+#
+# Run with:
+#   bluestation-bs-virtual bs-virtual.toml
+#
+# A base station stack without radio. It connects to a Brew backend like a regular base
+# station and presents the subscribers below as registered to its cell. Use it as a testing
+# endpoint, for example against bluestation-network-core (see network-core.toml).
+
+# Uncomment to record debug log
+# debug_log = "./verbose_log_virtual.txt"
+
+# OPTIONAL: a separate file with the [brew] and [[netcom]] sections described below,
+# relative to this file. Its [[netcom]] sections are appended to those in this file;
+# [brew] may be in only one of the two.
+# remote_servers_file = "./remote-servers.toml"
+
+# ISSIs virtually registered to this cell, each with the GSSIs it is attached to:
+#   [issi, [gssi, gssi, ...]]
+# They are registered and affiliated over Brew on every (re)connect, and deaffiliated and
+# deregistered at shutdown. On TetraPack, only 7-digit ISSIs are announced.
+subscribers = [
+    [1000101, [91, 92]],
+    [1000102, [91]],
+    [1000103, []],
+]
+
+# OPTIONAL: seconds (fractions allowed, below 55) that a subscriber above rings before it picks
+# up an individual call made with on/off hook signalling. The subscribers answer every
+# individual call: with on/off hook signalling they ring at once and pick up after this delay,
+# with direct set-up signalling they connect at once. Group calls are not affected. Default: 0
+# incoming_private_call_pickup_delay = 2.5
+
+###############################################################################
+
+# OPTIONAL: voice playback. Calls from the backend to the subscribers above are decoded
+# (TETRA ACELP) and played on a sound card; simultaneous calls are mixed. Requires the ETSI codec
+# tables of the tetra-acelp crate, see crates/tetra-acelp/README.md.
+# [audio]
+# Output device: a case-insensitive part of its name. Omit for the system default device.
+# An unknown name logs the available devices.
+# output_device = "USB"
+
+###############################################################################
+
+# Brew backend, same format as the [brew] section of the bluestation-bs config. Required,
+# here or in the remote_servers_file.
+[brew]
+host = "127.0.0.1"
+port = 9005
+tls = false
+# Optional private CA certificate in PEM format (requires TLS).
+# ca_cert = "./ca-cert.pem"
+# HTTP Basic auth credentials. The username is a string and must not contain ':'
+username = "1000001"
+password = "secret-a"
+# Set to true only for TetraPack, which requires HTTP Digest auth. bluestation-network-core
+# supports only HTTP Basic auth, the default.
+# use_digest_auth = false
+
+# Reconnection delay (seconds)
+# reconnect_delay_secs = 15
+
+# Extra initial jitter playout delay in frames
+# jitter_initial_latency_frames = 0
+
+# Enable SDS forwarding between local and Brew clients. Enabled by default.
+# feature_sds_enabled = true
+
+###############################################################################
+
+# OPTIONAL: Netcom endpoints, same format as the [[netcom]] sections of the bluestation-bs
+# config. The endpoints see the cell like that of a base station: the subscribers above as its
+# registered radios (GetMsStates), the calls taken up from the backend (GetCallStates and
+# CallState telemetry) and the Brew link in connectivity reports; ControlLst suspends that link.
+# SendSds is refused, as there is no air interface to deliver it on.
+# [[netcom]]
+# host = "localhost"
+# port = 9001
+# use_tls = false
+# authorizations = ["Telemetry", "ControlLst"]

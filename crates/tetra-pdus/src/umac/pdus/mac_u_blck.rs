@@ -1,26 +1,29 @@
 use core::fmt;
 
-use tetra_core::BitBuffer;
 use tetra_core::pdu_parse_error::PduParseErr;
+use tetra_core::{BitBuffer, expect_pdu_type};
+
+use crate::umac::enums::mac_pdu_type::MacPduType;
 
 /// Clause 21.4.2.5 MAC-U-BLCK
 #[derive(Debug, Clone)]
 pub struct MacUBlck {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 1
+    /// 1 bit
     pub encrypted: bool,
-    // 10
+    /// 10 bit
     pub event_label: u16,
-    // 4
+    /// 4 bit
     pub reservation_req: u8, // WARNING don't use the regular ReservationRequirement enum, as there is a caveat in the highest two values
 }
 
 impl MacUBlck {
     pub fn from_bitbuf(buf: &mut BitBuffer) -> Result<Self, PduParseErr> {
         // required constant mac_pdu_type
-        let mac_pdu_type = buf.read_field(2, "mac_pdu_type")?;
-        assert!(mac_pdu_type == 3);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::SuppMacUSignal)?;
+
         // required constant supp_pdu_subtype
         let supp_pdu_subtype = buf.read_field(1, "supp_pdu_subtype")?;
         assert!(supp_pdu_subtype == 0);

@@ -1,0 +1,28 @@
+# Passive monitor: one wideband RX covers DL and UL. No transmit is enabled.
+# Run: cargo run --release -p bluestation-mon -- example_configs/mon/mon.toml
+# Optional, at top level: debug_log = "monitor.log"
+
+[sdr]
+dl_freq = 425025000
+ul_freq = 415025000
+device = "driver=uhd"
+ppm_err = -1.5
+# Must cover the 10 MHz duplex spacing plus both channels with room for filter rolloff.
+sample_rate = 16384000
+# rx_antenna = "RX2"   # Set to the port connected to your receive antenna.
+# rx_channel = 0
+# rx_gains = { pga = 50.0 }
+
+[cell]
+mcc = 204
+mnc = 1337
+colour_code = 1
+
+[capture]
+# Wireshark pcap of the decoded Type-1 blocks of the decoded directions, including failed-CRC
+# blocks. Open it with the dissector in contrib/wireshark. Also settable with --capture.
+# out = "capture.pcap"
+
+[decode]
+downlink = true
+uplink = true

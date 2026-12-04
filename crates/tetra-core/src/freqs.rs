@@ -1,3 +1,6 @@
+//! [`FreqInfo`] derives downlink and uplink frequencies in Hz from band, carrier number,
+//! frequency offset and duplex spacing. Default duplex spacings follow ETSI TS 100 392-15 clause 6.
+
 use serde::Deserialize;
 
 /// ETSI TS 100 392-15 V1.5.1 (2011-02), clause 6: Duplex spacing

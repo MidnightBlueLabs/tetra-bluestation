@@ -1,11 +1,12 @@
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{Sap, unimplemented_log};
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_core::unimplemented_log;
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use tetra_pdus::mm::enums::mm_pdu_type_dl::MmPduTypeDl;
 
+/// The MM entity of an MS. A stub: it logs each received PDU as not implemented.
 pub struct MmMs {
     // config: Option<SharedConfig>,
     config: SharedConfig,

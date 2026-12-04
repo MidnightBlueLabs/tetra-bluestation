@@ -1,6 +1,6 @@
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_entities::{MessageQueue, TetraEntityTrait};
-use tetra_saps::sapmsg::SapMsg;
+use tetra_saps::SapMsg;
 
 /// A TETRA component sink for testing purposes
 /// Collects all received SapMsg messages for later inspection

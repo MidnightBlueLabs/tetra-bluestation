@@ -5,35 +5,37 @@ use tetra_core::{BitBuffer, assert_warn, pdu_parse_error::PduParseErr};
 /// Clause 21.4.4.1 SYSINFO Table 21.67 Extended Services and Part 7 Clause A.8.77 Security Information Element
 #[derive(Debug, Clone)]
 pub struct SysinfoExtendedServices {
-    // 1
+    /// 1 bit
     pub auth_required: bool,
-    // 1 opt
+    /// 1 bit, optional
     pub class1_supported: bool,
-    // 1 opt
+    /// 1 bit, optional
     pub class2_supported: bool,
-    // Not a field in the spec, but used in the code
+    /// Not a field in the spec, but used in the code
     pub class3_supported: bool,
-    // 5 opt
+    /// 5 bit, optional
     pub sck_n: Option<u8>,
-    // 1 opt
+    /// 1 bit, optional
     pub dck_retrieval_during_cell_select: Option<bool>,
-    // 1 opt
+    /// 1 bit, optional
     pub dck_retrieval_during_cell_reselect: Option<bool>,
-    // 1 opt
+    /// 1 bit, optional
     pub linked_gck_crypto_periods: Option<bool>,
-    // 2 opt
+    /// 2 bit, optional
     pub short_gck_vn: Option<u8>,
-    // 2
+    /// 2 bit
     pub sdstl_addressing_method: u8,
-    // 1
+    /// 1 bit
     pub gck_supported: bool,
-    // 2
+    /// 2 bit
     pub section: u8,
-    // 7
+    /// 7 bit
     pub section_data: u8,
 }
 
 impl SysinfoExtendedServices {
+    /// With `aie_enabled` false, the two security class bits are read as reserved and no
+    /// class is marked supported.
     pub fn from_bitbuf(buf: &mut BitBuffer, aie_enabled: bool) -> Result<Self, PduParseErr> {
         // Read 3 bits from Security Information Element
         let auth_required = buf.read_field(1, "auth_required")? != 0;

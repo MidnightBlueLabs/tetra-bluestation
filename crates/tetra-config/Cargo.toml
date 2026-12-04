@@ -2,9 +2,27 @@
 name = "tetra-config"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 tetra-core = { workspace = true }
+tetra-pdus = { workspace = true }
+tetra-saps = { workspace = true }
+tetra-crypto = { workspace = true }
+tetra-netcom = { workspace = true }
+
 serde = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 chrono-tz = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tetra-crypto = { workspace = true, features = ["aie-all"] }
+
+[features]
+default = []

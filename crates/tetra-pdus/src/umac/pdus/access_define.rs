@@ -5,27 +5,27 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 /// Clause 21.4.4.3 ACCESS-DEFINE
 #[derive(Debug, Clone)]
 pub struct AccessDefine {
-    // 1
+    /// 1 bit
     pub common_or_assigned_control: bool,
-    // 2
+    /// 2 bit
     pub access_code: u8,
-    // 4
+    /// 4 bit
     pub imm: u8,
-    // 4
+    /// 4 bit
     pub wt: u8,
-    // 4
+    /// 4 bit
     pub nu: u8,
-    // 1
+    /// 1 bit
     pub frame_len_factor: bool,
-    // 4
+    /// 4 bit
     pub ts_pointer: u8,
-    // 3
+    /// 3 bit
     pub min_pdu_prio: u8,
-    // 2
+    /// 2 bit
     pub opt_field_flag: u8,
-    // 16 opt
+    /// 16 bit, optional
     pub subscriber_class: Option<u16>,
-    // 24 opt
+    /// 24 bit, optional
     pub gssi: Option<u32>,
 }
 

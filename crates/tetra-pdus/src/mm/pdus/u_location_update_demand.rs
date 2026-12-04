@@ -8,6 +8,8 @@ use crate::mm::enums::energy_saving_mode::EnergySavingMode;
 use crate::mm::enums::location_update_type::LocationUpdateType;
 use crate::mm::enums::mm_pdu_type_ul::MmPduTypeUl;
 use crate::mm::enums::type34_elem_id_ul::MmType34ElemIdUl;
+use crate::mm::fields::authentication_uplink::AuthenticationUplink;
+use crate::mm::fields::ciphering_parameters::CipheringParameters;
 use crate::mm::fields::class_of_ms::ClassOfMs;
 use crate::mm::fields::group_identity_location_demand::GroupIdentityLocationDemand;
 
@@ -24,10 +26,10 @@ pub struct ULocationUpdateDemand {
     pub location_update_type: LocationUpdateType,
     /// Type1, 1 bits, Request to append LA
     pub request_to_append_la: bool,
-    /// Type1, 1 bits, Cipher control
-    pub cipher_control: bool,
+    // Type1, 1 bits, Cipher control, set if ciphering parameters present
+    // pub cipher_control: bool,
     /// Conditional 10 bits, Ciphering parameters
-    pub ciphering_parameters: Option<u64>,
+    pub ciphering_parameters: Option<CipheringParameters>,
     /// Type2, 24 bits, See note 2,
     pub class_of_ms: Option<ClassOfMs>,
     /// Type2, 3 bits, Energy saving mode
@@ -42,8 +44,8 @@ pub struct ULocationUpdateDemand {
     pub group_identity_location_demand: Option<GroupIdentityLocationDemand>,
     /// Type3, 3 bits, Group report response
     pub group_report_response: Option<Type3FieldGeneric>,
-    /// Type3, 3 bits, See ETSI EN 300 392-7 [8],
-    pub authentication_uplink: Option<Type3FieldGeneric>,
+    /// Type3, 3 bits, See ETSI EN 300 392-7 \[8\],
+    pub authentication_uplink: Option<AuthenticationUplink>,
     /// Type3, 3 bits, See note 2,
     pub extended_capabilities: Option<Type3FieldGeneric>,
     /// Type3, 3 bits, Proprietary
@@ -74,9 +76,9 @@ impl ULocationUpdateDemand {
         let request_to_append_la = buffer.read_field(1, "request_to_append_la")? != 0;
         // Type1
         let cipher_control = buffer.read_field(1, "cipher_control")? != 0;
-        // Conditional
+
         let ciphering_parameters = if cipher_control {
-            Some(buffer.read_field(10, "ciphering_parameters")?)
+            Some(CipheringParameters::from_bitbuf(buffer)?)
         } else {
             None
         };
@@ -86,12 +88,14 @@ impl ULocationUpdateDemand {
 
         // Type2
         let class_of_ms = typed::parse_type2_struct(obit, buffer, ClassOfMs::from_bitbuf)?;
+
         // Type2
         let val = typed::parse_type2_generic(obit, buffer, 3, "energy_saving_mode")?;
         let energy_saving_mode = match val {
             Some(v) => Some(EnergySavingMode::try_from(v).unwrap()), // Never fails
             None => None,
         };
+
         // Type2
         let la_information = typed::parse_type2_generic(obit, buffer, 15, "la_information")?;
         let la_information = match la_information {
@@ -120,7 +124,12 @@ impl ULocationUpdateDemand {
         let group_report_response = typed::parse_type3_generic(obit, buffer, MmType34ElemIdUl::GroupReportResponse)?;
 
         // Type3
-        let authentication_uplink = typed::parse_type3_generic(obit, buffer, MmType34ElemIdUl::AuthenticationUplink)?;
+        let authentication_uplink = typed::parse_type3_struct(
+            obit,
+            buffer,
+            MmType34ElemIdUl::AuthenticationUplink,
+            AuthenticationUplink::from_bitbuf,
+        )?;
 
         // Type3
         let extended_capabilities = typed::parse_type3_generic(obit, buffer, MmType34ElemIdUl::ExtendedCapabilities)?;
@@ -137,7 +146,7 @@ impl ULocationUpdateDemand {
         Ok(ULocationUpdateDemand {
             location_update_type,
             request_to_append_la,
-            cipher_control,
+            // cipher_control,
             ciphering_parameters,
             class_of_ms,
             energy_saving_mode,
@@ -160,11 +169,13 @@ impl ULocationUpdateDemand {
         buffer.write_bits(self.location_update_type as u64, 3);
         // Type1
         buffer.write_bits(self.request_to_append_la as u64, 1);
-        // Type1
-        buffer.write_bits(self.cipher_control as u64, 1);
-        // Conditional
-        if let Some(ref value) = self.ciphering_parameters {
-            buffer.write_bits(*value, 10);
+
+        // Type1 cipher_control followed by optional type2 element
+        if let Some(ref cp) = self.ciphering_parameters {
+            buffer.write_bit(1);
+            cp.to_bitbuf(buffer)?;
+        } else {
+            buffer.write_bit(0);
         }
 
         // Check if any optional field present and place o-bit
@@ -218,7 +229,13 @@ impl ULocationUpdateDemand {
         typed::write_type3_generic(obit, buffer, &self.group_report_response, MmType34ElemIdUl::GroupReportResponse)?;
 
         // Type3
-        typed::write_type3_generic(obit, buffer, &self.authentication_uplink, MmType34ElemIdUl::AuthenticationUplink)?;
+        typed::write_type3_struct(
+            obit,
+            buffer,
+            &self.authentication_uplink,
+            MmType34ElemIdUl::AuthenticationUplink,
+            AuthenticationUplink::to_bitbuf,
+        )?;
 
         // Type3
 
@@ -238,10 +255,10 @@ impl fmt::Display for ULocationUpdateDemand {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "ULocationUpdateDemand {{ location_update_type: {:?} request_to_append_la: {:?} cipher_control: {:?} ciphering_parameters: {:?} class_of_ms: {:?} energy_saving_mode: {:?} la_information: {:?} ssi: {:?} address_extension: {:?} group_identity_location_demand: {:?} group_report_response: {:?} authentication_uplink: {:?} extended_capabilities: {:?} proprietary: {:?} }}",
+            "ULocationUpdateDemand {{ location_update_type: {:?} request_to_append_la: {:?} ciphering_parameters: {:?} class_of_ms: {:?} energy_saving_mode: {:?} la_information: {:?} ssi: {:?} address_extension: {:?} group_identity_location_demand: {:?} group_report_response: {:?} authentication_uplink: {:?} extended_capabilities: {:?} proprietary: {:?} }}",
             self.location_update_type,
             self.request_to_append_la,
-            self.cipher_control,
+            // self.cipher_control,
             self.ciphering_parameters,
             self.class_of_ms,
             self.energy_saving_mode,

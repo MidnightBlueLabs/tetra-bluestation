@@ -6,7 +6,9 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 
 use crate::mm::enums::location_update_type::LocationUpdateType;
 use crate::mm::enums::mm_pdu_type_dl::MmPduTypeDl;
+use crate::mm::enums::reject_cause::RejectCause;
 use crate::mm::enums::type34_elem_id_dl::MmType34ElemIdDl;
+use crate::mm::fields::ciphering_parameters::CipheringParameters;
 
 /// Representation of the D-LOCATION UPDATE REJECT PDU (Clause 16.9.2.9).
 /// The infrastructure sends this message to the MS to indicate that updating in the network is not accepted.
@@ -20,11 +22,11 @@ pub struct DLocationUpdateReject {
     /// Type1, 3 bits, Location update type
     pub location_update_type: LocationUpdateType,
     /// Type1, 5 bits, Reject cause
-    pub reject_cause: u8,
+    pub reject_cause: RejectCause,
     /// Type1, 1 bits, Cipher control
     pub cipher_control: bool,
     /// Conditional 10 bits, See note,
-    pub ciphering_parameters: Option<u64>,
+    pub ciphering_parameters: Option<CipheringParameters>,
     /// Type2, 24 bits, MNI of the MS,
     pub address_extension: Option<u64>,
     /// Type3, Cell type control
@@ -45,12 +47,18 @@ impl DLocationUpdateReject {
         let location_update_type = buffer.read_field(3, "location_update_type")?;
         let location_update_type = LocationUpdateType::try_from(location_update_type).unwrap(); // never fails
         // Type1
-        let reject_cause = buffer.read_field(5, "reject_cause")? as u8;
+        let val = buffer.read_field(5, "reject_cause")?;
+        let reject_cause = RejectCause::try_from(val).unwrap(); // never fails
+
         // Type1
         let cipher_control = buffer.read_field(1, "cipher_control")? != 0;
+
         // Conditional
-        unimplemented!();
-        let ciphering_parameters = if true { Some(0) } else { None };
+        let ciphering_parameters = if cipher_control {
+            Some(CipheringParameters::from_bitbuf(buffer)?)
+        } else {
+            None
+        };
 
         // obit designates presence of any further type2, type3 or type4 fields
         let mut obit = delimiters::read_obit(buffer)?;
@@ -91,8 +99,8 @@ impl DLocationUpdateReject {
         // Type1
         buffer.write_bits(self.cipher_control as u64, 1);
         // Conditional
-        if let Some(ref value) = self.ciphering_parameters {
-            buffer.write_bits(*value, 10);
+        if let Some(ref cp) = self.ciphering_parameters {
+            cp.to_bitbuf(buffer)?;
         }
 
         // Check if any optional field present and place o-bit

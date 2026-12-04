@@ -1,5 +1,5 @@
 use soapysdr;
-use tetra_config::bluestation::{SharedConfig, StackMode, sec_phy_soapy::CfgSoapySdr};
+use tetra_config::bluestation_bs::{SharedConfig, StackMode, sec_phy_soapy::CfgSoapySdr};
 
 use tetra_pdus::phy::traits::rxtx_dev::RxTxDevError;
 
@@ -11,11 +11,38 @@ use super::soapy_time::{ticks_to_time_ns, time_ns_to_ticks};
 type StreamType = ComplexSample;
 const SOAPY_FREQ_OFFSET: f64 = 20000.0;
 
+/// RX centre frequency for monitor mode: midway between the downlink and uplink carriers, so a
+/// single wideband capture covers both. The per-carrier demodulators tune to the absolute
+/// frequencies from this capture, so the DC spike falls between the carriers rather than on one.
+pub fn monitor_rx_center(dl_freq: f64, ul_freq: f64) -> f64 {
+    (dl_freq + ul_freq) / 2.0
+}
+
+#[derive(Debug)]
 pub struct RxResult {
     /// Number of samples read
     pub len: usize,
     /// Sample counter for the first sample read
     pub count: SampleCount,
+}
+
+/// Receive status; timeout and overflow do not terminate a continuous stream.
+#[derive(Debug)]
+pub enum RxRead {
+    Samples(RxResult),
+    Timeout,
+    Overflow,
+}
+
+fn classify_read_error(error: soapysdr::Error) -> Result<RxRead, RxTxDevError> {
+    match error.code {
+        soapysdr::ErrorCode::Timeout => Ok(RxRead::Timeout),
+        soapysdr::ErrorCode::Overflow => Ok(RxRead::Overflow),
+        _ => Err(RxTxDevError::RxStreamError {
+            code: error.code as i32,
+            message: error.to_string(),
+        }),
+    }
 }
 
 pub struct SoapyIo {
@@ -90,7 +117,10 @@ impl SoapyIo {
                 Some(ul_corrected),
             ),
             StackMode::Mon => {
-                unimplemented!("Monitor mode not implemented yet");
+                // Monitor mode captures both carriers at once from a single wideband RX, so the
+                // RX is centred between the downlink and uplink. The per-carrier demodulators tune
+                // to the absolute DL and UL frequencies from this capture. No transmit.
+                (Some(monitor_rx_center(dl_corrected, ul_corrected)), None)
             }
         };
 
@@ -106,6 +136,15 @@ impl SoapyIo {
             // Read the actual sample rate obtained and store it
             // to avoid having to read it again every time it is needed.
             rx_fs = soapycheck!("get RX sample rate", dev.sample_rate(soapysdr::Direction::Rx, rx_ch));
+            if mode == StackMode::Mon && rx_fs <= (dl_corrected - ul_corrected).abs() + 25_000.0 {
+                return Err(soapysdr::Error {
+                    code: soapysdr::ErrorCode::Other,
+                    message: format!(
+                        "Monitor RX sample rate {rx_fs} Hz cannot cover both carriers; choose a sample_rate above {} Hz",
+                        (dl_corrected - ul_corrected).abs() + 25_000.0
+                    ),
+                });
+            }
         }
         let mut tx_fs: f64 = 0.0;
         if tx_enabled {
@@ -195,10 +234,13 @@ impl SoapyIo {
         })
     }
 
-    pub fn receive(&mut self, buffer: &mut [StreamType]) -> Result<RxResult, RxTxDevError> {
+    pub fn receive(&mut self, buffer: &mut [StreamType]) -> Result<RxRead, RxTxDevError> {
         if let Some(rx) = &mut self.rx {
             // RX is enabled
-            match rx.read(&mut [buffer], 1000000) {
+            // Give receive loops a chance to observe cancellation at least every 100 ms
+            // when the driver honors its read timeout.
+            match rx.read(&mut [buffer], 100_000) {
+                Ok(0) => Ok(RxRead::Timeout),
                 Ok(len) => {
                     // Get timestamp, set initial time if not yet set
                     let time = rx.time_ns();
@@ -244,9 +286,9 @@ impl SoapyIo {
                     // This is used in case timestamp is missing.
                     self.rx_next_count = count + len as SampleCount;
 
-                    Ok(RxResult { len, count })
+                    Ok(RxRead::Samples(RxResult { len, count }))
                 }
-                Err(_) => Err(RxTxDevError::RxReadError),
+                Err(error) => classify_read_error(error),
             }
         } else {
             // RX is disabled
@@ -473,4 +515,49 @@ fn open_device(soapy_cfg: &CfgSoapySdr, mode: StackMode) -> Result<(soapysdr::De
     }
 
     Ok((opened_device.dev, sdr_settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_error_classification_preserves_fatal_details() {
+        for code in [
+            soapysdr::ErrorCode::Timeout,
+            soapysdr::ErrorCode::Overflow,
+            soapysdr::ErrorCode::StreamError,
+            soapysdr::ErrorCode::Corruption,
+            soapysdr::ErrorCode::Other,
+        ] {
+            let error = soapysdr::Error {
+                code,
+                message: "driver detail".to_string(),
+            };
+            let message = error.to_string();
+            match code {
+                soapysdr::ErrorCode::Timeout => assert!(matches!(classify_read_error(error), Ok(RxRead::Timeout))),
+                soapysdr::ErrorCode::Overflow => assert!(matches!(classify_read_error(error), Ok(RxRead::Overflow))),
+                _ => assert_eq!(
+                    classify_read_error(error).unwrap_err(),
+                    RxTxDevError::RxStreamError {
+                        code: code as i32,
+                        message
+                    }
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn test_monitor_rx_center_is_midpoint() {
+        // A typical TETRA cell with 10 MHz duplex spacing: the capture is centred between the
+        // carriers, leaving each 5 MHz from DC and well within a 16.384 MHz wide capture.
+        let dl = 425_025_000.0;
+        let ul = 415_025_000.0;
+        let center = monitor_rx_center(dl, ul);
+        assert_eq!(center, 420_025_000.0);
+        assert_eq!((dl - center).abs(), (ul - center).abs());
+        assert!((dl - center).abs() < 16_384_000.0 / 2.0, "both carriers fit the capture band");
+    }
 }

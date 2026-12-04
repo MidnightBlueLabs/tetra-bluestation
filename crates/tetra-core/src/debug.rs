@@ -1,3 +1,9 @@
+//! Logging setup on top of `tracing`, and the [`unimplemented_log!`](crate::unimplemented_log)
+//! and [`assert_warn!`](crate::assert_warn) macros.
+//!
+//! Log lines show an event's `ts` field (by convention the downlink [`TdmaTime`](crate::TdmaTime))
+//! in the line header. Keep the returned [`LogGuards`] alive, or buffered log output stops.
+
 use core::fmt;
 use std::fmt::Write as FmtWrite;
 use std::fs::OpenOptions;
@@ -223,9 +229,7 @@ impl LogGuards {
 /// Sets up logging with maximum verbosity (trace level)
 /// Mainly for unit tests
 pub fn setup_logging_verbose() {
-    let stdout_filter = EnvFilter::new("trace")
-        .add_directive("quinn=info".parse().unwrap())
-        .add_directive("quinn_proto=info".parse().unwrap());
+    let stdout_filter = EnvFilter::new("trace");
 
     setup_logging(stdout_filter, None);
 }
@@ -248,10 +252,6 @@ pub fn get_default_filter() -> EnvFilter {
 
 pub fn get_default_stdout_filter() -> EnvFilter {
     EnvFilter::new("info")
-        // Quinn / QUIC debug logging
-        .add_directive("quinn=info".parse().unwrap())
-        .add_directive("quinn_proto=info".parse().unwrap())
-
         // Hide continuous logs from lower layers
         .add_directive("tetra_entities::messagerouter=warn".parse().unwrap())
         .add_directive("tetra_core::bitbuffer=warn".parse().unwrap())
@@ -275,6 +275,9 @@ pub fn get_default_stdout_filter() -> EnvFilter {
         .add_directive("tetra_entities::cmce=debug".parse().unwrap())
         .add_directive("tetra_entities::sndcp=debug".parse().unwrap())
         .add_directive("tetra_entities::mm=debug".parse().unwrap())
+
+        // Control entity
+        .add_directive("tetra_entities::net_control=debug".parse().unwrap())
 }
 
 fn get_default_logfile_filter() -> EnvFilter {

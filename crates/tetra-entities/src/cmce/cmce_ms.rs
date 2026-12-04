@@ -1,8 +1,7 @@
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
-use tetra_core::Sap;
+use tetra_config::bluestation_bs::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use tetra_pdus::cmce::enums::cmce_pdu_type_dl::CmcePduTypeDl;
 
@@ -10,6 +9,8 @@ use super::subentities::cc_ms::CcMsSubentity;
 use super::subentities::sds_ms::SdsMsSubentity;
 use super::subentities::ss_ms::SsMsSubentity;
 
+/// The CMCE entity of an MS. It routes each received CMCE PDU by its type to its CC, SDS or SS
+/// sub-entity, none of which implements any procedure.
 pub struct CmceMs {
     config: SharedConfig,
 

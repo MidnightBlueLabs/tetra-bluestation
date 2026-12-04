@@ -1,3 +1,25 @@
+# IDE prefs
 .vscode
-/target
-config.toml
+
+# Scratch dirs for agentic stuff
+/.claude
+CLAUDE.md
+/.github/copilot-instructions.md
+/AGENTS.md
+
+# TETRA standard documents
+.sources
+
+# Folders for local bookkeeping
+.issues
+.logs
+.plan
+
+# Compiled artifacts
+target
+
+# Output of infra_helper (private keys, passwords and configurations)
+my_infra/
+
+# Helper script
+dispatch.sh

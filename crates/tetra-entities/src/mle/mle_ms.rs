@@ -1,18 +1,23 @@
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Sap, unimplemented_log};
+use tetra_core::{BitBuffer, unimplemented_log};
 use tetra_saps::lcmc::LcmcMleUnitdataInd;
 use tetra_saps::lmm::LmmMleUnitdataInd;
 use tetra_saps::ltpd::LtpdMleUnitdataInd;
 use tetra_saps::tla::TlaTlDataReqBl;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use tetra_pdus::mle::enums::mle_pdu_type_dl::MlePduTypeDl;
 use tetra_pdus::mle::enums::mle_protocol_discriminator::MleProtocolDiscriminator;
 use tetra_pdus::mle::pdus::d_mle_sync::DMleSync;
 use tetra_pdus::mle::pdus::d_mle_sysinfo::DMleSysinfo;
 
+/// The MLE entity of an MS.
+///
+/// Routes received TL-SDUs to MM or CMCE by their protocol discriminator, and adds the
+/// discriminator to the PDUs of MM and CMCE. Received MLE PDUs are not implemented; SYNC and
+/// SYSINFO are parsed but not used.
 pub struct MleMs {
     self_component: TetraEntity,
     config: SharedConfig,
@@ -120,6 +125,7 @@ impl MleMs {
                 //     .create_handle(prim.main_address, prim.link_id, prim.endpoint_id, message.dltime);
                 let m = LmmMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     handle: 0, // handle,
                     received_address: prim.main_address,
                 };
@@ -137,6 +143,7 @@ impl MleMs {
                 //     .create_handle(prim.main_address, prim.link_id, prim.endpoint_id, message.dltime);
                 let m = LcmcMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     handle: 0, // handle,
                     received_tetra_address: prim.main_address,
                     endpoint_id: prim.endpoint_id,
@@ -155,6 +162,7 @@ impl MleMs {
             MleProtocolDiscriminator::Sndcp => {
                 let m = LtpdMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     endpoint_id: prim.endpoint_id,
                     link_id: prim.link_id,
                     received_tetra_address: prim.main_address,
@@ -164,7 +172,7 @@ impl MleMs {
                 let msg = SapMsg {
                     sap: Sap::LcmcSap,
                     src: self.self_component,
-                    dest: TetraEntity::Cmce,
+                    dest: TetraEntity::Sndcp,
                     msg: SapMsgInner::LtpdMleUnitdataInd(m),
                 };
                 queue.push_back(msg);
@@ -210,6 +218,7 @@ impl MleMs {
                 //     .create_handle(prim.main_address, prim.link_id, prim.endpoint_id, message.dltime);
                 let m = LmmMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     handle: 0, // handle,
                     received_address: prim.main_address,
                 };
@@ -228,6 +237,7 @@ impl MleMs {
                 //     .create_handle(prim.main_address, prim.link_id, prim.endpoint_id, message.dltime);
                 let m = LcmcMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     handle: 0, // handle,
                     endpoint_id: prim.endpoint_id,
                     link_id: prim.link_id,
@@ -246,6 +256,7 @@ impl MleMs {
             MleProtocolDiscriminator::Sndcp => {
                 let m = LtpdMleUnitdataInd {
                     sdu,
+                    aie_encryption: prim.aie_encryption,
                     endpoint_id: prim.endpoint_id,
                     link_id: prim.link_id,
                     received_tetra_address: prim.main_address,

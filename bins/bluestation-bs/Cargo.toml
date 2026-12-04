@@ -2,6 +2,10 @@
 name = "bluestation-bs"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "bluestation-bs"
@@ -10,12 +14,22 @@ path = "src/main.rs"
 [dependencies]
 tetra-core = { workspace = true }
 tetra-config = { workspace = true }
-tetra-saps = { workspace = true }
 tetra-entities = { workspace = true }
+# Also forwards the `aie-*` features
+tetra-crypto = { workspace = true }
 
 clap = { workspace = true }
-ctrlc = { workspace = true }
-rustls = { version = "0.23", default-features = false }
+ctrlc = { workspace = true, features = ["termination"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-tracing-appender = { workspace = true }
+
+[features]
+default = ["net-transport-websocket", "aie-all"]
+
+net-transport-websocket = ["tetra-entities/net-transport-websocket"]
+
+# Air interface encryption algorithms compiled in (all by default). Using them additionally
+# requires the approval in the config's [security] section, see `bluestation-bs --approve-aie`.
+aie-tea1 = ["tetra-crypto/aie-tea1"]
+aie-tea2 = ["tetra-crypto/aie-tea2"]
+aie-tea3 = ["tetra-crypto/aie-tea3"]
+aie-all = ["tetra-crypto/aie-all"]

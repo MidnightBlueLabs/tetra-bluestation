@@ -1,13 +1,131 @@
 mod common;
 
-use tetra_config::bluestation::StackMode;
+use tetra_config::bluestation_bs::{CircuitState, CircuitStreamDest, CircuitStreamSrc, StackMode, TetraCircuit};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Layer2Service, PhyBlockNum, Sap, SsiType, TdmaTime, TetraAddress, debug};
+use tetra_core::{AieAlg, BitBuffer, SecurityClass, SsiType, TdmaTime, TetraAddress, debug};
+use tetra_crypto::components::aie::{
+    self,
+    keys::{Cck, Dck},
+};
+use tetra_entities::umac::subcomp::aie::UmacAieHelper;
+use tetra_saps::PhyBlockNum;
+use tetra_saps::control::enums::communication_type::CommunicationType;
+use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
+use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
+use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::lmm::LmmMleUnitdataReq;
-use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
+use tetra_saps::tma::TmaUnitdataReq;
+use tetra_saps::tmd::TmdCircuitDataInd;
 use tetra_saps::tmv::{TmvUnitdataInd, enums::logical_chans::LogicalChannel};
+use tetra_saps::{Layer2Service, Sap, SapMsg, SapMsgInner};
 
 use crate::common::ComponentTest;
+
+/// Builds an SCH/F block holding a single MAC-DATA PDU with the given length indication, carrying a
+/// BL-UDATA with an MM-discriminated TL-SDU. Remaining bits are zero.
+fn build_schf_mac_data(ssi: u32, length_ind: u8) -> SapMsg {
+    let mut pdu = BitBuffer::new(268);
+    pdu.write_bits(0, 2); // MAC PDU type: MAC-DATA
+    pdu.write_bits(0, 1); // Fill bit indication
+    pdu.write_bits(0, 1); // Encrypted flag
+    pdu.write_bits(0, 2); // Address type: SSI
+    pdu.write_bits(ssi as u64, 24);
+    pdu.write_bits(0, 1); // Length indication follows
+    pdu.write_bits(length_ind as u64, 6);
+    pdu.write_bits(0b0010, 4); // LLC: BL-UDATA without FCS
+    pdu.write_bits(0b001, 3); // MLE protocol discriminator: MM
+    pdu.seek(0);
+
+    SapMsg {
+        sap: Sap::TmvSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+            pdu,
+            block_num: PhyBlockNum::Both,
+            logical_channel: LogicalChannel::SchF,
+            crc_pass: Some(true),
+            scrambling_code: 864282631,
+        }),
+    }
+}
+
+fn run_mac_data_to_mm(length_ind: u8) -> usize {
+    let dltime = TdmaTime::default().add_timeslots(2);
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac, TetraEntity::Llc, TetraEntity::Mle], vec![TetraEntity::Mm]);
+    test.submit_message(build_schf_mac_data(1234, length_ind));
+    test.run_stack(Some(1));
+    test.dump_sinks().len()
+}
+
+#[test]
+fn test_in_mac_data_reserved_length_ind_is_discarded() {
+    // Table 21.46: 0b000001 and 0b111001..=0b111100 are reserved, 0b111101 is only defined on QAM
+    debug::setup_logging_verbose();
+    for length_ind in [0b000001, 0b111001, 0b111010, 0b111011, 0b111100, 0b111101] {
+        assert_eq!(
+            run_mac_data_to_mm(length_ind),
+            0,
+            "length_ind {:#08b} must be discarded",
+            length_ind
+        );
+    }
+}
+
+#[test]
+fn test_in_mac_data_max_length_ind_is_delivered() {
+    // 0b111000 is the highest defined length indication; it exceeds SCH/F and is truncated to the slot
+    debug::setup_logging_verbose();
+    assert_eq!(run_mac_data_to_mm(0b111000), 1);
+}
+
+fn build_stealing_req(sdu_len: usize) -> SapMsg {
+    let mut timeslots = [false; 4];
+    timeslots[1] = true;
+    SapMsg {
+        sap: Sap::TmaSap,
+        src: TetraEntity::Llc,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmaUnitdataReq(TmaUnitdataReq {
+            req_handle: 0,
+            pdu: BitBuffer::new(sdu_len),
+            main_address: TetraAddress {
+                ssi_type: SsiType::Issi,
+                ssi: 1234,
+            },
+            endpoint_id: 0,
+            stealing_permission: true,
+            subscriber_class: 0,
+            air_interface_encryption: None,
+            stealing_repeats_flag: None,
+            data_category: None,
+            chan_alloc: Some(CmceChanAllocReq {
+                usage: None,
+                carrier: None,
+                timeslots,
+                alloc_type: ChanAllocType::Replace,
+                ul_dl_assigned: UlDlAssignment::Both,
+            }),
+            tx_reporter: None,
+        }),
+    }
+}
+
+#[test]
+fn test_out_stealing_sdu_sizes() {
+    // A MAC-RESOURCE header with an SSI and no optional elements is 43 bits, so SDUs of 78..=81 bits
+    // fill the 124 bit STCH half slot exactly or need their length indication rounded past its end.
+    // Larger SDUs do not fit a half slot and fall back to the MCCH.
+    debug::setup_logging_verbose();
+    for sdu_len in [0, 77, 78, 79, 80, 81, 82, 200] {
+        let dltime = TdmaTime::default().add_timeslots(2);
+        let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+        test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+        test.submit_message(build_stealing_req(sdu_len));
+        test.run_stack(Some(8));
+    }
+}
 
 #[test]
 fn test_in_fragmented_sch_hu_and_sch_f() {
@@ -22,7 +140,7 @@ fn test_in_fragmented_sch_hu_and_sch_f() {
         pdu: BitBuffer::from_bitstr(test_vec1),
         block_num: PhyBlockNum::Block1,
         logical_channel: LogicalChannel::SchHu,
-        crc_pass: true,
+        crc_pass: Some(true),
         scrambling_code: 864282631,
     };
     let test_sapmsg1 = SapMsg {
@@ -35,7 +153,7 @@ fn test_in_fragmented_sch_hu_and_sch_f() {
         pdu: BitBuffer::from_bitstr(test_vec2),
         block_num: PhyBlockNum::Both,
         logical_channel: LogicalChannel::SchF,
-        crc_pass: true,
+        crc_pass: Some(true),
         scrambling_code: 864282631,
     };
     let test_sapmsg2 = SapMsg {
@@ -80,7 +198,7 @@ fn test_in_fragmented_sch_hu_and_sch_hu() {
         pdu: BitBuffer::from_bitstr(test_vec1),
         block_num: PhyBlockNum::Block1,
         logical_channel: LogicalChannel::SchHu,
-        crc_pass: true,
+        crc_pass: Some(true),
         scrambling_code: 864282631,
     };
     let test_sapmsg1 = SapMsg {
@@ -93,7 +211,7 @@ fn test_in_fragmented_sch_hu_and_sch_hu() {
         pdu: BitBuffer::from_bitstr(test_vec2),
         block_num: PhyBlockNum::Block1,
         logical_channel: LogicalChannel::SchHu,
-        crc_pass: true,
+        crc_pass: Some(true),
         scrambling_code: 864282631,
     };
     let test_sapmsg2 = SapMsg {
@@ -103,7 +221,7 @@ fn test_in_fragmented_sch_hu_and_sch_hu() {
         msg: SapMsgInner::TmvUnitdataInd(test_prim2),
     };
 
-    // Setup testing stack
+    // Setup testing stack. The sender must be registered for MLE to pass its SDS on.
     let mut test = ComponentTest::new(StackMode::Bs, Some(dltime_vec1));
     let components = vec![TetraEntity::Umac, TetraEntity::Llc, TetraEntity::Mle];
     let sinks: Vec<TetraEntity> = vec![
@@ -111,6 +229,7 @@ fn test_in_fragmented_sch_hu_and_sch_hu() {
         TetraEntity::Cmce,
     ];
     test.populate_entities(components, sinks);
+    test.state.with_subscribers(|s| s.register(2040814, None, None));
 
     // Submit and process message
     test.submit_message(test_sapmsg1);
@@ -143,7 +262,7 @@ fn test_out_fragmented_resource() {
         layer2service: Layer2Service::Acknowledged,
         stealing_permission: false,
         stealing_repeats_flag: false,
-        encryption_flag: false,
+        aie_encryption: false,
         is_null_pdu: false,
         tx_reporter: None,
     };
@@ -165,4 +284,221 @@ fn test_out_fragmented_resource() {
     test.run_stack(Some(8));
 
     tracing::info!("Validation of result not implemented");
+}
+
+const TALKER: u32 = 1234;
+const PLAIN_SDU: &str =
+    "0010010110011100001111000001111101010110011001100101010100111100001110000111100001111000011110000111100001111000011110000";
+
+/// Class 3 cell with TALKER registered with a DCK, transmitting on a group call on ts 2.
+fn setup_call_on_ts2(test: &ComponentTest, aie: Option<AieAlg>) {
+    test.state.with_crypto_state(|cs| {
+        cs.cck_set_current(Cck {
+            cck_id: 1,
+            key: [0x22; 10],
+        });
+        cs.class_switch(SecurityClass::Class3).unwrap();
+    });
+    test.state.with_subscribers(|s| {
+        s.register(
+            TALKER,
+            Some(Dck {
+                issi: TALKER,
+                key: [0x33; 10],
+            }),
+            Some(AieAlg::Tea2),
+        )
+    });
+    let circuit = TetraCircuit {
+        call_id: 1,
+        state: CircuitState::new_tx(),
+        setup_retrans: Default::default(),
+        has_alerted: false,
+        hangtime_at_release: false,
+        dl1_source: CircuitStreamDest::Local(Some(2)),
+        ul1_source: CircuitStreamSrc::Local(Some(2)),
+        usage_id: 4,
+        dl2_source: None,
+        ul2_source: None,
+        usage2_id: None,
+        is_duplex: false,
+        hook_on_off: false,
+        comm_type: CommunicationType::P2mp,
+        floor: Some(TALKER),
+        caller: TALKER,
+        callee: 870000,
+        is_local_origin: true,
+        is_mobile_terminated: false,
+        brew_origin_uuid: None,
+        is_etee_encrypted: false,
+        aie,
+        t_start: TdmaTime::default(),
+    };
+    test.state.with_circuits(|c| c.put_circuit(circuit));
+}
+
+/// Receives a MAC-U-SIGNAL on the STCH of ts 2, as sent by TALKER with or without encryption, in
+/// the given half slot. Returns the TM-SDU, sender and AIE indication passed to the LLC.
+fn receive_mac_u_signal(encrypted_call: bool, block_num: PhyBlockNum) -> (String, u32, bool) {
+    // The uplink block is handled two timeslots after it was sent on ts 2
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+    let ul_time = dltime.add_timeslots(-2);
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Llc]);
+    let aie = encrypted_call.then_some(AieAlg::Tea2);
+    setup_call_on_ts2(&test, aie);
+
+    let mut sdu = BitBuffer::from_bitstr(PLAIN_SDU);
+    if encrypted_call {
+        let talker = TetraAddress::new(TALKER, SsiType::Issi);
+        let (eck, alg) = UmacAieHelper::new(test.config.clone(), test.state.clone())
+            .get_eck(&talker)
+            .unwrap();
+        // The second half slot is encrypted with KSS(216) onwards (TS 100 392-7 table 6.4)
+        let kss_offset = if block_num == PhyBlockNum::Block2 { 216 } else { 0 };
+        aie::crypt::crypt_kss(&mut sdu, PLAIN_SDU.len(), alg, &eck, ul_time, true, kss_offset);
+        sdu.seek(0);
+        assert_ne!(sdu.to_bitstr(), PLAIN_SDU);
+    }
+    let mut pdu = BitBuffer::new(3 + PLAIN_SDU.len());
+    pdu.write_bits(0b11, 2); // MAC PDU type: MAC-U-SIGNAL
+    pdu.write_bits(0, 1); // Second half slot not stolen
+    pdu.copy_bits(&mut sdu, PLAIN_SDU.len());
+    pdu.seek(0);
+    test.submit_message(SapMsg {
+        sap: Sap::TmvSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+            pdu,
+            block_num,
+            logical_channel: LogicalChannel::Stch,
+            crc_pass: Some(true),
+            scrambling_code: 864282631,
+        }),
+    });
+    test.run_stack(Some(1));
+
+    let msgs = test.dump_sinks();
+    let [msg] = msgs.as_slice() else {
+        panic!("expected one TM-SDU for the LLC, got {:?}", msgs);
+    };
+    let SapMsgInner::TmaUnitdataInd(prim) = &msg.msg else {
+        panic!("expected TMA-UNITDATA indication, got {:?}", msg);
+    };
+    assert_eq!(prim.endpoint_id, 2, "received on ts 2");
+    (prim.pdu.as_ref().unwrap().to_bitstr(), prim.main_address.ssi, prim.aie_encryption)
+}
+
+#[test]
+fn test_in_mac_u_signal_decrypted_on_encrypted_channel() {
+    tetra_crypto::require_aie!(Tea2);
+    // MAC-U-SIGNAL carries no encryption flag. On an encrypted channel its TM-SDU is protected
+    // like the traffic, with the keys of the transmitting MS (TS 100 392-7 clause 6.7.1.3).
+    debug::setup_logging_verbose();
+    assert_eq!(
+        receive_mac_u_signal(true, PhyBlockNum::Block1),
+        (PLAIN_SDU.to_string(), TALKER, true)
+    );
+}
+
+#[test]
+fn test_in_mac_u_signal_decrypted_in_second_half_slot() {
+    tetra_crypto::require_aie!(Tea2);
+    debug::setup_logging_verbose();
+    assert_eq!(
+        receive_mac_u_signal(true, PhyBlockNum::Block2),
+        (PLAIN_SDU.to_string(), TALKER, true)
+    );
+}
+
+#[test]
+fn test_in_mac_u_signal_clear_on_clear_channel() {
+    debug::setup_logging_verbose();
+    assert_eq!(
+        receive_mac_u_signal(false, PhyBlockNum::Block1),
+        (PLAIN_SDU.to_string(), TALKER, false)
+    );
+}
+
+/// 274 bits of speech, two frames of 137 bits, one bit per byte as received from the LMAC.
+fn speech_bits() -> Vec<u8> {
+    (0..274).map(|i| u8::from((i * 7 + i / 3) % 5 < 2)).collect()
+}
+
+/// Receives speech from TALKER on the encrypted ts 2, which loops it back to the downlink.
+/// Returns the TCH/S blocks transmitted on ts 2, decrypted with the downlink key of the call.
+fn loop_back_encrypted_speech(talker_has_keys: bool) -> Vec<Vec<u8>> {
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+    let ul_time = dltime.add_timeslots(-2);
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+    setup_call_on_ts2(&test, Some(AieAlg::Tea2));
+    let helper = UmacAieHelper::new(test.config.clone(), test.state.clone());
+    let slot = test.state.with_circuits(|c| c.mac_slot(2)).unwrap();
+
+    // The MS encrypts its traffic with its own DCK (TS 100 392-7 clause 6.5.0)
+    let (ul_eck, ul_alg) = helper.traffic_key_ul(&slot).unwrap();
+    let mut data = speech_bits();
+    let mut buf = BitBuffer::from_bitarr(&data);
+    aie::crypt::crypt(&mut buf, 274, ul_alg, &ul_eck, ul_time, true);
+    buf.seek(0);
+    buf.to_bitarr(&mut data);
+    assert_ne!(data, speech_bits());
+    if !talker_has_keys {
+        test.state.with_subscribers(|s| s.deregister(TALKER));
+    }
+
+    test.submit_message(SapMsg {
+        sap: Sap::TmdSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmdCircuitDataInd(TmdCircuitDataInd { ts: 2, data }),
+    });
+    test.run_stack(Some(12));
+
+    // Traffic to the group is encrypted with the CCK
+    let (dl_eck, dl_alg) = helper.traffic_key_dl(&slot).unwrap();
+    test.dump_sinks()
+        .into_iter()
+        .filter_map(|msg| match msg.msg {
+            SapMsgInner::TmvUnitdataReq(slot) if slot.ts.t == 2 => Some((slot.ts, slot.blk1?)),
+            _ => None,
+        })
+        .filter(|(_, blk)| blk.logical_channel == LogicalChannel::TchS)
+        .map(|(ts, blk)| {
+            let mut tch = blk.mac_block;
+            tch.seek(0);
+            aie::crypt::crypt(&mut tch, 274, dl_alg, &dl_eck, ts, false);
+            tch.seek(0);
+            let mut bits = vec![0u8; 274];
+            tch.to_bitarr(&mut bits);
+            bits
+        })
+        .collect()
+}
+
+#[test]
+fn test_traffic_decrypted_and_reencrypted_on_encrypted_channel() {
+    tetra_crypto::require_aie!(Tea2);
+    // Uplink speech is decrypted with the talker's DCK, and the loopback to the group is
+    // encrypted with the CCK. Idle frames on the encrypted channel are encrypted as well.
+    debug::setup_logging_verbose();
+    let blocks = loop_back_encrypted_speech(true);
+    assert!(blocks.len() >= 2, "expected TCH/S on ts 2, got {}", blocks.len());
+    assert!(
+        blocks.contains(&speech_bits()),
+        "looped back speech should decrypt with the group key"
+    );
+    assert!(blocks.iter().all(|b| *b == speech_bits() || b.iter().all(|&bit| bit == 0)));
+}
+
+#[test]
+fn test_traffic_discarded_without_talker_keys() {
+    tetra_crypto::require_aie!(Tea2);
+    // Undecipherable uplink traffic is not passed on, so only (encrypted) silence is sent
+    debug::setup_logging_verbose();
+    let blocks = loop_back_encrypted_speech(false);
+    assert!(!blocks.is_empty(), "expected TCH/S on ts 2");
+    assert!(blocks.iter().all(|b| b.iter().all(|&bit| bit == 0)));
 }

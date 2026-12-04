@@ -1,10 +1,13 @@
 use std::cmp::min;
 
+use crate::umac::subcomp::aie::UmacAieHelper;
 use crate::umac::subcomp::fillbits;
-use tetra_core::{BitBuffer, TxReporter};
+use tetra_core::{BitBuffer, TdmaTime};
+use tetra_crypto::components::aie;
 use tetra_pdus::umac::fields::channel_allocation::ChanAllocElement;
 use tetra_pdus::umac::pdus::mac_resource::MAC_RESOURCE_LENGTH_FRAG_START;
 use tetra_pdus::umac::pdus::{mac_end_dl::MacEndDl, mac_frag_dl::MacFragDl, mac_resource::MacResource};
+use tetra_saps::TxReporter;
 
 #[derive(Debug)]
 pub struct BsFragger {
@@ -27,6 +30,7 @@ impl BsFragger {
         assert!(sdu.get_pos() == 0, "SDU must be at the start of the buffer");
         // We set the length field now. If we do fragmentation, we'll set it to -1 later.
         // resource.update_len_and_fill_ind(sdu.get_len());
+
         BsFragger {
             resource,
             chan_alloc: None,
@@ -41,7 +45,7 @@ impl BsFragger {
     /// Then, writes as many SDU bits as possible.
     /// Returns true if the entire SDU was consumed, false if the PDU is fragmented
     /// and more chunks are needed.
-    fn get_resource_chunk(&mut self, mac_block: &mut BitBuffer) -> bool {
+    fn get_resource_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
         // Some sanity checks
         assert!(self.sdu.get_pos() == 0, "SDU must be at the start of the buffer");
         assert!(!self.mac_hdr_is_written, "MAC header should not be written yet");
@@ -56,7 +60,7 @@ impl BsFragger {
         let slot_cap_bits = mac_block.get_len_remaining();
         let num_fill_bits = fillbits::addition::compute_required(hdr_len_bits + sdu_len_bits, slot_cap_bits);
         let total_len_bits = hdr_len_bits + sdu_len_bits + num_fill_bits;
-        let total_len_bytes = total_len_bits / 8;
+        let total_len_bytes = total_len_bits.div_ceil(8);
 
         // Check if we can fit all in a single MAC-RESOURCE
         if total_len_bits <= slot_cap_bits {
@@ -72,17 +76,15 @@ impl BsFragger {
             self.resource.length_ind = total_len_bytes as u8;
             self.resource.fill_bits = num_fill_bits > 0;
 
+            self.write_resource_encrypt_if_needed(mac_block, sdu_len_bits, t, aie);
+            fillbits::addition::write(mac_block, Some(num_fill_bits));
+
             tracing::debug!(
                 "-> {:?} sdu {}",
                 self.resource,
                 self.sdu
-                    .raw_dump_bin(false, false, self.sdu.get_pos(), self.sdu.get_pos() + sdu_len_bits)
+                    .raw_dump_bin(false, false, self.sdu.get_pos() - sdu_len_bits, self.sdu.get_pos())
             );
-
-            // Write MAC-RESOURCE header, followed by TM-SDU, to MAC block
-            self.resource.to_bitbuf(mac_block);
-            mac_block.copy_bits(&mut self.sdu, sdu_len_bits);
-            fillbits::addition::write(mac_block, Some(num_fill_bits));
 
             // We're done with this packet
             self.mac_hdr_is_written = true;
@@ -105,7 +107,6 @@ impl BsFragger {
             // allocation information with a fragmented message then that information shall be included within the MAC-END PDU
             // and shall not be included within the MAC-RESOURCE PDU."
             if self.resource.chan_alloc_element.is_some() {
-
                 // Move the chan_alloc element out of the resource and into the fragger state
                 self.chan_alloc = self.resource.chan_alloc_element.clone();
                 self.resource.chan_alloc_element = None;
@@ -131,16 +132,15 @@ impl BsFragger {
             // No fill bits are allowed.
             self.resource.fill_bits = false;
 
+            self.write_resource_encrypt_if_needed(mac_block, sdu_space_bits, t, aie);
+            fillbits::addition::write(mac_block, None);
+
             tracing::debug!(
                 "-> Fragged {:?} sdu {}",
                 self.resource,
                 self.sdu
-                    .raw_dump_bin(false, false, self.sdu.get_pos(), self.sdu.get_pos() + sdu_space_bits)
+                    .raw_dump_bin(false, false, self.sdu.get_pos() - sdu_space_bits, self.sdu.get_pos())
             );
-
-            self.resource.to_bitbuf(mac_block);
-            mac_block.copy_bits(&mut self.sdu, sdu_space_bits);
-            fillbits::addition::write(mac_block, None);
 
             // More fragments follow
             self.mac_hdr_is_written = true;
@@ -148,13 +148,58 @@ impl BsFragger {
         }
     }
 
+    /// Writes the MAC-RESOURCE header followed by `sdu_bits` SDU bits, encrypted if possible.
+    fn write_resource_encrypt_if_needed(&mut self, mac_block: &mut BitBuffer, sdu_bits: usize, t: TdmaTime, aie: &Option<UmacAieHelper>) {
+        let Some(aie) = aie else {
+            if let Err(e) = self.resource.to_bitbuf(mac_block) {
+                tracing::error!("failed writing {:?}: {:?}", self.resource, e);
+            }
+            mac_block.copy_bits(&mut self.sdu, sdu_bits);
+            return;
+        };
+
+        // An assigned channel inherits the encryption state of the PDU carrying the channel
+        // allocation (TS 100 392-7 clause 6.7.1.3), which is thus decided by the call on that channel.
+        let chan_alloc_encrypted = self
+            .resource
+            .chan_alloc_element
+            .as_ref()
+            .or(self.chan_alloc.as_ref())
+            .map(|ca| aie.chan_alloc_is_encrypted(ca));
+        let encrypt = chan_alloc_encrypted.unwrap_or(true);
+        let encrypted = aie.write_mac_resource(&mut self.resource, &mut self.sdu, sdu_bits, mac_block, t, encrypt);
+        if chan_alloc_encrypted == Some(true) && !encrypted {
+            tracing::warn!(
+                "-> keys unavailable for {:?}, channel allocation of encrypted call sent in clear",
+                self.resource.addr
+            );
+        }
+    }
+
     /// After MAC-RESOURCE was output using get_first_chunk, call this function to consume
     /// next chunks. Based on capacity, will determine whether to make a MAC-FRAG or
     /// MAC-END.
-    /// Returns true when MAC-END (DL) was created and no further fragments are needed
-    fn get_frag_or_end_chunk(&mut self, mac_block: &mut BitBuffer) -> bool {
+    /// Returns true when MAC-END (DL) was created and no further fragments are needed,
+    /// or when the PDU had to be discarded.
+    fn get_frag_or_end_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
         // Some sanity checks
         assert!(self.mac_hdr_is_written, "MAC header should be previously written");
+
+        // The encryption mode of the MAC-RESOURCE applies to all fragments. Retrieve the key before
+        // writing anything, so that nothing is sent in clear while the PDU is flagged as encrypted.
+        let eck = if self.resource.encryption_mode != 0 {
+            let eck = aie.as_ref().zip(self.resource.addr).and_then(|(aie, addr)| aie.get_eck(&addr));
+            if eck.is_none() {
+                tracing::warn!("-> key unavailable for encrypted fragmented PDU, discarding");
+                if let Some(tx_reporter) = self.tx_reporter.take() {
+                    tx_reporter.mark_discarded();
+                }
+                return true;
+            }
+            eck
+        } else {
+            None
+        };
 
         // Check if we can fit all in a MAC-END message
         let sdu_bits = self.sdu.get_len_remaining();
@@ -187,9 +232,14 @@ impl BsFragger {
                     .raw_dump_bin(false, false, self.sdu.get_pos(), self.sdu.get_pos() + sdu_bits)
             );
 
-            // Write MAC-END header followed by TM-SDU
+            // Write MAC-END header followed by TM-SDU. When encrypted, the channel allocation
+            // element (last header element) is encrypted along with the TM-SDU.
             pdu.to_bitbuf(mac_block);
             mac_block.copy_bits(&mut self.sdu, sdu_bits);
+            if let Some((eck, alg)) = &eck {
+                let chan_alloc_len = pdu.chan_alloc_element.as_ref().map_or(0, |ca| ca.compute_len());
+                aie::crypt::encrypt_dl(mac_block, chan_alloc_len + sdu_bits, eck, *alg, t);
+            }
 
             // Write fill bits (if needed)
             if num_fill_bits > 0 {
@@ -222,6 +272,9 @@ impl BsFragger {
 
             pdu.to_bitbuf(mac_block);
             mac_block.copy_bits(&mut self.sdu, sdu_bits_in_frag);
+            if let Some((eck, alg)) = &eck {
+                aie::crypt::encrypt_dl(mac_block, sdu_bits_in_frag, eck, *alg, t);
+            }
 
             if num_fill_bits > 0 {
                 mac_block.write_bit(1);
@@ -236,7 +289,7 @@ impl BsFragger {
     /// First chunk is the provided resource, possibly changed to indicate fragmentation.
     /// Subsequent chunks are MAC-FRAG or MAC-END.
     /// Returns bool is_fully_transmitted
-    pub fn get_next_chunk(&mut self, mac_block: &mut BitBuffer) -> bool {
+    pub fn get_next_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
         assert!(!self.is_fully_transmitted, "all fragments have already been produced");
         assert!(
             mac_block.get_len_written() % 8 == 0 || mac_block.get_len_remaining() == 0,
@@ -245,10 +298,10 @@ impl BsFragger {
 
         self.is_fully_transmitted = if !self.mac_hdr_is_written {
             // First chunk, write MAC-RESOURCE
-            self.get_resource_chunk(mac_block)
+            self.get_resource_chunk(mac_block, t, aie)
         } else {
             // Subsequent chunks, write MAC-FRAG or MAC-END
-            self.get_frag_or_end_chunk(mac_block)
+            self.get_frag_or_end_chunk(mac_block, t, aie)
         };
 
         // If we're done now, we'll report the PDUs full transmission.
@@ -266,7 +319,7 @@ impl Drop for BsFragger {
     fn drop(&mut self) {
         if !self.is_fully_transmitted
             && let Some(tx_reporter) = &self.tx_reporter
-            && tx_reporter.get_state() == tetra_core::TxState::Pending
+            && tx_reporter.get_state() == tetra_saps::TxState::Pending
         {
             tx_reporter.mark_discarded();
         }
@@ -275,15 +328,20 @@ impl Drop for BsFragger {
 
 #[cfg(test)]
 mod tests {
+    use crate::umac::subcomp::aie::tests::{
+        CCK, GROUP_ALG, GSSI, ISSI, class3_helper, gssi_addr, issi_addr, put_test_circuit, set_test_groups,
+    };
     use crate::umac::subcomp::bs_sched::{SCH_F_CAP, SCH_HD_CAP};
     use tetra_core::{
-        TxState,
         address::{SsiType, TetraAddress},
         debug,
     };
     use tetra_pdus::umac::pdus::mac_resource::MAC_RESOURCE_LENGTH_FRAG_START;
+    use tetra_saps::TxState;
     use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
     use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
+
+    const T: TdmaTime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
 
     use super::*;
     fn get_default_resource() -> MacResource {
@@ -313,7 +371,7 @@ mod tests {
         let mut mac_block = BitBuffer::new(SCH_F_CAP);
 
         let mut fragger = BsFragger::new(pdu, sdu, None);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
 
         assert!(done, "Should be done in single chunk");
@@ -330,7 +388,7 @@ mod tests {
         let mut fragger = BsFragger::new(pdu, sdu, None);
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacResource::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -340,7 +398,7 @@ mod tests {
         assert!(!done, "Should take four blocks");
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacFragDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -350,7 +408,7 @@ mod tests {
         assert!(!done, "Should take four blocks");
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacFragDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -360,7 +418,7 @@ mod tests {
         assert!(!done, "Should take four blocks");
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacEndDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -388,7 +446,7 @@ mod tests {
         let mut fragger = BsFragger::new(pdu, sdu, Some(reporter.clone()));
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacResource::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -399,7 +457,7 @@ mod tests {
         assert!(!reporter.is_in_final_state() && !reporter.is_transmitted());
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacFragDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -410,7 +468,7 @@ mod tests {
         assert!(!reporter.is_in_final_state() && !reporter.is_transmitted());
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacFragDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -421,7 +479,7 @@ mod tests {
         assert!(!reporter.is_in_final_state() && !reporter.is_transmitted());
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
         let pdu = MacEndDl::from_bitbuf(&mut mac_block).unwrap();
         mac_block.set_raw_start(mac_block.get_raw_pos());
@@ -481,7 +539,7 @@ mod tests {
         let mut fragger = BsFragger::new(resource, original_sdu, None);
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let mut done = fragger.get_next_chunk(&mut mac_block);
+        let mut done = fragger.get_next_chunk(&mut mac_block, T, &None);
         mac_block.seek(0);
 
         // Decode this chunk as a MacResource and check that the chan_alloc_element is not present
@@ -502,7 +560,7 @@ mod tests {
         // Consume all fragments until the end
         while !done {
             mac_block = BitBuffer::new(SCH_HD_CAP);
-            done = fragger.get_next_chunk(&mut mac_block);
+            done = fragger.get_next_chunk(&mut mac_block, T, &None);
             mac_block.seek(0);
 
             // If we're done, process the last fragment
@@ -571,7 +629,7 @@ mod tests {
         let mut fragger = BsFragger::new(resource, original_sdu, None);
 
         let mut mac_block = BitBuffer::new(SCH_HD_CAP);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
 
         // Should be immediately complete
         assert!(done, "Small PDU should be transmitted in a single chunk");
@@ -620,7 +678,7 @@ mod tests {
         let original_sdu = BitBuffer::from_bitstr(original_sdu_bitstr);
 
         let mut fragger = BsFragger::new(resource, original_sdu, None);
-        let done = fragger.get_next_chunk(&mut mac_block);
+        let done = fragger.get_next_chunk(&mut mac_block, T, &None);
 
         // Should defer the entire PDU to the next frame
         assert!(!done, "Small PDU with channel allocation should be deferred to next frame");
@@ -637,5 +695,178 @@ mod tests {
             fragger.resource.chan_alloc_element.is_some(),
             "Channel allocation element should still be present in the resource since the PDU was deferred"
         );
+    }
+
+    fn get_test_chan_alloc() -> ChanAllocElement {
+        ChanAllocElement {
+            alloc_type: ChanAllocType::Replace,
+            ts_assigned: [false, true, false, false],
+            ul_dl_assigned: UlDlAssignment::Both,
+            clch_permission: false,
+            cell_change_flag: false,
+            carrier_num: 0,
+            ext: None,
+            mon_pattern: 0,
+            frame18_mon_pattern: Some(0),
+        }
+    }
+
+    #[test]
+    fn test_four_chunks_encrypted() {
+        tetra_crypto::require_aie!(Tea2);
+        debug::setup_logging_verbose();
+        let vec = "01010110010011000010101010010010110101010110010011001011111110101011001010010110111001011111111111100010011000000011010011001110010111110010100100010111010110000010010001101000011000000111101011010001001111001110110100000101010111110100010000100101001100011110010111001010101001110110111010001001101101111100111001000001111100101010000010111";
+        let (helper, _state) = class3_helper();
+        let (eck, alg) = helper.get_eck(&issi_addr()).unwrap();
+        let helper = Some(helper);
+        let mut fragger = BsFragger::new(get_default_resource(), BitBuffer::from_bitstr(vec), None);
+
+        // Each chunk is sent in a different slot, and is decrypted with the keystream of that slot
+        let mut reconstructed = String::new();
+        let mut t = T;
+        for i in 0..4 {
+            let mut mac_block = BitBuffer::new(SCH_HD_CAP);
+            let done = fragger.get_next_chunk(&mut mac_block, t, &helper);
+            assert_eq!(done, i == 3, "Should take four blocks");
+            mac_block.seek(0);
+            match i {
+                0 => {
+                    let pdu = MacResource::from_bitbuf(&mut mac_block).unwrap();
+                    assert_eq!(pdu.encryption_mode, 0b11, "Encrypted with odd CCK-id");
+                    assert_eq!(pdu.addr.unwrap().ssi, aie::crypt::identity_encrypt(ISSI, &CCK), "ESI expected");
+                }
+                3 => {
+                    MacEndDl::from_bitbuf(&mut mac_block).unwrap();
+                }
+                _ => {
+                    MacFragDl::from_bitbuf(&mut mac_block).unwrap();
+                }
+            }
+            mac_block.set_raw_start(mac_block.get_raw_pos());
+            if i == 0 {
+                assert!(!vec.starts_with(&mac_block.to_bitstr()), "SDU should be encrypted");
+            }
+            let len = mac_block.get_len_remaining();
+            aie::crypt::crypt(&mut mac_block, len, alg, &eck, t, false);
+            reconstructed += &mac_block.to_bitstr();
+            t = t.add_timeslots(4);
+        }
+
+        // Trailing fill bits are garbled by decryption, the SDU must be intact
+        assert!(
+            reconstructed.starts_with(vec),
+            "Original vec should be contained in decrypted string"
+        );
+        assert_eq!(fragger.resource.addr.unwrap().ssi, ISSI, "Resource should retain the true ISSI");
+    }
+
+    #[test]
+    fn test_encrypted_fragment_discarded_without_key() {
+        tetra_crypto::require_aie!(Tea2);
+        debug::setup_logging_verbose();
+        let (helper, state) = class3_helper();
+        let helper = Some(helper);
+        let reporter = TxReporter::new_unacked();
+        let sdu = BitBuffer::from_bitstr(&"0110".repeat(80));
+        let mut fragger = BsFragger::new(get_default_resource(), sdu, Some(reporter.clone()));
+
+        let mut mac_block = BitBuffer::new(SCH_HD_CAP);
+        assert!(!fragger.get_next_chunk(&mut mac_block, T, &helper));
+
+        // DCK is gone; the remainder may not be sent, neither encrypted nor in clear
+        state.with_subscribers(|s| s.deregister(ISSI));
+        let mut mac_block = BitBuffer::new(SCH_HD_CAP);
+        assert!(fragger.get_next_chunk(&mut mac_block, T.add_timeslots(4), &helper));
+        assert_eq!(mac_block.get_pos(), 0, "Nothing should be written");
+        assert_eq!(reporter.get_state(), TxState::Discarded);
+    }
+
+    #[test]
+    fn test_chan_alloc_sent_in_clear() {
+        // No encrypted call on the allocated channel, so the allocation is sent in clear even
+        // though keys are available for the addressee (TS 100 392-7 clause 6.7.1.3)
+        debug::setup_logging_verbose();
+        let (helper, state) = class3_helper();
+        put_test_circuit(&state, 2, None);
+        let helper = Some(helper);
+        let mut resource = get_default_resource();
+        resource.chan_alloc_element = Some(get_test_chan_alloc());
+
+        let mut fragger = BsFragger::new(resource, BitBuffer::from_bitstr("11100011"), None);
+        let mut mac_block = BitBuffer::new(SCH_F_CAP);
+        assert!(fragger.get_next_chunk(&mut mac_block, T, &helper));
+        mac_block.seek(0);
+        let pdu = MacResource::from_bitbuf(&mut mac_block).unwrap();
+        assert_eq!(pdu.encryption_mode, 0);
+        assert_eq!(pdu.addr.unwrap().ssi, ISSI);
+        assert!(pdu.chan_alloc_element.is_some());
+    }
+
+    #[test]
+    fn test_chan_alloc_of_encrypted_call_encrypted() {
+        tetra_crypto::require_aie!(Tea2);
+        // The channel allocation of an encrypted call is encrypted, both individually addressed
+        // to the caller (DCK) and group addressed (CCK), with the address concealed as ESI
+        debug::setup_logging_verbose();
+        let (helper, state) = class3_helper();
+        set_test_groups(&state);
+        put_test_circuit(&state, 2, Some(GROUP_ALG));
+        let helper = Some(helper);
+
+        for (addr, key_ssi) in [(issi_addr(), ISSI), (gssi_addr(), GSSI)] {
+            let mut resource = get_default_resource();
+            resource.addr = Some(addr);
+            resource.chan_alloc_element = Some(get_test_chan_alloc());
+            let sdu = "11100011";
+            let mut fragger = BsFragger::new(resource, BitBuffer::from_bitstr(sdu), None);
+            let mut mac_block = BitBuffer::new(SCH_F_CAP);
+            assert!(fragger.get_next_chunk(&mut mac_block, T, &helper));
+
+            // The header is clear up to and including the channel allocation flag. Decrypting
+            // everything following it restores the allocation and the SDU.
+            let mut hdr = fragger.resource.clone();
+            let ca_len = hdr.chan_alloc_element.take().unwrap().compute_len();
+            let (eck, alg) = helper.as_ref().unwrap().get_eck(&addr).unwrap();
+            mac_block.seek(hdr.compute_header_len());
+            aie::crypt::crypt(&mut mac_block, ca_len + sdu.len(), alg, &eck, T, false);
+            mac_block.seek(0);
+            let parsed = MacResource::from_bitbuf(&mut mac_block).unwrap();
+            assert_eq!(parsed.encryption_mode, 0b11, "{:?} should be encrypted", addr);
+            assert_eq!(
+                parsed.addr.unwrap().ssi,
+                aie::crypt::identity_encrypt(key_ssi, &CCK),
+                "ESI expected"
+            );
+            assert_eq!(parsed.chan_alloc_element.unwrap().ts_assigned, [false, true, false, false]);
+            assert_eq!(mac_block.peek_bits(sdu.len()), BitBuffer::from_bitstr(sdu).peek_bits(sdu.len()));
+        }
+    }
+
+    #[test]
+    fn test_length_ind_rounds_up_when_pdu_ends_at_block_end() {
+        // Reproduces a D-AUTHENTICATION DEMAND sent after a 48-bit ack: the 43-bit header and 175-bit SDU
+        // leave 2 fill bits up to the end of the block. The receiver takes the PDU to end at the indicated
+        // length or the end of the block, whichever comes first (EN 300 392-2 clause 23.4.2.2), so the
+        // length indication must round up to 28 octets. 27 octets would cut off the end of the SDU.
+        debug::setup_logging_verbose();
+        let sdu_str = "0110".repeat(41) + "00010001011";
+        assert_eq!(sdu_str.len(), 175);
+        let mut mac_block = BitBuffer::new(SCH_F_CAP);
+        mac_block.write_zeroes(48);
+
+        let mut fragger = BsFragger::new(get_default_resource(), BitBuffer::from_bitstr(&sdu_str), None);
+        assert!(fragger.get_next_chunk(&mut mac_block, T, &None));
+        assert_eq!(mac_block.get_len_remaining(), 0);
+
+        // Decode as a receiver would
+        mac_block.seek(48);
+        let pdu = MacResource::from_bitbuf(&mut mac_block).unwrap();
+        assert_eq!(pdu.length_ind, 28);
+        assert!(pdu.fill_bits);
+        let block = mac_block.to_bitstr();
+        let pdu_len = min(pdu.length_ind as usize * 8, SCH_F_CAP - 48);
+        let pdu_bits = &block[48..48 + pdu_len];
+        let pdu_bits = pdu_bits.trim_end_matches('0').strip_suffix('1').unwrap();
+        assert_eq!(&pdu_bits[pdu.compute_header_len()..], sdu_str);
     }
 }

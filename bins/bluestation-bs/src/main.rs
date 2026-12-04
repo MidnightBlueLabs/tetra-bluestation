@@ -1,24 +1,20 @@
+mod approve;
+
 use clap::Parser;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::time::{Duration, Instant};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_entities::net_control::channel::build_all_control_links;
-use tetra_entities::net_control::{
-    CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT, CONTROL_PROTOCOL_VERSION, CommandDispatcher, ControlWorker,
-};
+use tetra_entities::netcom::CustomRoutes;
+use tetra_entities::netcom::datastores::{self, Datastores};
+use tetra_entities::netcom::entity::NetcomEntityLink;
+use tetra_entities::netcom::helpers::{self, NetcomShutdown};
 
-use tetra_config::bluestation::{PhyBackend, SharedConfig, StackConfig, parsing};
-use tetra_core::{TdmaTime, debug};
+use tetra_config::bluestation_bs::{PhyBackend, SharedConfig, StackState, parsing};
+use tetra_core::{SharedTdmaTime, TdmaTime, debug};
 use tetra_entities::MessageRouter;
 use tetra_entities::net_brew::entity::BrewEntity;
 use tetra_entities::net_brew::new_websocket_transport;
-use tetra_entities::net_telemetry::worker::TelemetryWorker;
-use tetra_entities::net_telemetry::{
-    TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT, TELEMETRY_PROTOCOL_VERSION, TelemetrySource, telemetry_channel,
-};
-use tetra_entities::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
 use tetra_entities::{
     cmce::cmce_bs::CmceBs,
     llc::llc_bs_ms::Llc,
@@ -30,9 +26,13 @@ use tetra_entities::{
     umac::umac_bs::UmacBs,
 };
 
+/// Total time startup waits for the remote services (data stores, Brew) before building the stack
+/// without them. What is still missing is retrieved or connected at runtime.
+const STARTUP_MAX_WAIT: Duration = Duration::from_secs(2);
+
 /// Load configuration file
-fn load_config_from_toml(cfg_path: &str) -> StackConfig {
-    match parsing::from_file(cfg_path) {
+fn load_config_from_toml(cfg_path: &str) -> SharedConfig {
+    match parsing::from_file(cfg_path).and_then(|cfg| SharedConfig::try_from_parts(cfg).map_err(Into::into)) {
         Ok(c) => c,
         Err(e) => {
             println!("Failed to load configuration from {}: {}", cfg_path, e);
@@ -41,83 +41,79 @@ fn load_config_from_toml(cfg_path: &str) -> StackConfig {
     }
 }
 
-fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
-    let config = cfg.config();
-    let tcfg = config.telemetry.as_ref().unwrap();
-
-    let custom_root_certs = tcfg.ca_cert.as_ref().map(|path| {
-        let der_bytes = std::fs::read(path).unwrap_or_else(|e| {
-            eprintln!("Failed to read CA certificate from '{}': {}", path, e);
-            std::process::exit(1);
-        });
-        vec![rustls::pki_types::CertificateDer::from(der_bytes)]
-    });
-
-    let ws_config = WebSocketTransportConfig {
-        host: tcfg.host.clone(),
-        port: tcfg.port,
-        use_tls: tcfg.use_tls,
-        digest_auth_credentials: None,
-        basic_auth_credentials: tcfg.credentials.clone(),
-        endpoint_path: "/".to_string(),
-        subprotocol: Some(TELEMETRY_PROTOCOL_VERSION.to_string()),
-        user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
-        heartbeat_interval: TELEMETRY_HEARTBEAT_INTERVAL,
-        heartbeat_timeout: TELEMETRY_HEARTBEAT_TIMEOUT,
-        custom_root_certs,
-        extra_headers: Vec::new(),
-    };
-
-    thread::spawn(move || {
-        let transport = WebSocketTransport::new(ws_config);
-        let mut worker = TelemetryWorker::new(telemetry_source, transport);
-        worker.run();
-    })
+/// Netcom links of the entities that use netcom
+struct EntityLinks {
+    mm: Option<NetcomEntityLink>,
+    cmce: Option<NetcomEntityLink>,
+    brew: Option<NetcomEntityLink>,
+    /// Mirror of the stack's downlink time, read by the netcom broker
+    dl_time: Option<SharedTdmaTime>,
+    /// Closes the netcom connections at shutdown
+    shutdown: NetcomShutdown,
 }
 
-fn start_control_worker(cfg: SharedConfig, command_dispatchers: HashMap<TetraEntity, CommandDispatcher>) -> thread::JoinHandle<()> {
-    let config = cfg.config();
-    let ccfg = config.control.as_ref().unwrap();
-
-    let custom_root_certs = ccfg.ca_cert.as_ref().map(|path| {
-        let der_bytes = std::fs::read(path).unwrap_or_else(|e| {
-            eprintln!("Failed to read CA certificate from '{}': {}", path, e);
-            std::process::exit(1);
-        });
-        vec![rustls::pki_types::CertificateDer::from(der_bytes)]
-    });
-
-    let ws_config = WebSocketTransportConfig {
-        host: ccfg.host.clone(),
-        port: ccfg.port,
-        use_tls: ccfg.use_tls,
-        digest_auth_credentials: None,
-        basic_auth_credentials: ccfg.credentials.clone(),
-        endpoint_path: "/".to_string(),
-        subprotocol: Some(CONTROL_PROTOCOL_VERSION.to_string()),
-        user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
-        heartbeat_interval: CONTROL_HEARTBEAT_INTERVAL,
-        heartbeat_timeout: CONTROL_HEARTBEAT_TIMEOUT,
-        custom_root_certs,
-        extra_headers: Vec::new(),
-    };
-
-    thread::spawn(move || {
-        let transport = WebSocketTransport::new(ws_config);
-        let mut worker = ControlWorker::new(command_dispatchers, transport);
-        worker.run();
-    })
+/// Start the netcom broker and its transport workers, if any endpoint is configured.
+/// Returns the links for the entities.
+fn start_netcom(cfg: &SharedConfig) -> EntityLinks {
+    let mut entities = vec![TetraEntity::Mm, TetraEntity::Cmce];
+    if cfg.config().brew.is_some() {
+        entities.push(TetraEntity::Brew);
+    }
+    // A modified stack routes its custom request kinds to entities here.
+    let mut links = helpers::start_netcom(cfg, &entities, CustomRoutes::new());
+    EntityLinks {
+        mm: links.take(TetraEntity::Mm),
+        cmce: links.take(TetraEntity::Cmce),
+        brew: links.take(TetraEntity::Brew),
+        dl_time: links.dl_time,
+        shutdown: links.shutdown,
+    }
 }
 
-/// Start base station stack
-fn build_bs_stack(cfg: &mut SharedConfig) -> (MessageRouter, Option<TelemetrySource>, HashMap<TetraEntity, CommandDispatcher>) {
-    let mut router = MessageRouter::new(cfg.clone());
+/// Start base station stack, with the data stores retrieved at startup in its state
+fn build_bs_stack(cfg: &mut SharedConfig, links: EntityLinks, datastores: Datastores, startup_deadline: Instant) -> MessageRouter {
+    let state = StackState::from_config(cfg.clone());
+    if let Some(mirror) = links.dl_time {
+        state.with_global_state(|s| s.dl_time_mirror = Some(mirror));
+    }
+    let mut router = MessageRouter::new(cfg.clone(), state.clone());
+
+    if let Some(cck) = &cfg.config().cell.cck {
+        state.with_crypto_state(|cs| cs.cck_set_current(cck.clone()));
+    }
+    // A retrieved CCK replaces the one from the config. The stack starts at TdmaTime::default()
+    datastores.store_in(&state, TdmaTime::default());
+    let class = cfg.config().security.security_class;
+    state.with_crypto_state(|cs| cs.class_switch(class).expect("class switch failed"));
+
+    // Connect Brew before constructing PHY, which starts the SDR streams.
+    if let Some(ref brew_cfg) = cfg.config().brew {
+        // Also rejected by config validation; checked against the live security class before connecting
+        if brew_cfg.is_tetrapack() && state.with_crypto_state(|cs| cs.is_class3()) {
+            eprintln!(
+                "Refusing to connect to TetraPack ({}): not allowed with security class 3",
+                brew_cfg.host
+            );
+            std::process::exit(1);
+        }
+        let transport = new_websocket_transport(brew_cfg);
+        let mut brew_entity = BrewEntity::new(cfg.clone(), state.clone(), links.brew, transport);
+        if !brew_entity.wait_for_initial_connection(startup_deadline.saturating_duration_since(Instant::now())) {
+            tracing::warn!(
+                "brew {}:{}: not connected at startup; starting in local-service mode while it keeps retrying",
+                brew_cfg.host,
+                brew_cfg.port
+            );
+        }
+        router.register_entity(Box::new(brew_entity));
+        eprintln!(" -> Brew/TetraPack integration enabled");
+    }
 
     // Add suitable Phy component based on PhyIo type
     match cfg.config().phy_io.backend {
         PhyBackend::SoapySdr => {
             let rxdev = RxTxDevSoapySdr::new(cfg);
-            let phy = PhyBs::new(cfg.clone(), rxdev);
+            let phy = PhyBs::new(cfg.clone(), state.clone(), rxdev);
             router.register_entity(Box::new(phy));
         }
         _ => {
@@ -125,29 +121,17 @@ fn build_bs_stack(cfg: &mut SharedConfig) -> (MessageRouter, Option<TelemetrySou
         }
     }
 
-    // Build telemetry sink/source, if enabled
-    let (tsink, tsource) = if cfg.config().telemetry.is_some() {
-        let (a, b) = telemetry_channel();
-        (Some(a), Some(b))
-    } else {
-        (None, None)
-    };
-
-    // Build control links, if enabled
-    let (mut c_d, mut c_e) = if cfg.config().control.is_some() {
-        build_all_control_links()
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
-
     // Add remaining components
-    let lmac = LmacBs::new(cfg.clone());
-    let umac = UmacBs::new(cfg.clone());
-    let llc = Llc::new(cfg.clone());
-    let mle = MleBs::new(cfg.clone());
-    let mm = MmBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Mm));
+    let lmac = LmacBs::new(cfg.clone(), state.clone());
+    let umac = UmacBs::new(cfg.clone(), state.clone());
+    let llc = Llc::new(cfg.clone(), state.clone());
+    let mle = MleBs::new(cfg.clone(), state.clone());
+
+    let mm = MmBs::new(cfg.clone(), state.clone(), links.mm);
     let sndcp = Sndcp::new(cfg.clone());
-    let cmce = CmceBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Cmce));
+    let cmce = CmceBs::new(cfg.clone(), state.clone(), links.cmce);
+
+    // Register components in MessageRouter
     router.register_entity(Box::new(lmac));
     router.register_entity(Box::new(umac));
     router.register_entity(Box::new(llc));
@@ -156,24 +140,7 @@ fn build_bs_stack(cfg: &mut SharedConfig) -> (MessageRouter, Option<TelemetrySou
     router.register_entity(Box::new(sndcp));
     router.register_entity(Box::new(cmce));
 
-    // Drop all command links that were not given to a TetraEntity
-    for (entity, dispatcher) in c_e.into_iter() {
-        drop(dispatcher);
-        c_d.remove(&entity);
-    }
-
-    // Register Brew entity if enabled
-    if let Some(ref brew_cfg) = cfg.config().brew {
-        let transport = new_websocket_transport(brew_cfg);
-        let brew_entity = BrewEntity::new(cfg.clone(), transport);
-        router.register_entity(Box::new(brew_entity));
-        eprintln!(" -> Brew/TetraPack integration enabled");
-    }
-
-    // Init network time
-    router.set_dl_time(TdmaTime::default());
-
-    (router, tsource, c_d)
+    router
 }
 
 #[derive(Parser, Debug)]
@@ -188,6 +155,16 @@ struct Args {
     /// Config file (required)
     #[arg(help = "TOML config with network/cell parameters")]
     config: String,
+
+    /// Approve air interface encryption (TEA) for this base station instead of running it: shows
+    /// the notice, asks for confirmation and writes the approval into the config.
+    #[arg(long)]
+    approve_aie: bool,
+
+    /// With --approve-aie: the algorithms to approve and enable, e.g. TEA1,TEA3 (default: the
+    /// config's security.aie_enabled_algs, or TEA1,TEA3).
+    #[arg(long, value_delimiter = ',', requires = "approve_aie")]
+    aie_algs: Option<Vec<String>>,
 }
 
 fn main() {
@@ -200,23 +177,22 @@ fn main() {
 
     // Parse command-line arguments
     let args = Args::parse();
+    if args.approve_aie {
+        if let Err(e) = approve::approve_aie(&args.config, args.aie_algs) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Build immutable, cheaply clonable SharedConfig and build the base station stack
-    let stack_cfg = load_config_from_toml(&args.config);
-    let mut cfg = SharedConfig::from_parts(stack_cfg, None);
+    let mut cfg = load_config_from_toml(&args.config);
 
     let _log_guards = debug::setup_logging_default(cfg.config().debug_log.clone());
-    let (mut router, tsource, cdispatchers) = build_bs_stack(&mut cfg);
+    tracing::info!("{}", cfg.config().security_summary());
 
-    // Start Telemetry and Control threads, if enabled
-    if let Some(telemetry_source) = tsource {
-        start_telemetry_worker(cfg.clone(), telemetry_source);
-    };
-    if cfg.config().control.is_some() {
-        start_control_worker(cfg.clone(), cdispatchers);
-    };
-
-    // Set up Ctrl+C handler for graceful shutdown
+    // Handle Ctrl+C and SIGTERM before any connection is opened, so that a stop during startup
+    // also closes them: the stack then stops at its first tick.
     let is_running = Arc::new(AtomicBool::new(true));
     let is_running_clone = is_running.clone();
     ctrlc::set_handler(move || {
@@ -224,8 +200,23 @@ fn main() {
     })
     .expect("failed to set Ctrl+C handler");
 
+    // Start the merged control+telemetry subsystem first, if enabled. The stack is built after,
+    // as building it starts the SDR streams. Before that, the data stores are retrieved, so that
+    // the entities start out with them.
+    let startup_deadline = Instant::now() + STARTUP_MAX_WAIT;
+    let links = start_netcom(&cfg);
+    let datastores = links
+        .mm
+        .as_ref()
+        .map(|link| datastores::fetch_datastores(&cfg, link, startup_deadline.saturating_duration_since(Instant::now())))
+        .unwrap_or_default();
+    let netcom_shutdown = links.shutdown.clone();
+    let mut router = build_bs_stack(&mut cfg, links, datastores, startup_deadline);
+
     // Start the stack
     router.run_stack(None, Some(is_running));
 
-    // router drops here → entities are dropped, networked entities disconnect.
+    // Dropping the entities closes the Brew link; then the netcom connections are closed.
+    drop(router);
+    netcom_shutdown.close();
 }

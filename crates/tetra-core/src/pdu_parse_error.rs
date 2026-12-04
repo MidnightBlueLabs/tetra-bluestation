@@ -1,3 +1,6 @@
+//! [`PduParseErr`], the error type for PDU parsing, and the `expect_*!` and `let_field!`
+//! macros that produce it.
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PduParseErr {
     InvalidPduType { expected: u64, found: u64 },

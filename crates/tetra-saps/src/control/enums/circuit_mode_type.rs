@@ -1,3 +1,5 @@
+//! The circuit mode type information element.
+
 /// 14.8.17a Circuit mode type
 /// Bits: 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

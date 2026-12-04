@@ -1,13 +1,14 @@
 use std::panic;
 
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, PhyBlockNum, Sap, TdmaTime, Todo, unimplemented_log};
+use tetra_core::{BitBuffer, TdmaTime, unimplemented_log};
+use tetra_saps::PhyBlockNum;
 use tetra_saps::tlmb::TlmbSysinfoInd;
 use tetra_saps::tma::TmaUnitdataInd;
 use tetra_saps::tmv::TmvConfigureReq;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use tetra_pdus::umac::enums::broadcast_type::BroadcastType;
 use tetra_pdus::umac::enums::mac_pdu_type::MacPduType;
@@ -23,6 +24,12 @@ use crate::umac::subcomp::fillbits;
 use crate::umac::subcomp::ms_defrag::MsDefrag;
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
 
+/// The UMAC entity of an MS, receive only.
+///
+/// Parses the downlink: the AACH, which it passes on to configure LMAC; SYSINFO, which goes to
+/// MLE; and MAC-RESOURCE, MAC-FRAG and MAC-END, whose TM-SDUs it reassembles and passes to LLC.
+/// SYNC is parsed but not used. Encrypted PDUs, traffic and uplink transmission are not
+/// implemented.
 pub struct UmacMs {
     // config: Option<SharedConfig>,
     dltime: TdmaTime,
@@ -350,7 +357,7 @@ impl UmacMs {
         tracing::debug!("rx_mac_resource: {}", prim.pdu.dump_bin_full(true));
         if pdu.length_ind == 0b111111 {
             // Fragmentation start, add to defragmenter
-            self.defrag.insert_first(&mut prim.pdu, self.dltime, pdu.addr.unwrap(), None);
+            self.defrag.insert_first(&mut prim.pdu, self.dltime, pdu.addr.unwrap(), false);
         } else if pdu.length_ind == 0b111110 {
             tracing::warn!("rx_mac_resource: SECOND HALF SLOT STOLEN IN STCH but not implemented");
         } else {
@@ -381,7 +388,7 @@ impl UmacMs {
                         endpoint_id: 0,        // TODO FIXME
                         new_endpoint_id: None, // TODO FIXME
                         css_endpoint_id: None, // TODO FIXME
-                        air_interface_encryption: pdu.encryption_mode as Todo,
+                        aie_encryption: pdu.encryption_mode > 0,
                         chan_change_response_req: false,
                         chan_change_handle: None,
                         chan_info: None,
@@ -391,7 +398,7 @@ impl UmacMs {
             } else {
                 // Either this is a null pdu or we are at the end of the block
                 // For now, we don't deliver this. However, important data may need to be signalled upwards
-                tracing::info!("rx_mac_resource: empty PDU not passed to LLC");
+                tracing::debug!("rx_mac_resource: empty PDU not passed to LLC");
             }
         }
 
@@ -435,7 +442,7 @@ impl UmacMs {
         tracing::debug!("rx_mac_frag: pdu_len_bits: {} fill_bits: {}", pdu_len_bits, num_fill_bits);
 
         // Decrypt if needed
-        if let Some(_aie_info) = self.defrag.buffers[(self.dltime.t - 1) as usize].aie_info {
+        if self.defrag.buffers[(self.dltime.t - 1) as usize].encrypted {
             // TODO FIXME implement
             unimplemented_log!("rx_mac_frag: Encryption not supported");
             return;
@@ -482,7 +489,7 @@ impl UmacMs {
         tracing::debug!("rx_mac_end: pdu_len_bits: {} fill_bits: {}", pdu_len_bits, num_fill_bits);
 
         // Decrypt if needed
-        if let Some(_aie_info) = self.defrag.buffers[(self.dltime.t - 1) as usize].aie_info {
+        if self.defrag.buffers[(self.dltime.t - 1) as usize].encrypted {
             // TODO FIXME implement
             unimplemented!("rx_mac_end: Encryption not supported");
             // TODO FIXME Also re-parse chanalloc
@@ -509,10 +516,10 @@ impl UmacMs {
                 pdu: Some(defragbuf.buffer),
                 main_address: defragbuf.addr,
                 scrambling_code: prim.scrambling_code,
-                endpoint_id: 0,              // TODO FIXME
-                new_endpoint_id: None,       // TODO FIXME
-                css_endpoint_id: None,       // TODO FIXME
-                air_interface_encryption: 0, // TODO FIXME implement
+                endpoint_id: 0,        // TODO FIXME
+                new_endpoint_id: None, // TODO FIXME
+                css_endpoint_id: None, // TODO FIXME
+                aie_encryption: false, // TODO FIXME implement
                 chan_change_response_req: false,
                 chan_change_handle: None,
                 chan_info: None,

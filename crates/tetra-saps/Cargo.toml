@@ -2,8 +2,11 @@
 name = "tetra-saps"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 tetra-core = { workspace = true }
-tracing = { workspace = true }
 uuid = { workspace = true }

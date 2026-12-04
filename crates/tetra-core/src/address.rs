@@ -1,3 +1,6 @@
+//! Subscriber addressing: [`TetraAddress`] pairs an SSI value with its [`SsiType`]
+//! (ISSI, GSSI, USSI, SMI, event label, ...).
+
 #[allow(dead_code)]
 #[derive(Copy, Debug, Clone, PartialEq)]
 pub enum SsiType {

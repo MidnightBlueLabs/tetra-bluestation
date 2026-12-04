@@ -2,9 +2,9 @@ use num;
 use num::complex::ComplexFloat;
 
 use tetra_core::TdmaTime;
-use tetra_core::TrainingSequence;
 use tetra_pdus::phy::traits::rxtx_dev::RxBurstBits;
 use tetra_pdus::phy::traits::rxtx_dev::RxSlotBits;
+use tetra_saps::TrainingSequence;
 
 use crate::phy::components::train_consts;
 
@@ -164,6 +164,12 @@ impl Demodulator {
         self.past_samples.write(filtered);
         self.past_samples_abs.write(filtered.abs());
 
+        // Keep the filter and history warm while waiting for downlink synchronization,
+        // but do not schedule uplink slots until their timing is known.
+        if self.mode == Mode::Idle {
+            return;
+        }
+
         let tdiff = sample_counter - self.slot_ready_time;
         // Lost samples (gaps in sample_counter) or adjustment of reference_time
         // (particularly for uplink monitor getting reference_time from another demodulator)
@@ -173,7 +179,9 @@ impl Demodulator {
             // div_euclid always rounds towards negative numbers,
             // so use it with negations to round up to the next slot.
             let slots_to_skip = -(-tdiff).div_euclid(SAMPLES_SLOT) as i32;
-            tracing::warn!("Skipping demodulation of {} slots due to lost samples", slots_to_skip);
+            // A timing adjustment is not evidence of lost input samples. Actual SDR
+            // sample gaps are reported by the RX block assembler.
+            tracing::debug!("Adjusting demodulation timing by {} slots", slots_to_skip);
             self.add_slots(slots_to_skip);
         }
 
@@ -387,6 +395,9 @@ impl Demodulator {
             }
 
             self.mode = Mode::Ul;
+            // The deadline depends on the reference time, slot number and mode.
+            // Refresh it both on acquisition and when tracking downlink timing changes.
+            self.set_slot_ready_time();
         }
     }
 
@@ -583,5 +594,102 @@ impl SlotBurstFinder {
             train_type: self.train_type,
             bits: &self.bits[self.burst_pos..self.burst_pos + self.burst_len],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_samples_update_history_without_scheduling_slots() {
+        let mut demod = Demodulator::new(Mode::Idle);
+        let initial_slot = demod.current_slot;
+        let initial_deadline = demod.slot_ready_time;
+
+        // One second of uninterrupted input previously caused 70 skipped-slot warnings.
+        for counter in 0..72_000 {
+            demod.sample(ComplexSample::new(1.0, 0.0), counter);
+        }
+
+        assert_eq!(demod.current_slot, initial_slot);
+        assert_eq!(demod.slot_ready_time, initial_deadline);
+        assert_eq!(demod.next_input_sample_count, 72_000);
+        assert!(demod.past_samples.delayed(0).re.abs() > 0.0);
+        assert!(demod.past_samples_abs.delayed(0) > 0.0);
+        assert!(demod.take_demodulated_slot().is_none());
+    }
+
+    #[test]
+    fn uplink_acquires_and_reacquires_downlink_timing_after_idle() {
+        let mut ul = Demodulator::new(Mode::Idle);
+        let mut dl = Demodulator::new(Mode::DlUnsynchronized);
+        let filter_delay = CHANNEL_FILTER_TAPS.len() as SampleCount;
+
+        for first_slot in [5, 157] {
+            dl.mode = Mode::DlUnsynchronized;
+            ul.sync_to_demodulator(&dl);
+            assert!(ul.mode == Mode::Idle);
+
+            let start = ul.next_input_sample_count;
+            for counter in start..start + 72_000 {
+                ul.sample(ComplexSample::ZERO, counter);
+                assert!(ul.take_demodulated_slot().is_none());
+            }
+
+            // Simulate a downlink lock whose corresponding uplink slot is ready
+            // ten input samples later. Reacquisition uses a different slot number.
+            let ready_input = ul.next_input_sample_count + 10;
+            dl.mode = Mode::Dl;
+            dl.demodulated_slot_time = TdmaTime::from_int(first_slot);
+            dl.reference_time = ready_input - filter_delay - (first_slot as SampleCount + 1) * SAMPLES_SLOT;
+            ul.sync_to_demodulator(&dl);
+
+            for counter in ul.next_input_sample_count..ready_input {
+                ul.sample(ComplexSample::ZERO, counter);
+                assert!(ul.take_demodulated_slot().is_none());
+            }
+            ul.sample(ComplexSample::ZERO, ready_input);
+            let slot = ul.take_demodulated_slot().expect("first uplink slot at the acquired deadline");
+            assert_eq!(slot.time, TdmaTime::from_int(first_slot - 2));
+
+            // Continue tracking a one-sample timing correction without skipping a slot.
+            dl.reference_time += 1;
+            ul.sync_to_demodulator(&dl);
+            let next_ready_input = ready_input + SAMPLES_SLOT + 1;
+            for counter in ul.next_input_sample_count..next_ready_input {
+                ul.sample(ComplexSample::ZERO, counter);
+                assert!(ul.take_demodulated_slot().is_none());
+            }
+            ul.sample(ComplexSample::ZERO, next_ready_input);
+            let slot = ul.take_demodulated_slot().expect("next uplink slot at the corrected deadline");
+            assert_eq!(slot.time, TdmaTime::from_int(first_slot - 1));
+        }
+    }
+
+    #[test]
+    fn active_uplink_recovers_after_a_real_sample_gap() {
+        let mut demod = Demodulator::new(Mode::Ul);
+        let filter_delay = CHANNEL_FILTER_TAPS.len() as SampleCount;
+        let first_ready_input = demod.slot_ready_time + filter_delay;
+        for counter in 0..=first_ready_input {
+            demod.sample(ComplexSample::ZERO, counter);
+        }
+        let first_slot = demod.take_demodulated_slot().unwrap().time;
+
+        // Drop three complete slots. One slot is zero-filled and the scheduler
+        // skips the rest, then resumes producing slots on the original timeline.
+        let next_input = demod.next_input_sample_count + 3 * SAMPLES_SLOT;
+        demod.sample(ComplexSample::ZERO, next_input);
+        demod.take_demodulated_slot();
+        let ready_input = demod.slot_ready_time + filter_delay;
+        assert!(ready_input > next_input);
+        for counter in next_input + 1..ready_input {
+            demod.sample(ComplexSample::ZERO, counter);
+            assert!(demod.take_demodulated_slot().is_none());
+        }
+        demod.sample(ComplexSample::ZERO, ready_input);
+        let slot = demod.take_demodulated_slot().expect("demodulation resumes after the gap");
+        assert_eq!(slot.time, first_slot.add_timeslots(4));
     }
 }

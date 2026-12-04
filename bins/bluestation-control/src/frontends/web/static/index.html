@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BlueStation Control</title>
+  <link rel="stylesheet" href="/assets/base.css">
+  <!--theme:head-->
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body class="app">
+  <header class="topbar">
+    <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Show nodes"><span></span></button>
+    <a class="brand" href="#/"><!--theme:logo--><span class="brand-name">BlueStation</span><span class="brand-product">Control</span></a>
+    <span class="spacer"></span>
+    <span id="stream" class="stream" role="status" title="Live updates"></span>
+    <span class="user"><span id="user-initial" class="avatar" aria-hidden="true"></span><span id="user"></span></span>
+    <button id="logout" class="button button--ghost" type="button">Sign out</button>
+  </header>
+  <div class="layout">
+    <nav id="sidebar" class="sidebar" aria-label="Nodes"></nav>
+    <main id="view" class="view"></main>
+  </div>
+</body>
+</html>

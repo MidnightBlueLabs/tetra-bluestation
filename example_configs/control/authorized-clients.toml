@@ -1,0 +1,34 @@
+# Example authorized clients file for bluestation-control-service, referenced by
+# `authorized_clients_file`. Every server (control, subscriber service, network core)
+# uses this format for the nodes that may connect to it.
+#
+# One [[client]] per node that may connect:
+#
+#   username        HTTP Basic Auth username of the node's [[netcom]] entry for this
+#                   control service (required). Also the node's key in the dashboard
+#                   and the database, so keep it stable.
+#   password_hash   Salted Argon2 hash of that password, as "$argon2id$..." (required).
+#                   Generate an entry with:
+#                     infra_helper generate-credential --format client
+#   label           OPTIONAL: display name. Default: the username
+#   node_type       "BaseStation", "SubscriberService" or "NetworkCore" (required).
+#                   A node reporting a different type is refused.
+#   authorizations  What this server allows the node to do (required). The control
+#                   service grants its peers nothing, so this is always [].
+#
+# Credentials below are 1000001 / "secret-a" and subscribers / "secret-b".
+# Do not use them in production.
+
+[[client]]
+username = 1000001
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$uCljnK/fHC0nxmUdE5eLjg$kC/fDCGWxrXthoCLRdqHNZShIw1uIbKAUaxfYKmeYcY"
+label = "Site A"
+node_type = "BaseStation"
+authorizations = []
+
+[[client]]
+username = "subscribers"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$zW/DjqPl4FLYeGTIycgLBQ$o7Lsj6aPJD2MO1+YnXXT0fPHPLtwTTXuJUBlxJQCWo4"
+label = "Subscriber service"
+node_type = "SubscriberService"
+authorizations = []

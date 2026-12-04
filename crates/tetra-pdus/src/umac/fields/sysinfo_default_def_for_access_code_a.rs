@@ -5,17 +5,17 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 /// Clause 21.4.4.1 SYSINFO -> Default definition for access code A information element contents
 #[derive(Debug, Clone)]
 pub struct SysinfoDefaultDefForAccessCodeA {
-    // 4 0: always randomize, 0b1111: imm access allowed, other: randomize after n tdma frames
+    /// 4 bit, 0: always randomize, 0b1111: imm access allowed, other: randomize after n tdma frames
     pub imm: u8,
-    // 4 Waiting time
+    /// 4 bit, Waiting time
     pub wt: u8,
-    // 4 Number of random access transmissions on uplink
+    /// 4 bit, Number of random access transmissions on uplink
     pub nu: u8,
-    // 1 if true, multiply base frame len by 4
+    /// 1 bit, if true, multiply base frame len by 4
     pub fl_factor: bool,
-    // 4
+    /// 4 bit
     pub ts_ptr: u8,
-    // 3
+    /// 3 bit
     pub min_pdu_prio: u8,
 }
 

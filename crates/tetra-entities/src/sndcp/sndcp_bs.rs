@@ -1,9 +1,12 @@
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{Sap, unimplemented_log};
+use tetra_core::unimplemented_log;
+use tetra_saps::Sap;
 use tetra_saps::SapMsg;
 
+/// The SNDCP entity of the base station. A placeholder: it logs each received primitive as not
+/// implemented.
 pub struct Sndcp {
     // config: Option<SharedConfig>,
     config: SharedConfig,
@@ -26,7 +29,11 @@ impl TetraEntityTrait for Sndcp {
 
         // There is only one SAP for SNDCP
         // OR.. SN-SAP? TODO FIXME check docs
-        assert!(message.sap == Sap::TlpdSap);
-        unimplemented_log!("sndcp not implemented");
+        match &message.sap {
+            Sap::TlpdSap => {
+                unimplemented_log!("sndcp tlpd")
+            }
+            _ => unreachable!(),
+        };
     }
 }

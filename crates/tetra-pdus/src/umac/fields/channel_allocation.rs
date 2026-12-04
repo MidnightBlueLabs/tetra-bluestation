@@ -1,23 +1,23 @@
-// Clause 21.5.2
-
 use core::fmt;
 
-use tetra_core::{BitBuffer, Todo, pdu_parse_error::PduParseErr};
+use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
+use tetra_saps::Todo;
 use tetra_saps::lcmc::enums::{alloc_type::ChanAllocType, ul_dl_assignment::UlDlAssignment};
 
+/// Clause 21.5.2 Channel allocation
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ChanAllocElement {
-    // 2
+    /// 2 bit
     pub alloc_type: ChanAllocType,
-    // 4-bit field, each bit represents a timeslot (TS1 to TS4)
+    /// 4 bit, each bit represents a timeslot (TS1 to TS4)
     pub ts_assigned: [bool; 4],
-    // 2 bits. 0 = Augmented, 1 = Dl only, 2 = Ul only, 3 = Both
+    /// 2 bit, 0 = Augmented, 1 = Dl only, 2 = Ul only, 3 = Both
     pub ul_dl_assigned: UlDlAssignment,
-    // 1
+    /// 1 bit
     pub clch_permission: bool,
-    // 1
+    /// 1 bit
     pub cell_change_flag: bool,
-    // 12
+    /// 12 bit
     pub carrier_num: u16,
     // 1
     // pub ext_carrier_num_flag: bool,
@@ -30,9 +30,9 @@ pub struct ChanAllocElement {
     // 1 opt
     // pub ext_reverse_operation: Option<bool>,
     pub ext: Option<Todo>,
-    // 2
+    /// 2 bit
     pub mon_pattern: u8,
-    // 2 opt
+    /// 2 bit, optional
     pub frame18_mon_pattern: Option<u8>,
     // Below is for extended channel allocation which is unsupported for now
     // // 2 opt
@@ -195,6 +195,8 @@ impl ChanAllocElement {
         // buf.write_bits(self.further_aug_flag as u8 as u64, 1);
     }
 
+    /// Length of the encoded element in bits. Panics for extended carrier numbering and
+    /// augmented channel allocation, which are not implemented.
     pub fn compute_len(&self) -> usize {
         // Until and including ext carrier numbering flag
         let mut len = 2 + 4 + 2 + 1 + 1 + 12 + 1;

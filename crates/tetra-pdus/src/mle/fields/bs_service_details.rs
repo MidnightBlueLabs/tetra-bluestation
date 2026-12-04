@@ -5,29 +5,29 @@ use tetra_core::{BitBuffer, assert_warn, pdu_parse_error::PduParseErr};
 /// Clause 18.5.2.1 D-MLE-SYSINFO Table 18.26: BS Service details information element
 #[derive(Debug, Clone)]
 pub struct BsServiceDetails {
-    // 1
+    /// 1 bit
     pub registration: bool,
-    // 1
+    /// 1 bit
     pub deregistration: bool,
-    // 1
+    /// 1 bit
     pub priority_cell: bool,
-    // 1
+    /// 1 bit
     pub no_minimum_mode: bool,
-    // 1
+    /// 1 bit
     pub migration: bool,
-    // 1
+    /// 1 bit
     pub system_wide_services: bool,
-    // 1
+    /// 1 bit
     pub voice_service: bool,
-    // 1
+    /// 1 bit
     pub circuit_mode_data_service: bool,
     // 1
     // pub Reserved: bool,
-    // 1
+    /// 1 bit
     pub sndcp_service: bool,
-    // 1
+    /// 1 bit
     pub aie_service: bool,
-    // 1
+    /// 1 bit
     pub advanced_link: bool,
 }
 

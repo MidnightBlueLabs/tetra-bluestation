@@ -1,9 +1,10 @@
 use std::panic;
 
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::{SharedConfig, StackState};
 use tetra_core::freqs::FreqInfo;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Direction, PhyBlockNum, Sap, SsiType, TdmaTime, TetraAddress, Todo, unimplemented_log};
+use tetra_core::{BitBuffer, SecurityClass, SsiType, TdmaTime, TetraAddress, unimplemented_log};
+use tetra_crypto::components::aie;
 use tetra_pdus::mle::fields::bs_service_details::BsServiceDetails;
 use tetra_pdus::mle::pdus::d_mle_sync::DMleSync;
 use tetra_pdus::mle::pdus::d_mle_sysinfo::DMleSysinfo;
@@ -22,44 +23,57 @@ use tetra_pdus::umac::pdus::mac_sync::MacSync;
 use tetra_pdus::umac::pdus::mac_sysinfo::MacSysinfo;
 use tetra_pdus::umac::pdus::mac_u_blck::MacUBlck;
 use tetra_pdus::umac::pdus::mac_u_signal::MacUSignal;
-use tetra_saps::control::call_control::{CallControl, Circuit};
+use tetra_saps::PhyBlockNum;
 use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::tma::{TmaReport, TmaReportInd, TmaUnitdataInd};
 use tetra_saps::tmv::TmvConfigureReq;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{EndpointId, Sap, SapMsg, SapMsgInner, Todo};
 
-use crate::lmac::components::scrambler;
-use crate::umac::subcomp::bs_sched::{BsChannelScheduler, PrecomputedUmacPdus, TCH_S_CAP};
+use crate::umac::subcomp::aie::{UmacAieHelper, ul_kss_offset};
+use crate::umac::subcomp::bs_sched::{BsChannelScheduler, PrecomputedUmacPdus, SCH_HD_CAP, TCH_S_CAP};
 use crate::umac::subcomp::fillbits;
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
 
-use super::subcomp::bs_defrag::BsDefrag;
+use super::subcomp::bs_defrag::UmacBsDefrag;
 
+/// The UMAC entity of the base station.
+///
+/// Uplink: parses the MAC PDUs of each received signalling block (MAC-ACCESS, MAC-END-HU,
+/// MAC-DATA, MAC-FRAG, MAC-END, MAC-U-SIGNAL), decrypts them, reassembles fragmented TM-SDUs and
+/// passes the TM-SDUs to LLC. It acknowledges random access, and answers capacity requests with
+/// slot grants. Uplink speech is decrypted and passed to Brew if configured. It is also looped
+/// back to the downlink of the call, unless that downlink carries speech from the network.
+///
+/// Downlink: the [`BsChannelScheduler`] queues the TM-SDUs from LLC, and in
+/// [`tick_start`](TetraEntityTrait::tick_start) builds the next timeslot for LMAC: SYNC and
+/// SYSINFO broadcast, grants and acknowledgements, signalling, or speech on a traffic channel.
+/// Signalling for an MS on a traffic channel may steal its first half slot (STCH).
 pub struct UmacBs {
     self_component: TetraEntity,
     config: SharedConfig,
-    dltime: TdmaTime,
-    system_wide_services: bool,
+    state: StackState,
 
-    /// This MAC's endpoint ID, for addressing by the higher layers
-    /// When using only a single base radio, we can set this to a fixed value
-    endpoint_id: u32,
+    /// Maintains previous setting for system wide services
+    /// We'll update cached sysinfo messages if it changes
+    old_sws_setting: bool,
+
+    dltime: TdmaTime,
 
     /// Subcomponents
-    defrag: BsDefrag,
+    defrag: UmacBsDefrag,
+
+    /// Convenience component implementing crypto functions
+    aie: Option<UmacAieHelper>,
+
     /// Pending STCH MAC-DATA spanning block1+block2 (length_ind=0b111110), keyed by timeslot.
     pending_stch: Option<PendingStch>,
     // event_label_store: EventLabelStore,
     /// Contains UL/DL scheduling logic
-    /// Access to this field is used only by testing code
     pub channel_scheduler: BsChannelScheduler,
     // ulrx_scheduler: UlScheduler,
-    /// Timestamp of last received UL voice frame per timeslot (0-indexed: ts1..ts4).
-    /// Used to detect UL inactivity when a radio disappears mid-transmission.
-    last_ul_voice: [Option<TdmaTime>; 4],
 }
 
 struct PendingStch {
@@ -71,42 +85,40 @@ struct PendingStch {
 }
 
 impl UmacBs {
-    pub fn new(config: SharedConfig) -> Self {
-        let c = config.config();
-        let scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
-        let system_wide_services = Self::get_system_wide_services_state(&config);
-        let precomps = Self::generate_precomps(&config);
+    pub fn new(config: SharedConfig, state: StackState) -> Self {
+        let precomps = Self::generate_precomps(&config, false);
+        let aie = UmacAieHelper::new(config.clone(), state.clone());
         Self {
             self_component: TetraEntity::Umac,
-            config,
+            config: config.clone(),
+            state: state.clone(),
+            old_sws_setting: false,
             dltime: TdmaTime::default(),
-            system_wide_services,
-            endpoint_id: 1,
-            defrag: BsDefrag::new(),
+            defrag: UmacBsDefrag::new(),
+            aie: Some(aie),
             pending_stch: None,
-            // event_label_store: EventLabelStore::new(),
-            channel_scheduler: BsChannelScheduler::new(scrambling_code, precomps),
-            last_ul_voice: [None; 4],
+            channel_scheduler: BsChannelScheduler::new(config, state, precomps),
         }
     }
 
     /// Precomputes SYNC, SYSINFO messages (and subfield variants) for faster TX msg building
     /// Precomputed PDUs are passed to scheduler
     /// Needs to be re-invoked if any network parameter changes
-    pub fn generate_precomps(config: &SharedConfig) -> PrecomputedUmacPdus {
-        let c = config.config();
-
+    pub fn generate_precomps(config: &SharedConfig, system_wide_services: bool) -> PrecomputedUmacPdus {
         // TODO FIXME make more/all parameters configurable
+        let c = config.config();
         let ext_services = SysinfoExtendedServices {
             auth_required: false,
             class1_supported: true,
-            class2_supported: true,
-            class3_supported: false,
-            sck_n: Some(0),
-            dck_retrieval_during_cell_select: None,
-            dck_retrieval_during_cell_reselect: None,
-            linked_gck_crypto_periods: None,
-            short_gck_vn: None,
+            class2_supported: c.security.security_class == SecurityClass::Class2,
+            class3_supported: c.security.security_class == SecurityClass::Class3,
+
+            sck_n: None,
+            dck_retrieval_during_cell_select: Some(false),
+            dck_retrieval_during_cell_reselect: Some(false),
+            linked_gck_crypto_periods: Some(false),
+            short_gck_vn: Some(0),
+
             sdstl_addressing_method: 2,
             gck_supported: false,
             section: 0,
@@ -141,6 +153,14 @@ impl UmacBs {
             ext_services: None,
         };
 
+        // If enabled, add cck_id to the second sysinfo msg. It will be updated dynamically.
+        let (cck_id, hf) = if c.security.security_class == SecurityClass::Class3 {
+            let cck = c.cell.cck.as_ref().unwrap(); // Class3 always has a CCK
+            (Some(cck.cck_id), None)
+        } else {
+            (Some(0), None)
+        };
+
         let sysinfo2 = MacSysinfo {
             main_carrier: sysinfo1.main_carrier,
             freq_band: sysinfo1.freq_band,
@@ -152,21 +172,20 @@ impl UmacBs {
             rxlev_access_min: sysinfo1.rxlev_access_min,
             access_parameter: sysinfo1.access_parameter,
             radio_dl_timeout: sysinfo1.radio_dl_timeout,
-            cck_id: None,
-            hyperframe_number: Some(0), // Updated dynamically in scheduler
+            cck_id,
+            hyperframe_number: hf,
             option_field: SysinfoOptFieldFlag::ExtServicesBroadcast,
             ts_common_frames: None,
             default_access_code: None,
             ext_services: Some(ext_services),
         };
 
-        let system_wide_services = Self::get_system_wide_services_state(config);
         let mle_sysinfo_pdu = DMleSysinfo {
             location_area: c.cell.location_area,
             subscriber_class: c.cell.subscriber_class,
             bs_service_details: BsServiceDetails {
-                registration: c.cell.registration,
-                deregistration: c.cell.deregistration,
+                registration: true,
+                deregistration: true,
                 priority_cell: c.cell.priority_cell,
                 no_minimum_mode: c.cell.no_minimum_mode,
                 migration: c.cell.migration,
@@ -174,7 +193,7 @@ impl UmacBs {
                 voice_service: c.cell.voice_service,
                 circuit_mode_data_service: c.cell.circuit_mode_data_service,
                 sndcp_service: c.cell.sndcp_service,
-                aie_service: c.cell.aie_service,
+                aie_service: c.security.security_class != SecurityClass::Class1,
                 advanced_link: c.cell.advanced_link,
             },
         };
@@ -208,23 +227,21 @@ impl UmacBs {
 
     /// Retrieve currently set value of system-wide services. If SwMI is active, this governs connection state
     /// Otherwise, value from config is used.
-    fn get_system_wide_services_state(config: &SharedConfig) -> bool {
-        let cfg = config.config();
-        if cfg.brew.is_some() {
-            config.state_read().network_connected
-        } else {
-            cfg.cell.system_wide_services
-        }
+    fn get_system_wide_services_state(&self) -> bool {
+        self.state.with_global_state(|g| g.network_connected)
     }
 
+    /// Each tick, check if sws changed
     fn refresh_system_wide_services(&mut self) {
-        let is_effective = Self::get_system_wide_services_state(&self.config);
-        if is_effective != self.system_wide_services {
-            self.system_wide_services = is_effective;
-            self.channel_scheduler.set_system_wide_services_state(is_effective);
-
+        let current_sws_setting = self.get_system_wide_services_state();
+        if self.old_sws_setting != current_sws_setting {
+            self.channel_scheduler.set_system_wide_services_state(current_sws_setting);
             // Should already be signalled at SwMI interface level
-            tracing::debug!("UmacBs: system_wide_services {}", if is_effective { "ENABLED" } else { "DISABLED" });
+            tracing::debug!(
+                "UmacBs: system_wide_services {}",
+                if current_sws_setting { "ENABLED" } else { "DISABLED" }
+            );
+            self.old_sws_setting = current_sws_setting;
         }
     }
 
@@ -309,28 +326,6 @@ impl UmacBs {
 
         // Iterate until no more messages left in mac block
         loop {
-            // let (lchan, block_num) = match &message.msg {
-            //     SapMsgInner::TmvUnitdataInd(prim) => (prim.logical_channel, prim.block_num),
-            //     _ => panic!(),
-            // };
-
-            // Handle STCH MAC-DATA spanning block1+block2 (length_ind=0b111110)
-            // if lchan == LogicalChannel::Stch {
-            //     if block_num == PhyBlockNum::Block2 {
-            //         if let Some(pending) = self.pending_stch.take() {
-            //             self.rx_stch_second_half(queue, &mut message, pending);
-            //             break;
-            //         }
-            //     } else if self.pending_stch.is_some() {
-            //         tracing::warn!(
-            //             "rx_tmv_sch: pending STCH second-half but got {:?} on ts {}",
-            //             block_num,
-            //             message.dltime.t
-            //         );
-            //         self.pending_stch = None;
-            //     }
-            // }
-
             // Extract info from inner block
             let SapMsgInner::TmvUnitdataInd(prim) = &message.msg else {
                 panic!()
@@ -387,7 +382,7 @@ impl UmacBs {
                     match pdu_type {
                         0 => self.rx_mac_access(queue, &mut message),
                         1 => self.rx_mac_end_hu(queue, &mut message),
-                        _ => panic!(),
+                        _ => unreachable!(),
                     }
                 }
 
@@ -438,7 +433,6 @@ impl UmacBs {
             unimplemented_log!("event labels not implemented");
             return;
         }
-        let addr = pdu.addr.unwrap();
 
         let (mut pdu_len_bits, is_frag_start, second_half_stolen, is_null_pdu) = {
             if let Some(len_ind) = pdu.length_ind {
@@ -448,7 +442,7 @@ impl UmacBs {
                         // Null PDU
                         (if pdu.event_label.is_some() { 23 } else { 37 }, false, false, true)
                     }
-                    0b000010..0b111000 => (len_ind as usize * 8, false, false, false),
+                    0b000010..=0b111000 => (len_ind as usize * 8, false, false, false),
                     0b111110 => {
                         // Second half stolen. Should be in STCH
                         (prim.pdu.get_len(), false, true, false)
@@ -457,7 +451,13 @@ impl UmacBs {
                         // Start of fragmentation
                         (prim.pdu.get_len(), true, false, false)
                     }
-                    _ => panic!("rx_mac_data: Invalid length_ind {}", len_ind),
+                    _ => {
+                        // 0b000001 and 0b111001..=0b111100 are reserved, 0b111101 is only defined on QAM
+                        // channels (table 21.46). The PDU length is unknown, so neither this PDU nor any
+                        // associated PDU behind it can be recovered: discard the rest of the MAC block.
+                        tracing::warn!("rx_mac_data: discarding PDU with unsupported length_ind {:#08b}", len_ind);
+                        return;
+                    }
                 }
             } else {
                 // We have a capacity request
@@ -492,10 +492,11 @@ impl UmacBs {
         pdu_len_bits -= num_fill_bits;
         let orig_end = prim.pdu.get_raw_end();
         prim.pdu.set_raw_end(prim.pdu.get_raw_start() + pdu_len_bits);
+        let sdu_bits = prim.pdu.get_len_remaining();
         tracing::trace!(
             "rx_mac_data: pdu: {} sdu: {} fb: {}: {}",
             pdu_len_bits,
-            prim.pdu.get_len_remaining(),
+            sdu_bits,
             num_fill_bits,
             prim.pdu.dump_bin_full(true)
         );
@@ -506,14 +507,25 @@ impl UmacBs {
             return;
         }
 
-        // Decrypt if needed
-        if pdu.encrypted {
-            unimplemented_log!("rx_mac_data: Encryption mode > 0");
+        // Decrypt if needed, resolving the ESI to the ISSI
+        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
+        let Some(mut addr) = pdu.addr else {
+            tracing::warn!("rx_mac_data: no address");
             return;
+        };
+        if pdu.encrypted {
+            let Some(aie) = &self.aie else {
+                tracing::error!("received encrypted traffic but encryption support disabled");
+                return;
+            };
+            let kss_offset = ul_kss_offset(prim.logical_channel, prim.block_num);
+            if aie.decrypt_ul(&mut addr, &mut prim.pdu, msg_dltime, kss_offset).is_none() {
+                tracing::warn!("rx_mac_data: could not decrypt PDU from esi {}, discarding", addr.ssi);
+                return;
+            };
         }
 
         // Handle reservation if present
-        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
         if let Some(res_req) = &pdu.reservation_req {
             let grant = self.channel_scheduler.ul_process_cap_req(msg_dltime.t, addr, res_req);
             if let Some(grant) = grant {
@@ -527,7 +539,7 @@ impl UmacBs {
         tracing::debug!("rx_mac_data: {}", prim.pdu.dump_bin_full(true));
         if is_frag_start {
             // Fragmentation start, add to defragmenter
-            self.defrag.insert_first(&mut prim.pdu, msg_dltime, addr, None);
+            self.defrag.insert_first(&mut prim.pdu, msg_dltime, addr, pdu.encrypted);
         } else {
             // Pass directly to LLC
             let sdu = {
@@ -551,10 +563,10 @@ impl UmacBs {
                         pdu: sdu,
                         main_address: addr,
                         scrambling_code: prim.scrambling_code,
-                        endpoint_id: 0,        // TODO FIXME
+                        endpoint_id: msg_dltime.t as EndpointId,
                         new_endpoint_id: None, // TODO FIXME
                         css_endpoint_id: None, // TODO FIXME
-                        air_interface_encryption: pdu.encrypted as Todo,
+                        aie_encryption: pdu.encrypted,
                         chan_change_response_req: false,
                         chan_change_handle: None,
                         chan_info: None,
@@ -564,7 +576,7 @@ impl UmacBs {
             } else {
                 // Either this is a null pdu or we are at the end of the block
                 // For now, we don't deliver this. However, important data may need to be signalled upwards
-                tracing::warn!("rx_mac_data: empty PDU not passed to LLC");
+                tracing::debug!("rx_mac_data: empty PDU not passed to LLC");
             }
         }
 
@@ -594,14 +606,10 @@ impl UmacBs {
         };
 
         // Resolve event label (if supplied)
-        let addr = if let Some(_label) = pdu.event_label {
+        if let Some(_label) = pdu.event_label {
             tracing::warn!("event labels not implemented");
             return;
-        } else if let Some(addr) = pdu.addr {
-            addr
-        } else {
-            panic!()
-        };
+        }
 
         // Compute len and extract flags
         let mut pdu_len_bits;
@@ -638,10 +646,11 @@ impl UmacBs {
         pdu_len_bits -= num_fill_bits;
         let orig_end = prim.pdu.get_raw_end();
         prim.pdu.set_raw_end(prim.pdu.get_raw_start() + pdu_len_bits);
+        let sdu_len = prim.pdu.get_len_remaining();
         tracing::trace!(
             "rx_mac_access: pdu: {} sdu: {} fb: {}: {}",
             pdu_len_bits,
-            prim.pdu.get_len_remaining(),
+            sdu_len,
             num_fill_bits,
             prim.pdu.dump_bin_full(true)
         );
@@ -651,21 +660,38 @@ impl UmacBs {
             return;
         }
 
+        // Decrypt if needed, resolving the ESI to the ISSI
+        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
+        let Some(mut addr) = pdu.addr else {
+            tracing::warn!("rx_mac_access: no address");
+            return;
+        };
+        if pdu.encrypted {
+            let Some(aie) = &self.aie else {
+                tracing::error!("received encrypted traffic but encryption support disabled");
+                return;
+            };
+            if aie.decrypt_ul(&mut addr, &mut prim.pdu, msg_dltime, 0).is_none() {
+                tracing::warn!("rx_mac_access: could not decrypt PDU from esi {}, discarding", addr.ssi);
+                return;
+            };
+        }
+
         // Acknowledge the access, unless it is on a timeslot in an active over. During
         // traffic the uplink is reserved (ETSI 23.5.1.3), so the talker is not on random
         // access and acking it would steal an extra MAC-RESOURCE onto the traffic channel.
         // Hangtime and control-channel access (floor requests) are still acked.
-        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
-        let in_active_over =
-            self.channel_scheduler.circuit_is_active(Direction::Dl, msg_dltime.t) && !self.channel_scheduler.is_hangtime(msg_dltime.t);
-        if !in_active_over {
-            self.channel_scheduler.dl_enqueue_random_access_ack(msg_dltime.t, addr);
+
+        // A fresh MAC-ACCESS landed on a slot we still had reserved for someone else's
+        // continuation. ETSI 23.4.3.1.2 treats this as a supersession, not a timeout, so
+        // release the stale reservation and continue processing this as a new access.
+        if self.channel_scheduler.ul_get_slot_owner(msg_dltime, prim.block_num).is_some() {
+            self.channel_scheduler.ul_release_slot(msg_dltime, prim.block_num);
         }
 
-        // Decrypt if needed
-        if pdu.encrypted {
-            unimplemented_log!("rx_mac_access: Encryption mode > 0");
-            return;
+        let in_active_over = self.channel_scheduler.circuit_is_active(msg_dltime.t) && !self.channel_scheduler.is_hangtime(msg_dltime.t);
+        if !in_active_over {
+            self.channel_scheduler.dl_enqueue_random_access_ack(msg_dltime.t, addr);
         }
 
         // Handle reservation if present
@@ -682,13 +708,13 @@ impl UmacBs {
         // tracing::debug!("rx_mac_access: {}", prim.pdu.dump_bin_full(true));
         if pdu.is_frag_start() {
             // Fragmentation start, add to defragmenter
-            self.defrag.insert_first(&mut prim.pdu, msg_dltime, addr, None);
+            self.defrag.insert_first(&mut prim.pdu, msg_dltime, addr, pdu.encrypted);
         } else {
             // Pass directly to LLC
             if prim.pdu.get_len_remaining() == 0 {
                 // Either this is a null pdu or we are at the end of the block
                 // For now, we don't deliver this. However, important data may need to be signalled upwards
-                tracing::warn!("rx_mac_access: empty PDU not passed to LLC");
+                tracing::debug!("rx_mac_access: empty PDU not passed to LLC");
                 return;
             };
 
@@ -712,10 +738,10 @@ impl UmacBs {
                         pdu: sdu,
                         main_address: addr,
                         scrambling_code: prim.scrambling_code,
-                        endpoint_id: 0,        // TODO FIXME
+                        endpoint_id: msg_dltime.t as EndpointId,
                         new_endpoint_id: None, // TODO FIXME
                         css_endpoint_id: None, // TODO FIXME
-                        air_interface_encryption: pdu.encrypted as Todo,
+                        aie_encryption: pdu.encrypted,
                         chan_change_response_req: false,
                         chan_change_handle: None,
                         chan_info: None,
@@ -725,7 +751,7 @@ impl UmacBs {
             } else {
                 // Either this is a null pdu or we are at the end of the block
                 // For now, we don't deliver this. However, important data may need to be signalled upwards
-                tracing::warn!("rx_mac_data: empty PDU not passed to LLC");
+                tracing::debug!("rx_mac_data: empty PDU not passed to LLC");
             }
         }
 
@@ -775,14 +801,11 @@ impl UmacBs {
             self.channel_scheduler.dump_ul_schedule_full(true);
             return;
         };
+        // Release now rather than waiting on the abandonment backstop.
+        self.channel_scheduler.ul_release_slot(msg_dltime, prim.block_num);
 
-        if let Some(_aie_info) = self.defrag.get_aie_info(slot_owner, msg_dltime) {
-            unimplemented_log!("rx_mac_frag_ul: Encryption not supported");
-            return;
-        }
-
-        // Insert into defragmenter
-        self.defrag.insert_next(&mut prim.pdu, slot_owner, msg_dltime);
+        // Insert into defragmenter, decrypting if needed
+        self.defrag.insert_next(&mut prim.pdu, slot_owner, msg_dltime, &self.aie);
     }
 
     fn rx_mac_end_ul(&mut self, queue: &mut MessageQueue, message: &mut SapMsg) {
@@ -835,19 +858,18 @@ impl UmacBs {
             prim.pdu.dump_bin_full(true)
         );
 
-        // Get slot owner from schedule, decrypt if needed
+        // Get slot owner from schedule
         let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
         let Some(slot_owner) = self.channel_scheduler.ul_get_slot_owner(msg_dltime, prim.block_num) else {
             tracing::warn!("rx_mac_end_ul: Received MAC-END-UL for unassigned block {:?}", prim.block_num);
             self.channel_scheduler.dump_ul_schedule_full(true);
             return;
         };
-        if let Some(_aie_info) = self.defrag.get_aie_info(slot_owner, msg_dltime) {
-            unimplemented!("rx_mac_end_ul: Encryption not supported");
-        }
+        // Release now rather than waiting on the abandonment backstop.
+        self.channel_scheduler.ul_release_slot(msg_dltime, prim.block_num);
 
-        // Insert last fragment and retrieve finalized block
-        let defragbuf = self.defrag.insert_last(&mut prim.pdu, slot_owner, msg_dltime);
+        // Insert last fragment, decrypting if needed, and retrieve finalized block
+        let defragbuf = self.defrag.insert_last(&mut prim.pdu, slot_owner, msg_dltime, &self.aie);
         let Some(defragbuf) = defragbuf else {
             tracing::warn!("rx_mac_end_ul: could not obtain defragged buf");
             return;
@@ -875,10 +897,10 @@ impl UmacBs {
                 pdu: Some(defragbuf.buffer),
                 main_address: defragbuf.addr,
                 scrambling_code: prim.scrambling_code,
-                endpoint_id: 0,              // TODO FIXME
-                new_endpoint_id: None,       // TODO FIXME
-                css_endpoint_id: None,       // TODO FIXME
-                air_interface_encryption: 0, // TODO FIXME implement
+                endpoint_id: msg_dltime.t as EndpointId,
+                new_endpoint_id: None, // TODO FIXME
+                css_endpoint_id: None, // TODO FIXME
+                aie_encryption: defragbuf.encrypted,
                 chan_change_response_req: false,
                 chan_change_handle: None,
                 chan_info: None,
@@ -951,19 +973,18 @@ impl UmacBs {
             prim.pdu.dump_bin_full(true)
         );
 
-        // Get slot owner from schedule, decrypt if needed
+        // Get slot owner from schedule
         let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
         let Some(slot_owner) = self.channel_scheduler.ul_get_slot_owner(msg_dltime, prim.block_num) else {
             tracing::warn!("rx_mac_end_hu: Received MAC-END-HU for unassigned block {:?}", prim.block_num);
             self.channel_scheduler.dump_ul_schedule_full(true);
             return;
         };
-        if let Some(_aie_info) = self.defrag.get_aie_info(slot_owner, msg_dltime) {
-            unimplemented!("rx_mac_end_hu: Encryption not supported");
-        }
+        self.channel_scheduler.ul_release_slot(msg_dltime, prim.block_num);
+        // Release now rather than waiting on the abandonment backstop.
 
-        // Insert last fragment and retrieve finalized block
-        let defragbuf = self.defrag.insert_last(&mut prim.pdu, slot_owner, msg_dltime);
+        // Insert last fragment, decrypting if needed, and retrieve finalized block
+        let defragbuf = self.defrag.insert_last(&mut prim.pdu, slot_owner, msg_dltime, &self.aie);
         let Some(defragbuf) = defragbuf else {
             tracing::warn!("rx_mac_end_hu: could not obtain defragged buf");
             return;
@@ -991,10 +1012,10 @@ impl UmacBs {
                 pdu: Some(defragbuf.buffer),
                 main_address: defragbuf.addr,
                 scrambling_code: prim.scrambling_code,
-                endpoint_id: 0,              // TODO FIXME
-                new_endpoint_id: None,       // TODO FIXME
-                css_endpoint_id: None,       // TODO FIXME
-                air_interface_encryption: 0, // TODO FIXME implement
+                endpoint_id: msg_dltime.t as EndpointId,
+                new_endpoint_id: None, // TODO FIXME
+                css_endpoint_id: None, // TODO FIXME
+                aie_encryption: defragbuf.encrypted,
                 chan_change_response_req: false,
                 chan_change_handle: None,
                 chan_info: None,
@@ -1042,24 +1063,50 @@ impl UmacBs {
             return;
         }
 
+        // MAC-U-SIGNAL carries no address: the sender is the MS transmitting on the uplink of this
+        // timeslot. Nor does it carry an encryption flag: on an encrypted channel the TM-SDU is
+        // protected like the traffic, and on a clear channel sent in clear (TS 100 392-7 clause 6.7.1.3).
+        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
+        let Some(slot) = self.channel_scheduler.mac_slot(msg_dltime.t) else {
+            tracing::warn!("rx_ul_mac_u_signal: no circuit on ts {}, discarding", msg_dltime.t);
+            return;
+        };
+        let Some(sender) = slot.ul_sender else {
+            tracing::warn!("rx_ul_mac_u_signal: no uplink sender on ts {}, discarding", msg_dltime.t);
+            return;
+        };
+        let aie_encryption = slot.aie.is_some();
+        if aie_encryption {
+            let decrypted = self.aie.as_ref().and_then(|aie| {
+                let kss_offset = ul_kss_offset(prim.logical_channel, prim.block_num);
+                aie.decrypt_ul_frag(sender, &mut prim.pdu, msg_dltime, kss_offset)
+            });
+            if decrypted.is_none() {
+                tracing::warn!(
+                    "rx_ul_mac_u_signal: no keys for sender {} on encrypted ts {}, discarding",
+                    sender,
+                    msg_dltime.t
+                );
+                return;
+            }
+        }
+
         let sdu = BitBuffer::from_bitbuffer_pos(&prim.pdu);
-        tracing::debug!("rx_ul_mac_u_signal: forwarding {} bit TM-SDU to LLC", sdu.get_len());
+        tracing::debug!("rx_ul_mac_u_signal: forwarding {} bit TM-SDU from {} to LLC", sdu.get_len(), sender);
 
         // Forward to LLC via TMA-SAP, same path as MAC-DATA.
-        // Address is not known from MAC-U-SIGNAL (no address field); use a placeholder.
-        // The CMCE layer identifies the call by call_identifier in the PDU, not by address.
         let m = SapMsg {
             sap: Sap::TmaSap,
             src: TetraEntity::Umac,
             dest: TetraEntity::Llc,
             msg: SapMsgInner::TmaUnitdataInd(TmaUnitdataInd {
                 pdu: Some(sdu),
-                main_address: TetraAddress::issi(0), // Address unknown from MAC-U-SIGNAL
+                main_address: TetraAddress::issi(sender),
                 scrambling_code: prim.scrambling_code,
-                endpoint_id: 0,
+                endpoint_id: msg_dltime.t as EndpointId,
                 new_endpoint_id: None,
                 css_endpoint_id: None,
-                air_interface_encryption: 0,
+                aie_encryption,
                 chan_change_response_req: false,
                 chan_change_handle: None,
                 chan_info: None,
@@ -1090,7 +1137,7 @@ impl UmacBs {
 
         // Handle reservation if present
         // TODO implement slightly different handling since enum is not the same.
-        unimplemented!();
+        unimplemented_log!("MAC-U-BLCK");
     }
 
     fn rx_ul_tma_unitdata_req(&mut self, _queue: &mut MessageQueue, message: SapMsg) {
@@ -1098,7 +1145,8 @@ impl UmacBs {
 
         // Extract sdu
         let SapMsgInner::TmaUnitdataReq(prim) = message.msg else { panic!() };
-        let mut sdu = prim.pdu;
+        let sdu = prim.pdu;
+        let mut chan_alloc = prim.chan_alloc;
 
         // ── FACCH/Stealing path ──────────────────────────────────────────
         // stealing_permission → STCH on traffic channel for time-critical signaling
@@ -1107,87 +1155,76 @@ impl UmacBs {
         if prim.stealing_permission {
             // Determine the target traffic timeslot for FACCH stealing.
             // If chan_alloc specifies a timeslot, use it; otherwise fall back to first active DL circuit.
-            let traffic_ts = prim
-                .chan_alloc
+            let traffic_ts = chan_alloc
                 .as_ref()
                 .and_then(|ca| ca.timeslots.iter().enumerate().find(|&(_, &set)| set).map(|(i, _)| (i + 1) as u8))
-                .or_else(|| (2..=4u8).find(|&t| self.channel_scheduler.circuit_is_active(Direction::Dl, t)));
+                .or_else(|| (2..=4u8).find(|&t| self.channel_scheduler.circuit_is_active(t)));
 
-            if let Some(ts) = traffic_ts {
-                // Build MAC-RESOURCE PDU for the STCH half-slot (124 type1 bits).
-                // Same format as MCCH signaling, just in 124 bits instead of 268.
-                const STCH_CAP: usize = 124;
-                const NULL_PDU_LEN_BITS: usize = 16;
+            // Build MAC-RESOURCE PDU for the STCH half-slot (SCH_HD_CAP type1 bits).
+            // Same format as MCCH signaling, just in 124 bits instead of 268. The block itself
+            // is built by the scheduler at transmission time.
+            let usage_marker = chan_alloc.as_ref().and_then(|ca| ca.usage);
+            let mut mac_pdu = MacResource {
+                fill_bits: false,
+                pos_of_grant: 0,
+                encryption_mode: 0,
+                random_access_flag: false, // Set below
+                length_ind: 0,
+                addr: Some(prim.main_address),
+                event_label: None,
+                usage_marker,
+                power_control_element: None,
+                slot_granting_element: None,
+                chan_alloc_element: None,
+            };
+            let hdr_len = mac_pdu.compute_header_len();
+            let sdu_len = sdu.get_len();
+            // TODO: stealing the second half slot (length_ind 0b111110 / 0b111111, clause 23.8.4.2.1)
+            let fits_in_half_slot = hdr_len + sdu_len <= SCH_HD_CAP;
 
-                let usage_marker = prim.chan_alloc.as_ref().and_then(|ca| ca.usage);
-                // Per ETSI 21.4.3.1: "The random access flag shall be used for the BS to
-                // acknowledge a successful random access so as to prevent the MS sending
-                // further random access requests."
-                // Set the flag if this address has a pending RA (dropped by
-                // dl_drop_all_except_stolen when leaving hangtime), or if the address
-                // is ISSI (direct CC-level response to a MAC-ACCESS).
-                let has_pending_ra = self.channel_scheduler.take_pending_ra_ack(ts, prim.main_address.ssi);
-                let is_random_access_response = has_pending_ra || prim.main_address.ssi_type == SsiType::Issi;
-                let mut mac_pdu = MacResource {
-                    fill_bits: false,
-                    pos_of_grant: 0,
-                    encryption_mode: 0,
-                    random_access_flag: is_random_access_response,
-                    length_ind: 0,
-                    addr: Some(prim.main_address),
-                    event_label: None,
-                    usage_marker,
-                    power_control_element: None,
-                    slot_granting_element: None,
-                    chan_alloc_element: None,
-                };
-                let num_fill_bits = mac_pdu.update_len_and_fill_ind(sdu.get_len());
+            match traffic_ts {
+                Some(ts) if fits_in_half_slot => {
+                    // Per ETSI 21.4.3.1: "The random access flag shall be used for the BS to
+                    // acknowledge a successful random access so as to prevent the MS sending
+                    // further random access requests."
+                    // Set the flag if this address has a pending RA (dropped by
+                    // dl_drop_all_except_stolen when leaving hangtime), or if the address
+                    // is ISSI (direct CC-level response to a MAC-ACCESS).
+                    let has_pending_ra = self.channel_scheduler.take_pending_ra_ack(ts, prim.main_address.ssi);
+                    mac_pdu.random_access_flag = has_pending_ra || prim.main_address.ssi_type == SsiType::Issi;
 
-                let mut stch_block = BitBuffer::new(STCH_CAP);
-                mac_pdu.to_bitbuf(&mut stch_block);
+                    // Both BL-DATA and BL-UDATA are valid D-LLC-PDU types per the spec, so the
+                    // LLC PDU is carried as is.
+                    tracing::info!(
+                        "rx_ul_tma_unitdata_req: FACCH stealing on ts {} (MAC-RESOURCE + {} SDU bits → {} STCH bits)",
+                        ts,
+                        sdu_len,
+                        SCH_HD_CAP
+                    );
 
-                // Copy LLC PDU (BL-DATA) directly — no conversion needed.
-                // Both BL-DATA and BL-UDATA are valid D-LLC-PDU types per the spec.
-                sdu.seek(0);
-                let sdu_len = sdu.get_len();
-                stch_block.copy_bits(&mut sdu, sdu_len);
+                    self.channel_scheduler.dl_enqueue_stealing(ts, mac_pdu, sdu, prim.tx_reporter);
 
-                // ETSI 23.4.3.1 fill bit addition: a '1' immediately after the TM-SDU,
-                // then zeros up to the indicated length. Without the leading '1', a
-                // receiver performing the mandated fill bit deletion (23.4.3.2) strips
-                // backwards past the fill region into the PDU and corrupts its tail.
-                fillbits::addition::write(&mut stch_block, Some(num_fill_bits));
-
-                // Complete the remaining half-slot capacity with a Null PDU followed by
-                // a '1' and zeros (ETSI 23.4.2.2), instead of leaving raw zeros.
-                if stch_block.get_len_remaining() >= NULL_PDU_LEN_BITS {
-                    let mut null_pdu = MacResource::null_pdu();
-                    let _ = null_pdu.update_len_and_fill_ind(0);
-                    null_pdu.to_bitbuf(&mut stch_block);
+                    return;
                 }
-                if stch_block.get_len_remaining() > 0 {
-                    stch_block.write_bit(1);
-                    // Rest of the buffer is already zeroed.
+                Some(ts) => {
+                    tracing::warn!(
+                        "rx_ul_tma_unitdata_req: {} bit MAC-RESOURCE does not fit STCH half slot on ts {}, falling back to MCCH",
+                        hdr_len + sdu_len,
+                        ts
+                    );
                 }
-
-                tracing::info!(
-                    "rx_ul_tma_unitdata_req: FACCH stealing on ts {} (MAC-RESOURCE + {} SDU bits → {} STCH bits)",
-                    ts,
-                    sdu_len,
-                    stch_block.get_len()
-                );
-
-                self.channel_scheduler.dl_enqueue_stealing(ts, stch_block, prim.tx_reporter);
-
-                return;
-            } else {
-                tracing::warn!("rx_ul_tma_unitdata_req: stealing requested but no active DL circuit, falling back to MCCH");
-                // Fall through to normal MCCH path below
+                None => {
+                    tracing::warn!("rx_ul_tma_unitdata_req: stealing requested but no active DL circuit, falling back to MCCH");
+                }
             }
+
+            // On a stealing request, chan_alloc only designates the target timeslot. It must not
+            // be sent as a channel allocation on the MCCH.
+            chan_alloc = None;
         }
 
         // ── Normal signaling path (MCCH / SCH/F) ────────────────────────
-        let (usage_marker, mac_chan_alloc) = if let Some(chan_alloc) = prim.chan_alloc {
+        let (usage_marker, mac_chan_alloc) = if let Some(chan_alloc) = chan_alloc {
             (
                 chan_alloc.usage,
                 Some(Self::cmce_to_mac_chanalloc(&chan_alloc, self.config.config().cell.main_carrier)),
@@ -1253,12 +1290,7 @@ impl UmacBs {
             // DL voice from Brew/upper layer → schedule for DL transmission
             SapMsgInner::TmdCircuitDataReq(prim) => {
                 let ts = prim.ts;
-                // Refresh UL inactivity timer when DL voice is being fed (network call scenario).
-                // This prevents false timeout when Brew is the speaker and no UL radio is transmitting.
-                if (1..=4).contains(&ts) && self.channel_scheduler.circuit_is_active(Direction::Ul, ts) {
-                    self.last_ul_voice[ts as usize - 1] = Some(self.dltime);
-                }
-                if self.channel_scheduler.circuit_is_active(Direction::Dl, ts) {
+                if self.channel_scheduler.circuit_is_active(ts) {
                     self.channel_scheduler.dl_schedule_tmd(ts, prim.data);
                 } else {
                     tracing::warn!(
@@ -1272,16 +1304,20 @@ impl UmacBs {
             // UL voice from LMAC → forward to Brew + optional loopback to DL
             SapMsgInner::TmdCircuitDataInd(prim) => {
                 let ts = prim.ts;
-                let data = prim.data;
+                let mut data = prim.data;
 
-                // Track last UL voice frame time for inactivity detection
-                if (1..=4).contains(&ts) {
-                    self.last_ul_voice[ts as usize - 1] = Some(self.dltime);
+                // Feed the stuck-talker timer of the circuit transmitting on this slot.
+                self.state.with_circuits(|c| c.umac_update_ul_voice_timer(ts));
+
+                // On an encrypted channel, decrypt with the keys of the transmitting MS. Ciphertext
+                // must not reach the network or the loopback, so traffic without keys is dropped.
+                if !self.decrypt_ul_traffic(ts, &mut data) {
+                    return;
                 }
 
                 // Forward UL voice to Brew (User plane) if loaded
                 if self.config.config().brew.is_some() {
-                    if self.channel_scheduler.circuit_is_active(Direction::Ul, ts) {
+                    if self.channel_scheduler.circuit_is_active(ts) {
                         let msg = SapMsg {
                             sap: Sap::TmdSap,
                             src: TetraEntity::Umac,
@@ -1294,11 +1330,22 @@ impl UmacBs {
                     }
                 }
 
-                // Loopback only if there's an active DL circuit on this timeslot
-                if self.channel_scheduler.circuit_is_active(Direction::Dl, ts) {
-                    tracing::trace!("rx_tmd_prim: loopback UL voice on ts={}", ts);
+                // Loopback to the downlink. For a duplex call the listener sits on the peer
+                // timeslot, so route there. For simplex (no peer) it loops on the same slot.
+                // A network (Brew) circuit renders audio fed from the backend, so suppress the
+                // local loopback there or the caller would hear itself doubled with the echo.
+                let dl_ts = self.channel_scheduler.ul_peer_ts(ts).unwrap_or(ts);
+                let network_media = self.channel_scheduler.dl_is_from_network(dl_ts);
+                if network_media {
+                    tracing::trace!(
+                        "rx_tmd_prim: network media on dl ts={}, suppressing local loopback from ts={}",
+                        dl_ts,
+                        ts
+                    );
+                } else if self.channel_scheduler.circuit_is_active(dl_ts) {
+                    tracing::trace!("rx_tmd_prim: loopback UL voice ts={} -> dl ts={}", ts, dl_ts);
                     if let Some(packed) = pack_ul_acelp_bits(&data) {
-                        self.channel_scheduler.dl_schedule_tmd(ts, packed);
+                        self.channel_scheduler.dl_schedule_tmd(dl_ts, packed);
                     } else {
                         tracing::warn!(
                             "rx_tmd_prim: unsupported UL voice length {} on ts={}, skipping loopback",
@@ -1307,13 +1354,44 @@ impl UmacBs {
                         );
                     }
                 } else {
-                    tracing::trace!("rx_tmd_prim: no active DL circuit on ts={}, skipping loopback", ts);
+                    tracing::trace!("rx_tmd_prim: no active DL circuit on ts={}, skipping loopback", dl_ts);
                 }
             }
             _ => {
                 tracing::warn!("rx_tmd_prim: unexpected message type");
             }
         }
+    }
+
+    /// Decrypts uplink traffic of an encrypted channel in place. The TM-SDU of a full slot TCH/S
+    /// is encrypted with KSS(0) onwards (TS 100 392-7 table 6.4), for the uplink slot the block was
+    /// received in. Returns false if the traffic can't be decrypted and must be discarded.
+    fn decrypt_ul_traffic(&self, ts: u8, data: &mut [u8]) -> bool {
+        let Some(slot) = self.channel_scheduler.mac_slot(ts).filter(|s| s.aie.is_some()) else {
+            return true;
+        };
+        let ul_time = self.dltime.add_timeslots(-2); // Traffic on uplink was sent two timeslots ago.
+        if ul_time.t != ts {
+            tracing::warn!(
+                "decrypt_ul_traffic: traffic for ts {} received at ul time {}, discarding",
+                ts,
+                ul_time
+            );
+            return false;
+        }
+        let Some((eck, alg)) = self.aie.as_ref().and_then(|aie| aie.traffic_key_ul(&slot)) else {
+            tracing::debug!(
+                "decrypt_ul_traffic: no keys for talker {:?} on encrypted ts {}, discarding",
+                slot.talker,
+                ts
+            );
+            return false;
+        };
+        let mut buf = BitBuffer::from_bitarr(data);
+        aie::crypt::crypt(&mut buf, data.len(), alg, &eck, ul_time, true);
+        buf.seek(0);
+        buf.to_bitarr(data);
+        true
     }
 
     fn signal_lmac_second_half_stolen(&mut self, queue: &mut MessageQueue) {
@@ -1329,215 +1407,6 @@ impl UmacBs {
             }),
         };
         queue.push_prio(m, MessagePrio::Immediate);
-    }
-
-    // fn rx_stch_second_half(&mut self, queue: &mut MessageQueue, message: &mut SapMsg, pending: PendingStch) {
-    //     let SapMsgInner::TmvUnitdataInd(prim) = &mut message.msg else {
-    //         panic!()
-    //     };
-
-    //     // Sanity checks
-    //     assert!(prim.logical_channel == LogicalChannel::Stch, "rx_stch_second_half: expected STCH logical channel, got {:?}", prim.logical_channel);
-    //     assert!(prim.block_num == PhyBlockNum::Block2, "rx_stch_second_half: expected Block2, got {:?}", prim.block_num);
-    //     assert!(self.pending_stch.is_some(), "rx_stch_second_half: no pending STCH, cannot process second half");
-
-    //     let mut first = pending.sdu_part;
-    //     first.seek(0);
-    //     let first_len = first.get_len_remaining();
-    //     prim.pdu.seek(0);
-    //     let second_len = prim.pdu.get_len_remaining();
-
-    //     self.rx_mac_access(queue, message);
-
-    //     let mut combined = BitBuffer::new(first_len + second_len);
-    //     combined.copy_bits(&mut first, first_len);
-    //     combined.copy_bits(&mut prim.pdu, second_len);
-    //     combined.seek(0);
-
-    //     if pending.fill_bits {
-    //         let total_len = combined.get_len();
-    //         let num_fill_bits = fillbits::removal::get_num_fill_bits(&combined, total_len, false);
-    //         if num_fill_bits > 0 {
-    //             combined.set_raw_end(total_len - num_fill_bits);
-    //         }
-    //         combined.seek(0);
-    //     }
-
-    //     let m = SapMsg {
-    //         sap: Sap::TmaSap,
-    //         src: TetraEntity::Umac,
-    //         dest: TetraEntity::Llc,
-    //         dltime: message.dltime,
-    //         msg: SapMsgInner::TmaUnitdataInd(TmaUnitdataInd {
-    //             pdu: Some(combined),
-    //             main_address: pending.addr,
-    //             scrambling_code: pending.scrambling_code,
-    //             endpoint_id: 0,
-    //             new_endpoint_id: None,
-    //             css_endpoint_id: None,
-    //             air_interface_encryption: pending.encrypted as Todo,
-    //             chan_change_response_req: false,
-    //             chan_change_handle: None,
-    //             chan_info: None,
-    //         }),
-    //     };
-    //     queue.push_back(m);
-    // }
-
-    fn rx_control_circuit_open(&mut self, _queue: &mut MessageQueue, prim: CallControl) {
-        let CallControl::Open(circuit) = prim else { panic!() };
-        let ts = circuit.ts;
-        let dir = circuit.direction;
-
-        // Direction::Both needs to be split into separate DL and UL operations
-        // because the UMAC circuit manager tracks them independently.
-        let dirs: Vec<Direction> = match dir {
-            Direction::Both => vec![Direction::Dl, Direction::Ul],
-            d @ (Direction::Dl | Direction::Ul) => vec![d],
-            Direction::None => {
-                tracing::warn!("rx_control_circuit_open: Direction::None, ignoring");
-                return;
-            }
-        };
-
-        for d in dirs {
-            // See if pre-existing circuit somehow needs to be closed
-            if self.channel_scheduler.circuit_is_active(d, ts) {
-                tracing::warn!("rx_control_circuit_open: Circuit already exists for {:?} {}, closing first", d, ts);
-                self.channel_scheduler.close_circuit(d, ts);
-            }
-
-            let c = Circuit {
-                direction: d,
-                ts: circuit.ts,
-                usage: circuit.usage,
-                circuit_mode: circuit.circuit_mode,
-                speech_service: circuit.speech_service,
-                etee_encrypted: circuit.etee_encrypted,
-            };
-            self.channel_scheduler.create_circuit(d, c);
-
-            // Start UL inactivity timer when opening a UL circuit
-            if d == Direction::Ul && (1..=4).contains(&ts) {
-                self.last_ul_voice[ts as usize - 1] = Some(self.dltime);
-            }
-
-            tracing::debug!("  rx_control_circuit_open: Setup {:?} circuit for ts {}", d, ts);
-        }
-    }
-
-    fn rx_control_circuit_close(&mut self, _queue: &mut MessageQueue, prim: CallControl) {
-        let CallControl::Close(dir, ts) = prim else { panic!() };
-
-        // Direction::Both needs to be split into separate DL and UL close operations
-        let dirs: Vec<Direction> = match dir {
-            Direction::Both => vec![Direction::Dl, Direction::Ul],
-            d @ (Direction::Dl | Direction::Ul) => vec![d],
-            Direction::None => {
-                tracing::warn!("rx_control_circuit_close: Direction::None, ignoring");
-                return;
-            }
-        };
-
-        for d in dirs {
-            match self.channel_scheduler.close_circuit(d, ts) {
-                Some(_) => {
-                    // Clear UL inactivity timer when closing a UL circuit
-                    if d == Direction::Ul && (1..=4).contains(&ts) {
-                        self.last_ul_voice[ts as usize - 1] = None;
-                    }
-                    tracing::info!("  rx_control_circuit_close: Closed {:?} circuit for ts {}", d, ts);
-                }
-                None => {
-                    tracing::warn!("  rx_control_circuit_close: No {:?} circuit to close for ts {}", d, ts);
-                }
-            }
-        }
-    }
-
-    /// Check for UL inactivity on traffic timeslots. If no voice frames have arrived
-    /// for UL_INACTIVITY_TIMESLOTS on a timeslot with an active UL circuit (and not in
-    /// hangtime), send UlInactivityTimeout to CMCE.
-    fn check_ul_inactivity(&mut self, queue: &mut MessageQueue) {
-        // 3 multiframes ~ 3s. Above T.213 (1s) to tolerate DTX and brief RF fading.
-        const UL_INACTIVITY_TIMESLOTS: i32 = 3 * 18 * 4;
-
-        for ts in 1..=4u8 {
-            let idx = ts as usize - 1;
-
-            // Only check timeslots with an active UL circuit
-            if !self.channel_scheduler.circuit_is_active(Direction::Ul, ts) {
-                continue;
-            }
-
-            // Skip if in hangtime (no voice expected)
-            if self.channel_scheduler.is_hangtime(ts) {
-                continue;
-            }
-
-            // Check if we've exceeded the inactivity threshold
-            let timed_out = match self.last_ul_voice[idx] {
-                Some(t) => t.age(self.dltime) > UL_INACTIVITY_TIMESLOTS,
-                None => false, // Initialized at circuit open; shouldn't be None here
-            };
-
-            if timed_out {
-                tracing::warn!("UL inactivity timeout on ts={}, sending notification to CMCE", ts);
-                self.last_ul_voice[idx] = None;
-
-                queue.push_back(SapMsg {
-                    sap: Sap::Control,
-                    src: TetraEntity::Umac,
-                    dest: TetraEntity::Cmce,
-                    msg: SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { ts }),
-                });
-            }
-        }
-    }
-
-    fn rx_control(&mut self, queue: &mut MessageQueue, message: SapMsg) {
-        tracing::trace!("rx_control");
-        let SapMsgInner::CmceCallControl(prim) = message.msg else {
-            panic!()
-        };
-
-        match prim {
-            CallControl::Open(_) => {
-                self.rx_control_circuit_open(queue, prim);
-            }
-            CallControl::Close(_, _) => {
-                self.rx_control_circuit_close(queue, prim);
-            }
-            // Floor-control signals drive traffic↔signalling transitions during hangtime.
-            CallControl::FloorReleased { ts, .. } => {
-                self.channel_scheduler.set_hangtime(ts, true);
-                // Stop checking UL inactivity during hangtime
-                if (1..=4).contains(&ts) {
-                    self.last_ul_voice[ts as usize - 1] = None;
-                }
-            }
-            CallControl::FloorGranted { ts, .. } => {
-                self.channel_scheduler.set_hangtime(ts, false);
-                // Restart UL inactivity timer when new speaker gets floor
-                if (1..=4).contains(&ts) {
-                    self.last_ul_voice[ts as usize - 1] = Some(self.dltime);
-                }
-            }
-            CallControl::CallEnded { ts, .. } => {
-                self.channel_scheduler.set_hangtime(ts, false);
-                if (1..=4).contains(&ts) {
-                    self.last_ul_voice[ts as usize - 1] = None;
-                }
-            }
-
-            // UlInactivityTimeout is UMAC→CMCE only, UMAC won't receive it back
-            CallControl::UlInactivityTimeout { .. } => {}
-
-            // NetworkCall* are for CMCE ↔ Brew, not UMAC (for now)
-            CallControl::NetworkCallStart { .. } | CallControl::NetworkCallReady { .. } | CallControl::NetworkCallEnd { .. } => {
-                tracing::trace!("rx_control: ignoring CMCE-Brew notification (not for UMAC)");
-            }
-        }
     }
 }
 
@@ -1571,7 +1440,8 @@ impl TetraEntityTrait for UmacBs {
                 unimplemented!();
             }
             Sap::Control => {
-                self.rx_control(queue, message);
+                // Call control is state-driven; nothing signals UMAC over this SAP anymore.
+                tracing::warn!("UmacBs: unexpected Control message: {:?}", message.msg);
             }
             _ => {
                 panic!()
@@ -1579,9 +1449,13 @@ impl TetraEntityTrait for UmacBs {
         }
     }
 
-    fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+    fn tick_start(&mut self, queue: &mut MessageQueue) {
+        let ts = self.state.get_dl_time();
         self.dltime = ts;
         self.refresh_system_wide_services();
+
+        // Fragments are timestamped with the uplink-equivalent time (dltime - 2)
+        self.defrag.age_buffers(ts.add_timeslots(-2));
 
         if self.channel_scheduler.cur_dltime != ts && self.channel_scheduler.cur_dltime == (TdmaTime { t: 0, f: 0, m: 0, h: 0 }) {
             // Upon start of the system, we need to set the dl time for the channel scheduler
@@ -1590,9 +1464,6 @@ impl TetraEntityTrait for UmacBs {
             // When running, we adopt the new time and check for desync
             self.channel_scheduler.tick_start(ts);
         }
-
-        // Check for UL inactivity (stuck transmitter detection)
-        self.check_ul_inactivity(queue);
 
         // Collect/construct traffic that should be sent down to the LMAC
         // This is basically the _previous_ timeslot

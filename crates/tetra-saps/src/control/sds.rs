@@ -1,3 +1,5 @@
+//! Short data service (SDS) messages between the CMCE SDS subentity and Brew.
+
 use crate::control::enums::sds_user_data::SdsUserData;
 
 /// SDS data routing between CMCE SDS subentity and Brew entity

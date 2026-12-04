@@ -1,36 +1,39 @@
 use core::fmt;
 
 use tetra_core::pdu_parse_error::PduParseErr;
-use tetra_core::{BitBuffer, SsiType, TetraAddress};
+use tetra_core::{BitBuffer, SsiType, TetraAddress, expect_pdu_type};
 
+use crate::umac::enums::mac_pdu_type::MacPduType;
 use crate::umac::enums::reservation_requirement::ReservationRequirement;
 
 /// Clause 21.4.2.3 MAC-DATA
 #[derive(Debug, Clone)]
 pub struct MacData {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 1
+    /// 1 bit
     pub encrypted: bool,
     // 2
     // pub addr_type: u8,
-    // 24 opt, if addr_type in [0,2,3]
+    /// 24 bit, optional, if addr_type in \[0,2,3\]
     pub addr: Option<TetraAddress>,
-    // 10 opt, if addr_type == 1
+    /// 10 bit, optional, if addr_type == 1
     pub event_label: Option<u16>,
 
     /// 6 bit, optional. If not provided, frag_flag and reservation_req must be provided
     pub length_ind: Option<u8>,
     /// 1 bit, optional. If not provided, length_ind must be provided
     pub frag_flag: Option<bool>,
-    /// 4 opt, optional. If not provided, length_ind must be provided
+    /// 4 bit, optional. If not provided, length_ind must be provided
     pub reservation_req: Option<ReservationRequirement>,
 }
 
 impl MacData {
     pub fn from_bitbuf(buf: &mut BitBuffer) -> Result<Self, PduParseErr> {
         // required constant mac_pdu_type
-        assert!(buf.read_field(2, "mac_pdu_type")? == 0);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::MacResourceMacData)?;
+
         let fill_bits = buf.read_field(1, "fill_bits")? != 0;
         let encrypted = buf.read_field(1, "encrypted")? != 0;
         let addr_type = buf.read_field(2, "addr_type")? as u8;
@@ -39,7 +42,8 @@ impl MacData {
                 let ssi = buf.read_field(24, "ssi")? as u32;
                 let addr = TetraAddress {
                     ssi,
-                    ssi_type: SsiType::Issi, // Uplink, always ISSI
+                    // Uplink, always ISSI, or its ESI if encrypted
+                    ssi_type: if encrypted { SsiType::Esi } else { SsiType::Issi },
                 };
                 (Some(addr), None)
             }
@@ -64,7 +68,7 @@ impl MacData {
                 (Some(addr), None)
             }
             _ => {
-                unreachable!();
+                unreachable!("2-bit field");
             }
         };
 
@@ -94,22 +98,24 @@ impl MacData {
         })
     }
 
-    pub fn to_bitbuf(&self, buf: &mut BitBuffer) {
+    pub fn to_bitbuf(&self, buf: &mut BitBuffer) -> Result<(), PduParseErr> {
         // write required constant mac_pdu_type
         buf.write_bits(0, 2);
         buf.write_bits(self.fill_bits as u8 as u64, 1);
         buf.write_bits(self.encrypted as u8 as u64, 1);
 
-        assert!(
-            self.addr.is_some() ^ self.event_label.is_some(),
-            "either addr or event_label must be set"
-        );
+        if self.addr.is_some() & self.event_label.is_some() {
+            return Err(PduParseErr::Inconsistency {
+                field: "addr and event_label",
+                reason: "only one can be present",
+            });
+        };
 
         // If addr is given; we write one of three address types followed by the 24-bit addr
         if let Some(addr) = &self.addr {
             assert!((addr.ssi_type == SsiType::Esi) == self.encrypted);
             match addr.ssi_type {
-                SsiType::Ssi | SsiType::Issi | SsiType::Gssi => {
+                SsiType::Ssi | SsiType::Issi | SsiType::Gssi | SsiType::Esi => {
                     buf.write_bits(0, 2);
                     buf.write_bits(addr.ssi as u64, 24);
                 }
@@ -122,7 +128,10 @@ impl MacData {
                     buf.write_bits(addr.ssi as u64, 24);
                 }
                 _ => {
-                    panic!("unexpected ssi_type {:?}", addr.ssi_type)
+                    return Err(PduParseErr::Inconsistency {
+                        field: "ssi_type",
+                        reason: "non-encodable type",
+                    });
                 }
             };
         } else if let Some(event_label) = self.event_label {
@@ -130,7 +139,9 @@ impl MacData {
             buf.write_bits(1, 2);
             buf.write_bits(event_label as u64, 10);
         } else {
-            unreachable!();
+            return Err(PduParseErr::FieldNotPresent {
+                field: Some("addr or event_label"),
+            });
         }
 
         // Check if we have a length indication or if we start fragmentation
@@ -138,12 +149,21 @@ impl MacData {
             buf.write_bits(0, 1); // length_ind_or_cap_req
             buf.write_bits(self.length_ind.unwrap() as u64, 6);
         } else {
-            assert!(self.frag_flag.is_some() && self.reservation_req.is_some());
+            if self.frag_flag.is_none() {
+                return Err(PduParseErr::FieldNotPresent { field: Some("frag_flag") });
+            };
+            if self.reservation_req.is_none() {
+                return Err(PduParseErr::FieldNotPresent {
+                    field: Some("frag_reservation_reqflag"),
+                });
+            };
+
             buf.write_bits(1, 1); // length_ind_or_cap_req
             buf.write_bits(self.frag_flag.unwrap() as u64, 1);
             buf.write_bits(self.reservation_req.unwrap() as u64, 4);
             buf.write_bits(0, 1); // Reserved bit
         }
+        Ok(())
     }
 }
 

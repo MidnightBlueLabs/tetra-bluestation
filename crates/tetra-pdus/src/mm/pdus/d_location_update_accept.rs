@@ -7,6 +7,7 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 use crate::mm::enums::location_update_type::LocationUpdateType;
 use crate::mm::enums::mm_pdu_type_dl::MmPduTypeDl;
 use crate::mm::enums::type34_elem_id_dl::MmType34ElemIdDl;
+use crate::mm::fields::authentication_downlink::AuthenticationDownlink;
 use crate::mm::fields::energy_saving_information::EnergySavingInformation;
 use crate::mm::fields::group_identity_location_accept::GroupIdentityLocationAccept;
 
@@ -32,15 +33,15 @@ pub struct DLocationUpdateAccept {
     pub scch_information_and_distribution_on_18th_frame: Option<u64>,
     /// Type4, See note,
     pub new_registered_area: Option<Type4FieldGeneric>,
-    /// Type3, See ETSI EN 300 392-7 [8],
+    /// Type3, See ETSI EN 300 392-7 \[8\],
     pub security_downlink: Option<Type3FieldGeneric>,
     /// Type3, See note,
     pub group_identity_location_accept: Option<GroupIdentityLocationAccept>,
     /// Type3, See note,
     pub default_group_attachment_lifetime: Option<Type3FieldGeneric>,
-    /// Type3, See ETSI EN 300 392-7 [8],
-    pub authentication_downlink: Option<Type3FieldGeneric>,
-    /// Type4, See ETSI EN 300 392-7 [8],
+    /// Type3, See ETSI EN 300 392-7 \[8\],
+    pub authentication_downlink: Option<AuthenticationDownlink>,
+    /// Type4, See ETSI EN 300 392-7 \[8\],
     pub group_identity_security_related_information: Option<Type4FieldGeneric>,
     /// Type3, Cell type control
     pub cell_type_control: Option<Type3FieldGeneric>,
@@ -101,7 +102,12 @@ impl DLocationUpdateAccept {
         let default_group_attachment_lifetime = typed::parse_type3_generic(obit, buffer, MmType34ElemIdDl::DefaultGroupAttachLifetime)?;
 
         // Type3
-        let authentication_downlink = typed::parse_type3_generic(obit, buffer, MmType34ElemIdDl::AuthenticationDownlink)?;
+        let authentication_downlink = typed::parse_type3_struct(
+            obit,
+            buffer,
+            MmType34ElemIdDl::AuthenticationDownlink,
+            AuthenticationDownlink::from_bitbuf,
+        )?;
 
         // Type4
         let group_identity_security_related_information =
@@ -202,11 +208,12 @@ impl DLocationUpdateAccept {
         )?;
 
         // Type3
-        typed::write_type3_generic(
+        typed::write_type3_struct(
             obit,
             buffer,
             &self.authentication_downlink,
             MmType34ElemIdDl::AuthenticationDownlink,
+            AuthenticationDownlink::to_bitbuf,
         )?;
 
         // Type4

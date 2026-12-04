@@ -1,0 +1,20 @@
+# Example group database for bluestation-subscriber-service
+#
+# Referenced by `groups` in the main subscriber-service config.
+# Each [[group]] entry defines one group:
+#
+#   gssi     24-bit Group Short Subscriber Identity (required)
+#   label    Human-readable group name (required)
+#   aie_alg  OPTIONAL: air-interface encryption algorithm. Omit for clear groups.
+#            In a class 3 cell, signalling addressed to the group, and all signalling and
+#            voice traffic of its calls, is encrypted with the CCK and this algorithm. A
+#            call setup from a radio that negotiated another algorithm is rejected.
+
+[[group]]
+gssi = 870000
+label = "Ops"
+aie_alg = "Tea2"
+
+[[group]]
+gssi = 870001
+label = "Clear"

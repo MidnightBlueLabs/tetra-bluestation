@@ -1,0 +1,7 @@
+[alias]
+# Documents the library crates of the workspace plus the git-sourced tetra-acelp and
+# tetra-crypto-prims, without other dependencies. --lib skips binary targets. Packages are
+# listed explicitly because --workspace cannot be combined with -p for non-member packages.
+# bluestation-bs-virtual is listed only so tetra-acelp (used solely by that binary) is in the
+# resolved graph; --lib keeps the binary itself out of the docs. Add new library crates here.
+doc-local = "doc --no-deps --lib -p tetra-core -p tetra-saps -p tetra-config -p tetra-crypto -p tetra-pdus -p tetra-netcom -p tetra-netcom-wire -p tetra-entities -p bluestation-bs-virtual -p tetra-acelp -p tetra-crypto-prims"

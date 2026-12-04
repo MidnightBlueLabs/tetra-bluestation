@@ -5,6 +5,7 @@ use tetra_core::typed_pdu_fields::*;
 use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 
 use crate::mm::enums::mm_pdu_type_dl::MmPduTypeDl;
+use crate::mm::fields::ciphering_parameters::CipheringParameters;
 
 /// Representation of the D-LOCATION UPDATE COMMAND PDU (Clause 16.9.2.8).
 /// The infrastructure sends this message to the MS to initiate a location update demand in the MS.
@@ -19,7 +20,7 @@ pub struct DLocationUpdateCommand {
     /// Type1, 1 bits, Cipher control
     pub cipher_control: bool,
     /// Conditional 10 bits, Conditional: present only if Cipher control = 1 (on); absent if Cipher control = 0 (off),
-    pub ciphering_parameters: Option<u64>,
+    pub ciphering_parameters: Option<CipheringParameters>,
     /// Type2, 24 bits, MNI of the MS,
     pub address_extension: Option<u64>,
     /// Conditional 3 bits, Cell type control
@@ -40,12 +41,16 @@ impl DLocationUpdateCommand {
         let group_identity_report = buffer.read_field(1, "group_identity_report")? != 0;
         // Type1
         let cipher_control = buffer.read_field(1, "cipher_control")? != 0;
+
         // Conditional
-        unimplemented!();
-        let ciphering_parameters = if true { Some(0) } else { None };
+        let ciphering_parameters = if cipher_control {
+            Some(CipheringParameters::from_bitbuf(buffer)?)
+        } else {
+            None
+        };
 
         // obit designates presence of any further type2, type3 or type4 fields
-        let mut obit = delimiters::read_obit(buffer)?;
+        let obit = delimiters::read_obit(buffer)?;
 
         // Type2
         let address_extension = typed::parse_type2_generic(obit, buffer, 24, "address_extension")?;
@@ -80,9 +85,10 @@ impl DLocationUpdateCommand {
         buffer.write_bits(self.group_identity_report as u64, 1);
         // Type1
         buffer.write_bits(self.cipher_control as u64, 1);
+
         // Conditional
-        if let Some(ref value) = self.ciphering_parameters {
-            buffer.write_bits(*value, 10);
+        if let Some(ref cp) = self.ciphering_parameters {
+            cp.to_bitbuf(buffer)?;
         }
 
         // Check if any optional field present and place o-bit

@@ -18,7 +18,8 @@
 
 [Unit]
 Description=TETRA BlueStation base station service
-Requires=network.target
+After=network.target
+Wants=network.target
 
 [Service]
 User=user

@@ -58,6 +58,7 @@ impl Default for AccessAssign {
 }
 
 impl AccessAssign {
+    /// True if the downlink usage marker indicates traffic.
     pub fn dl_is_traffic(&self) -> bool {
         match self {
             AccessAssign::DownlinkDefinedUplinkCommonAndAssigned { downlink_usage_marker, .. }

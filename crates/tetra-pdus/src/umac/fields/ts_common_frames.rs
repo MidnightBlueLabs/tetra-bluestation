@@ -5,41 +5,41 @@ use tetra_core::{BitBuffer, assert_warn, pdu_parse_error::PduParseErr};
 /// Clause 21.5.5 TS_COMMON_FRAMES
 #[derive(Debug, Clone)]
 pub struct TsCommonFrames {
-    // 1
+    /// 1 bit
     pub f1: bool,
-    // 1
+    /// 1 bit
     pub f2: bool,
-    // 1
+    /// 1 bit
     pub f3: bool,
-    // 1
+    /// 1 bit
     pub f4: bool,
-    // 1
+    /// 1 bit
     pub f5: bool,
-    // 1
+    /// 1 bit
     pub f6: bool,
-    // 1
+    /// 1 bit
     pub f7: bool,
-    // 1
+    /// 1 bit
     pub f8: bool,
-    // 1
+    /// 1 bit
     pub f9: bool,
-    // 1
+    /// 1 bit
     pub f10: bool,
-    // 1
+    /// 1 bit
     pub f11: bool,
-    // 1
+    /// 1 bit
     pub f12: bool,
-    // 1
+    /// 1 bit
     pub f13: bool,
-    // 1
+    /// 1 bit
     pub f14: bool,
-    // 1
+    /// 1 bit
     pub f15: bool,
-    // 1
+    /// 1 bit
     pub f16: bool,
-    // 1
+    /// 1 bit
     pub f17: bool,
-    // 1
+    /// 1 bit
     pub f18: bool,
     // 1 reserved
     // pub f19: bool,

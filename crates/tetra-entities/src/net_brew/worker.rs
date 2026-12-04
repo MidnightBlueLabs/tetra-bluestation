@@ -5,21 +5,26 @@
 //! Brew protocol parsing, command dispatch, and event generation.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use tetra_config::bluestation::CfgBrew;
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::CfgBrew;
+use tetra_config::bluestation_bs::SharedConfig;
+use tetra_netcom::protocols::brew::codec;
 use uuid::Uuid;
 
 use crate::net_brew;
-use crate::network::transports::NetworkTransport;
+use tetra_netcom::client::connectivity::endpoint_label;
+use tetra_netcom::protocols::netcom::telemetry::EndpointKind;
+use tetra_netcom::transports::NetworkTransport;
 
-use super::protocol::*;
+use tetra_netcom::protocols::brew::protocol::*;
 
 // ─── Events passed from worker to entity ─────────────────────────
 
-/// Events the Brew worker sends to the BrewEntity
+/// Events the BrewWorker sends to the BrewEntity
 #[derive(Debug)]
 pub enum BrewEvent {
     /// Successfully connected to TetraPack server
@@ -39,6 +44,25 @@ pub enum BrewEvent {
 
     /// Group call ended
     GroupCallEnd { uuid: Uuid, cause: u8 },
+
+    /// Circuit/PBX/phone call setup request from network
+    CircuitSetupRequest { uuid: Uuid, call: BrewCircularCall },
+    /// Circuit/PBX/phone call setup accepted by network
+    CircuitSetupAccept { uuid: Uuid },
+    /// Circuit/PBX/phone call setup rejected by network
+    CircuitSetupReject { uuid: Uuid, cause: u8 },
+    /// Circuit/PBX/phone call alerting from network
+    CircuitAlert { uuid: Uuid },
+    /// Circuit/PBX/phone connect request from network
+    CircuitConnectRequest { uuid: Uuid, call: BrewCircularCall },
+    /// Circuit/PBX/phone connect confirmed by network
+    CircuitConnectConfirm { uuid: Uuid, grant: u8, permission: u8 },
+    /// Circuit/PBX/phone simplex floor granted by network
+    CircuitSimplexGranted { uuid: Uuid, grant: u8, permission: u8 },
+    /// Circuit/PBX/phone simplex floor released by network
+    CircuitSimplexIdle { uuid: Uuid, grant: u8, permission: u8 },
+    /// Circuit/PBX/phone call released by network
+    CircuitRelease { uuid: Uuid, cause: u8 },
 
     /// Voice frame received (ACELP traffic)
     VoiceFrame { uuid: Uuid, length_bits: u16, data: Vec<u8> },
@@ -66,16 +90,26 @@ pub enum BrewEvent {
 #[derive(Debug)]
 pub enum BrewCommand {
     /// Register a subscriber (ISSI)
-    RegisterSubscriber { issi: u32 },
+    RegisterSubscriber {
+        issi: u32,
+    },
 
     /// Deregister a subscriber (ISSI)
-    DeregisterSubscriber { issi: u32 },
+    DeregisterSubscriber {
+        issi: u32,
+    },
 
     /// Affiliate subscriber to groups
-    AffiliateGroups { issi: u32, groups: Vec<u32> },
+    AffiliateGroups {
+        issi: u32,
+        groups: Vec<u32>,
+    },
 
     /// Deaffiliate subscriber from groups
-    DeaffiliateGroups { issi: u32, groups: Vec<u32> },
+    DeaffiliateGroups {
+        issi: u32,
+        groups: Vec<u32>,
+    },
 
     /// Send GROUP_TX to TetraPack (local radio started transmitting on subscribed group)
     SendGroupTx {
@@ -87,10 +121,63 @@ pub enum BrewCommand {
     },
 
     /// Send a voice frame to TetraPack (ACELP data from UL)
-    SendVoiceFrame { uuid: Uuid, length_bits: u16, data: Vec<u8> },
+    SendVoiceFrame {
+        uuid: Uuid,
+        length_bits: u16,
+        data: Vec<u8>,
+    },
+
+    /// Send DTMF data to TetraPack
+    SendDtmf {
+        uuid: Uuid,
+        length_bits: u16,
+        data: Vec<u8>,
+    },
 
     /// Send GROUP_IDLE to TetraPack (transmission ended)
-    SendGroupIdle { uuid: Uuid, cause: u8 },
+    SendGroupIdle {
+        uuid: Uuid,
+        cause: u8,
+    },
+
+    /// Circuit/PBX/phone call control to TetraPack
+    SendSetupRequest {
+        uuid: Uuid,
+        call: BrewCircularCall,
+    },
+    SendSetupAccept {
+        uuid: Uuid,
+    },
+    SendSetupReject {
+        uuid: Uuid,
+        cause: u8,
+    },
+    SendCallAlert {
+        uuid: Uuid,
+    },
+    SendConnectRequest {
+        uuid: Uuid,
+        call: BrewCircularCall,
+    },
+    SendConnectConfirm {
+        uuid: Uuid,
+        grant: u8,
+        permission: u8,
+    },
+    SendSimplexGranted {
+        uuid: Uuid,
+        grant: u8,
+        permission: u8,
+    },
+    SendSimplexIdle {
+        uuid: Uuid,
+        grant: u8,
+        permission: u8,
+    },
+    SendCallRelease {
+        uuid: Uuid,
+        cause: u8,
+    },
 
     /// Send SDS to TetraPack (SHORT_TRANSFER + SDS_TRANSFER)
     SendSds {
@@ -102,10 +189,22 @@ pub enum BrewCommand {
     },
 
     /// Send SDS report to Brew (delivery acknowledgement)
-    SendSdsReport { uuid: Uuid, status: u8 },
+    SendSdsReport {
+        uuid: Uuid,
+        status: u8,
+    },
 
-    /// Disconnect gracefully
-    Disconnect,
+    /// Tear down the backhaul gracefully and stay offline until [`BrewCommand::Resume`]
+    Suspend,
+
+    /// Leave the suspended state and reconnect
+    Resume,
+}
+
+/// Why the message loop ended without error
+enum LoopExit {
+    Shutdown,
+    Suspended,
 }
 
 // ─── Worker ───────────────────────────────────────────────────────
@@ -135,10 +234,24 @@ pub struct BrewWorker<T: NetworkTransport> {
     subscriber_groups: HashMap<u32, HashSet<u32>>,
     /// Pending SDS transfers keyed by UUID, awaiting matching SDS_TRANSFER frame
     pending_sds: HashMap<Uuid, PendingSds>,
+    /// Set by the entity when it is dropped: close the link and end
+    shutdown: Arc<AtomicBool>,
+}
+
+impl<T: NetworkTransport> Drop for BrewWorker<T> {
+    fn drop(&mut self) {
+        self.graceful_teardown();
+    }
 }
 
 impl<T: NetworkTransport> BrewWorker<T> {
-    pub fn new(config: SharedConfig, event_sender: Sender<BrewEvent>, command_receiver: Receiver<BrewCommand>, transport: T) -> Self {
+    pub fn new(
+        config: SharedConfig,
+        event_sender: Sender<BrewEvent>,
+        command_receiver: Receiver<BrewCommand>,
+        transport: T,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
         let brew_config = config.config().brew.clone().unwrap(); // Never fails
         Self {
             config,
@@ -148,78 +261,117 @@ impl<T: NetworkTransport> BrewWorker<T> {
             command_receiver,
             subscriber_groups: HashMap::new(),
             pending_sds: HashMap::new(),
+            shutdown,
         }
     }
 
-    /// Main worker entry point — runs until disconnect or fatal error
+    /// Main worker entry point — runs until shutdown. The entity reports the link's state
+    /// changes, so this only sends them.
     pub fn run(&mut self) {
-        tracing::info!("BrewWorker: starting");
+        tracing::debug!("BrewWorker: starting");
 
-        loop {
+        while !self.is_shutting_down() {
             // Attempt connection via transport
             match self.transport.connect() {
                 Ok(()) => {
-                    tracing::info!("BrewWorker: transport connected");
+                    tracing::debug!("BrewWorker: connected");
                     let _ = self.event_sender.send(BrewEvent::Connected);
                 }
                 Err(e) => {
-                    tracing::error!(
-                        "BrewWorker: connection error: {}, reconnecting in {:?}",
-                        e,
-                        self.brew_config.reconnect_delay
-                    );
                     let _ = self.event_sender.send(BrewEvent::Disconnected(e.to_string()));
-                    std::thread::sleep(self.brew_config.reconnect_delay);
+                    self.wait_to_reconnect();
                     continue;
                 }
             }
 
             // Run the message loop until error or clean shutdown
             match self.message_loop() {
-                Ok(()) => {
-                    tracing::info!("BrewWorker: connection closed normally");
+                Ok(LoopExit::Shutdown) => {
+                    tracing::debug!("BrewWorker: shut down");
                     break;
                 }
+                Ok(LoopExit::Suspended) => {
+                    tracing::debug!("BrewWorker: suspended");
+                    let _ = self.event_sender.send(BrewEvent::Disconnected("suspended by the SwMI".to_string()));
+                    if !self.wait_for_resume() {
+                        break;
+                    }
+                }
                 Err(e) => {
-                    tracing::error!(
-                        "BrewWorker: connection error: {}, reconnecting in {:?}",
-                        e,
-                        self.brew_config.reconnect_delay
-                    );
                     let _ = self.event_sender.send(BrewEvent::Disconnected(e));
-                    std::thread::sleep(self.brew_config.reconnect_delay);
+                    self.wait_to_reconnect();
                 }
             }
         }
     }
 
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// Wait out the reconnect delay, ending early on shutdown.
+    fn wait_to_reconnect(&self) {
+        let deadline = Instant::now() + self.brew_config.reconnect_delay;
+        while !self.is_shutting_down() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+
+    /// Blocks until `Resume`. Returns false if the worker should shut down instead.
+    fn wait_for_resume(&mut self) -> bool {
+        while !self.is_shutting_down() {
+            match self.command_receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(BrewCommand::Resume) => return true,
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        false
+    }
+
     /// Graceful teardown: DEAFFILIATE → DEREGISTER → transport disconnect
     fn graceful_teardown(&mut self) {
+        if !self.transport.is_connected() {
+            return;
+        }
         for (issi, groups) in &self.subscriber_groups {
             if !groups.is_empty() {
                 let mut group_list: Vec<u32> = groups.iter().copied().collect();
                 group_list.sort_unstable();
-                let deaff_msg = build_subscriber_deaffiliate(*issi, &group_list);
-                if let Err(e) = self.transport.send_reliable(&deaff_msg) {
+                let deaff_msg = codec::build_subscriber_deaffiliate(*issi, &group_list);
+                if let Err(e) = self.transport.send(&deaff_msg) {
                     tracing::error!("BrewWorker: failed to send deaffiliation: {}", e);
                 } else {
-                    tracing::info!("BrewWorker: deaffiliated issi={} groups={:?}", issi, group_list);
+                    tracing::debug!("BrewWorker: deaffiliated issi={} groups={:?}", issi, group_list);
                 }
             }
 
-            let dereg_msg = build_subscriber_deregister(*issi);
-            if let Err(e) = self.transport.send_reliable(&dereg_msg) {
+            let dereg_msg = codec::build_subscriber_deregister(*issi);
+            if let Err(e) = self.transport.send(&dereg_msg) {
                 tracing::error!("BrewWorker: failed to send deregistration: {}", e);
             } else {
-                tracing::info!("BrewWorker: deregistered ISSI {}", issi);
+                tracing::debug!("BrewWorker: deregistered ISSI {}", issi);
             }
+        }
+        // A suspension is reported by the entity
+        if self.is_shutting_down() {
+            let label = endpoint_label(EndpointKind::Brew, &self.transport.get_endpoint_str());
+            tracing::info!("{label}: closing, deregistered {} subscriber(s)", self.subscriber_groups.len());
         }
         self.transport.disconnect();
     }
 
     /// Main message processing loop (transport-agnostic)
-    fn message_loop(&mut self) -> Result<(), String> {
+    fn message_loop(&mut self) -> Result<LoopExit, String> {
         loop {
+            if self.is_shutting_down() {
+                return Ok(LoopExit::Shutdown);
+            }
             let now = Instant::now();
 
             // Expire stale pending SDS entries (SHORT_TRANSFER without matching SDS_TRANSFER)
@@ -234,14 +386,16 @@ impl<T: NetworkTransport> BrewWorker<T> {
             });
 
             // ── Receive incoming messages from transport ──
-            let messages = self.transport.receive_reliable();
-            for msg in messages {
-                self.handle_incoming_binary(&msg.payload);
+            for frame in self.transport.receive() {
+                self.handle_incoming_binary(&frame);
             }
 
             // Check if transport is still connected (may have been dropped during receive)
             if !self.transport.is_connected() {
-                return Err("transport disconnected".to_string());
+                return Err(self
+                    .transport
+                    .take_disconnect_reason()
+                    .unwrap_or_else(|| "connection lost".to_string()));
             }
 
             // ── Check for commands from the BrewEntity ──
@@ -250,22 +404,20 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     Ok(cmd) => cmd,
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        // Entity was dropped — do graceful teardown
-                        tracing::info!("BrewWorker: command channel closed, performing graceful teardown");
-                        self.graceful_teardown();
-                        return Ok(());
+                        tracing::debug!("BrewWorker: command channel closed, shutting down");
+                        return Ok(LoopExit::Shutdown);
                     }
                 };
                 match cmd {
                     BrewCommand::RegisterSubscriber { issi } => {
                         let already_registered = self.subscriber_groups.contains_key(&issi);
-                        self.subscriber_groups.entry(issi).or_insert_with(HashSet::new);
+                        self.subscriber_groups.entry(issi).or_default();
                         let msg = if already_registered {
-                            build_subscriber_reregister(issi)
+                            codec::build_subscriber_reregister(issi)
                         } else {
-                            build_subscriber_register(issi, &[])
+                            codec::build_subscriber_register(issi, &[])
                         };
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send registration: {}", e);
                         } else {
                             tracing::debug!(
@@ -277,8 +429,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     }
                     BrewCommand::DeregisterSubscriber { issi } => {
                         self.subscriber_groups.remove(&issi);
-                        let msg = build_subscriber_deregister(issi);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_subscriber_deregister(issi);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send deregistration: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent DEREGISTER issi={}", issi);
@@ -289,8 +441,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         for gssi in &groups {
                             entry.insert(*gssi);
                         }
-                        let msg = build_subscriber_affiliate(issi, &groups);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_subscriber_affiliate(issi, &groups);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send affiliation: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent AFFILIATE issi={} groups={:?}", issi, groups);
@@ -302,8 +454,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
                                 entry.remove(gssi);
                             }
                         }
-                        let msg = build_subscriber_deaffiliate(issi, &groups);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_subscriber_deaffiliate(issi, &groups);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send deaffiliation: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent DEAFFILIATE issi={} groups={:?}", issi, groups);
@@ -316,25 +468,94 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         priority,
                         service,
                     } => {
-                        let msg = build_group_tx(&uuid, source_issi, dest_gssi, priority, service);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_group_tx(&uuid, source_issi, dest_gssi, priority, service);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send GROUP_TX: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent GROUP_TX uuid={} src={} dst={}", uuid, source_issi, dest_gssi);
                         }
                     }
                     BrewCommand::SendVoiceFrame { uuid, length_bits, data } => {
-                        let msg = build_voice_frame(&uuid, length_bits, &data);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_voice_frame(&uuid, length_bits, &data);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send voice frame: {}", e);
                         }
                     }
                     BrewCommand::SendGroupIdle { uuid, cause } => {
-                        let msg = build_group_idle(&uuid, cause);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_group_idle(&uuid, cause);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::error!("BrewWorker: failed to send GROUP_IDLE: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent GROUP_IDLE uuid={} cause={}", uuid, cause);
+                        }
+                    }
+                    BrewCommand::SendDtmf { uuid, length_bits, data } => {
+                        let msg = codec::build_dtmf_frame(&uuid, length_bits, &data);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send DTMF frame: {}", e);
+                        }
+                    }
+                    BrewCommand::SendSetupRequest { uuid, call } => {
+                        let msg = codec::build_setup_request(&uuid, &call);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send SETUP_REQUEST: {}", e);
+                        } else {
+                            tracing::debug!(
+                                "BrewWorker: sent SETUP_REQUEST uuid={} number='{}' duplex={}",
+                                uuid,
+                                call.number,
+                                call.duplex
+                            );
+                        }
+                    }
+                    BrewCommand::SendSetupAccept { uuid } => {
+                        let msg = codec::build_setup_accept(&uuid);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send SETUP_ACCEPT: {}", e);
+                        }
+                    }
+                    BrewCommand::SendSetupReject { uuid, cause } => {
+                        let msg = codec::build_setup_reject(&uuid, cause);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send SETUP_REJECT: {}", e);
+                        }
+                    }
+                    BrewCommand::SendCallAlert { uuid } => {
+                        let msg = codec::build_call_alert(&uuid);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send CALL_ALERT: {}", e);
+                        }
+                    }
+                    BrewCommand::SendConnectRequest { uuid, call } => {
+                        let msg = codec::build_connect_request(&uuid, &call);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send CONNECT_REQUEST: {}", e);
+                        }
+                    }
+                    BrewCommand::SendConnectConfirm { uuid, grant, permission } => {
+                        let msg = codec::build_connect_confirm(&uuid, grant, permission);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send CONNECT_CONFIRM: {}", e);
+                        }
+                    }
+                    BrewCommand::SendSimplexGranted { uuid, grant, permission } => {
+                        let msg = codec::build_simplex_granted(&uuid, grant, permission);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send SIMPLEX_GRANTED: {}", e);
+                        }
+                    }
+                    BrewCommand::SendSimplexIdle { uuid, grant, permission } => {
+                        let msg = codec::build_simplex_idle(&uuid, grant, permission);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send SIMPLEX_IDLE: {}", e);
+                        }
+                    }
+                    BrewCommand::SendCallRelease { uuid, cause } => {
+                        let msg = codec::build_call_release(&uuid, cause);
+                        if let Err(e) = self.transport.send(&msg) {
+                            tracing::error!("BrewWorker: failed to send CALL_RELEASE: {}", e);
+                        } else {
+                            tracing::debug!("BrewWorker: sent CALL_RELEASE uuid={} cause={}", uuid, cause);
                         }
                     }
                     BrewCommand::SendSds {
@@ -350,14 +571,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         }
 
                         // Send SHORT_TRANSFER first (header with source/dest)
-                        let short_msg = build_short_transfer(&uuid, source, destination);
-                        if let Err(e) = self.transport.send_reliable(&short_msg) {
+                        let short_msg = codec::build_short_transfer(&uuid, source, destination);
+                        if let Err(e) = self.transport.send(&short_msg) {
                             tracing::error!("BrewWorker: failed to send SHORT_TRANSFER: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent SHORT_TRANSFER uuid={} src={} dst={}", uuid, source, destination);
                             // Then send SDS_TRANSFER with the payload
-                            let sds_msg = build_sds_frame(&uuid, length_bits, &data);
-                            if let Err(e) = self.transport.send_reliable(&sds_msg) {
+                            let sds_msg = codec::build_sds_frame(&uuid, length_bits, &data);
+                            if let Err(e) = self.transport.send(&sds_msg) {
                                 tracing::error!("BrewWorker: failed to send SDS_TRANSFER: {}", e);
                             } else {
                                 tracing::debug!("BrewWorker: sent SDS_TRANSFER uuid={} {} bytes", uuid, data.len());
@@ -370,17 +591,20 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             continue;
                         }
 
-                        let msg = build_sds_report(&uuid, status);
-                        if let Err(e) = self.transport.send_reliable(&msg) {
+                        let msg = codec::build_sds_report(&uuid, status);
+                        if let Err(e) = self.transport.send(&msg) {
                             tracing::warn!("BrewWorker: failed to send SDS_REPORT: {}", e);
                         } else {
                             tracing::debug!("BrewWorker: sent SDS_REPORT uuid={} status={}", uuid, status);
                         }
                     }
-                    BrewCommand::Disconnect => {
+                    BrewCommand::Suspend => {
                         self.graceful_teardown();
-                        return Ok(());
+                        // Re-registration after resume must be a fresh REGISTER
+                        self.subscriber_groups.clear();
+                        return Ok(LoopExit::Suspended);
                     }
+                    BrewCommand::Resume => {}
                 }
             }
         }
@@ -388,7 +612,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
 
     /// Parse an incoming binary Brew message and forward as event
     fn handle_incoming_binary(&mut self, data: &[u8]) {
-        match parse_brew_message(data) {
+        match codec::parse_brew_message(data) {
             Ok(msg) => match msg {
                 BrewMessage::CallControl(cc) => self.handle_call_control(cc),
                 BrewMessage::Frame(frame) => self.handle_frame(frame),
@@ -455,13 +679,86 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 });
             }
             CALL_STATE_CALL_RELEASE => {
+                // CALL_RELEASE belongs to the General Circuit Call group (groups end via GROUP_IDLE).
                 let cause = if let BrewCallPayload::Cause(c) = cc.payload { c } else { 0 };
                 tracing::info!("BrewWorker: CALL_RELEASE uuid={} cause={}", cc.identifier, cause);
-                // TODO FIXME we could check whether this call is indeed a brew call here
-                let _ = self.event_sender.send(BrewEvent::GroupCallEnd {
+                let _ = self.event_sender.send(BrewEvent::CircuitRelease {
                     uuid: cc.identifier,
                     cause,
                 });
+            }
+            CALL_STATE_SETUP_REQUEST => {
+                if let BrewCallPayload::CircularCall(call) = cc.payload {
+                    tracing::info!(
+                        "BrewWorker: SETUP_REQUEST uuid={} number='{}' duplex={}",
+                        cc.identifier,
+                        call.number,
+                        call.duplex
+                    );
+                    let _ = self.event_sender.send(BrewEvent::CircuitSetupRequest { uuid: cc.identifier, call });
+                }
+            }
+            CALL_STATE_SETUP_ACCEPT => {
+                tracing::info!("BrewWorker: SETUP_ACCEPT uuid={}", cc.identifier);
+                let _ = self.event_sender.send(BrewEvent::CircuitSetupAccept { uuid: cc.identifier });
+            }
+            CALL_STATE_SETUP_REJECT => {
+                let cause = if let BrewCallPayload::Cause(c) = cc.payload { c } else { 0 };
+                tracing::info!("BrewWorker: SETUP_REJECT uuid={} cause={}", cc.identifier, cause);
+                let _ = self.event_sender.send(BrewEvent::CircuitSetupReject {
+                    uuid: cc.identifier,
+                    cause,
+                });
+            }
+            CALL_STATE_CALL_ALERT => {
+                tracing::info!("BrewWorker: CALL_ALERT uuid={}", cc.identifier);
+                let _ = self.event_sender.send(BrewEvent::CircuitAlert { uuid: cc.identifier });
+            }
+            CALL_STATE_CONNECT_REQUEST => {
+                if let BrewCallPayload::CircularCall(call) = cc.payload {
+                    tracing::info!(
+                        "BrewWorker: CONNECT_REQUEST uuid={} grant={} perm={}",
+                        cc.identifier,
+                        call.grant,
+                        call.permission
+                    );
+                    let _ = self
+                        .event_sender
+                        .send(BrewEvent::CircuitConnectRequest { uuid: cc.identifier, call });
+                }
+            }
+            CALL_STATE_CONNECT_CONFIRM => {
+                if let BrewCallPayload::CircularGrant(g) = cc.payload {
+                    tracing::info!(
+                        "BrewWorker: CONNECT_CONFIRM uuid={} grant={} perm={}",
+                        cc.identifier,
+                        g.grant,
+                        g.permission
+                    );
+                    let _ = self.event_sender.send(BrewEvent::CircuitConnectConfirm {
+                        uuid: cc.identifier,
+                        grant: g.grant,
+                        permission: g.permission,
+                    });
+                }
+            }
+            CALL_STATE_SIMPLEX_GRANTED => {
+                if let BrewCallPayload::CircularGrant(g) = cc.payload {
+                    let _ = self.event_sender.send(BrewEvent::CircuitSimplexGranted {
+                        uuid: cc.identifier,
+                        grant: g.grant,
+                        permission: g.permission,
+                    });
+                }
+            }
+            CALL_STATE_SIMPLEX_IDLE => {
+                if let BrewCallPayload::CircularGrant(g) = cc.payload {
+                    let _ = self.event_sender.send(BrewEvent::CircuitSimplexIdle {
+                        uuid: cc.identifier,
+                        grant: g.grant,
+                        permission: g.permission,
+                    });
+                }
             }
             CALL_STATE_SHORT_TRANSFER => {
                 if let BrewCallPayload::ShortTransfer { source, destination } = cc.payload {

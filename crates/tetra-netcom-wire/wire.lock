@@ -1,0 +1,6 @@
+# Netcom wire format history: "<protocol version>" = "<sha256 of src/wire/>".
+#
+# build.rs fails the build unless the last entry matches the current src/wire/. Any change
+# to the wire format needs a new line here; versions are never reused or edited, and peers
+# only talk to the exact same version and hash (see NETCOM_SUBPROTOCOL).
+"0.6" = "96aef715bfbe0403b79089df3c9a31c2671affd0fbcae58a33beb207cdd53894"

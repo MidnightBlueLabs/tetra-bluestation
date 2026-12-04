@@ -7,27 +7,26 @@ use crate::umac::{enums::reservation_requirement::ReservationRequirement, fields
 /// Clause 21.4.2.1 MAC-ACCESS
 #[derive(Debug, Clone)]
 pub struct MacAccess {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 1
+    /// 1 bit
     pub encrypted: bool,
     // 2
     // pub addr_type: u8,
     pub addr: Option<TetraAddress>,
     // 24 opt
     // pub ssi: Option<u32>,
-    // 10 opt
+    /// 10 bit, optional
     pub event_label: Option<EventLabel>,
     // 1
     // pub optional_field_flag: bool,
     // 1 opt
     // pub length_ind_or_cap_req: Option<bool>,
-
-    // 5 opt
+    /// 5 bit, optional
     pub length_ind: Option<u8>,
-    // 1 opt
+    /// 1 bit, optional
     pub frag_flag: Option<bool>,
-    // 4 opt
+    /// 4 bit, optional
     pub reservation_req: Option<ReservationRequirement>,
 }
 
@@ -35,7 +34,13 @@ impl MacAccess {
     pub fn from_bitbuf(buf: &mut BitBuffer) -> Result<Self, PduParseErr> {
         // required constant mac_pdu_type
         let mac_pdu_type = buf.read_field(1, "mac_pdu_type")?;
-        assert!(mac_pdu_type == 0);
+        if mac_pdu_type != 0 {
+            return Err(PduParseErr::InvalidPduType {
+                expected: 0,
+                found: mac_pdu_type,
+            });
+        };
+
         let fill_bits = buf.read_field(1, "fill_bits")? != 0;
         let encrypted = buf.read_field(1, "encrypted")? != 0;
 
@@ -43,7 +48,8 @@ impl MacAccess {
         let (addr, event_label) = match addr_type {
             0 => {
                 let address = TetraAddress {
-                    ssi_type: SsiType::Issi, // Uplink, always ISSI
+                    // Uplink, always ISSI, or its ESI if encrypted
+                    ssi_type: if encrypted { SsiType::Esi } else { SsiType::Issi },
                     ssi: buf.read_field(24, "ssi")? as u32,
                 };
                 (Some(address), None)
@@ -106,9 +112,8 @@ impl MacAccess {
 
         // Derive addr_type from addr and write type and field
         if let Some(addr) = self.addr {
-            assert!((addr.ssi_type == SsiType::Esi) == self.encrypted);
             match addr.ssi_type {
-                SsiType::Ssi | SsiType::Issi | SsiType::Gssi => {
+                SsiType::Ssi | SsiType::Issi | SsiType::Gssi | SsiType::Esi => {
                     buf.write_bits(0, 2);
                     buf.write_bits(addr.ssi as u64, 24);
                 }
@@ -146,10 +151,12 @@ impl MacAccess {
         }
     }
 
+    /// True for a null PDU (length indication 0).
     pub fn is_null_pdu(&self) -> bool {
         self.length_ind.unwrap_or(1) == 0
     }
 
+    /// True if this PDU starts fragmentation.
     pub fn is_frag_start(&self) -> bool {
         self.frag_flag.unwrap_or(false)
     }

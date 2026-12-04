@@ -1,0 +1,53 @@
+# Example configuration for bluestation-subscriber-service
+#
+# Run with: bluestation-subscriber-service /path/to/subscriber-service.toml
+# All relative file paths resolve from this config file's directory.
+#
+# The base station dials out to this service, so configure it on the BS side
+# with a matching [[netcom]] section listing the services it uses here:
+#
+#   [[netcom]]
+#   host = "localhost"
+#   port = 9003
+#   use_tls = false
+#   usage = ["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"]
+#
+# Without a matching usage the base station's netcom broker will never route
+# a query here, and lookups fail with "no connected endpoint is authorized".
+
+# Address to accept base-station connections on.
+listen = "127.0.0.1:9003"
+
+# Required database files (use empty TOML files for an empty store).
+database = "./subscriber-service-db.toml"
+groups = "./subscriber-service-groups.toml"
+keys = "./subscriber-service-keys.toml"
+
+# Allow unknown radios to register as class 1. Disabled records remain denied.
+# allow_unknown = false
+
+# OPTIONAL: TLS. Both must be set together, and the base station then needs
+# use_tls = true (plus ca_cert for a self-signed certificate).
+# cert = "./auth-cert.pem"
+# key = "./auth-key.pem"
+
+# Nodes allowed to connect, with their HTTP Basic Auth credentials and the
+# queries each may make. See authorized-clients.toml.
+authorized_clients_file = "./authorized-clients.toml"
+
+# Development only, instead of authorized_clients_file: accept any peer without
+# credentials and answer all its queries, including those for key material.
+# allow_anonymous = true
+
+# OPTIONAL: a separate file with [[netcom]] sections (the format below), appended to
+# those in this file. infra_helper keeps the generated connections there.
+# remote_servers_file = "./remote-servers.toml"
+
+# OPTIONAL: netcom endpoints this service connects to, in the same format as a
+# base station's [[netcom]] sections. A control service granted "Telemetry" can
+# query this service's capabilities and subscribe to its SystemState telemetry.
+# [[netcom]]
+# host = "localhost"
+# port = 9001
+# use_tls = false
+# authorizations = ["Telemetry"]

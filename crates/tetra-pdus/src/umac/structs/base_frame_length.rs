@@ -1,5 +1,6 @@
 use core::fmt;
 
+/// Clause 21.5.1 Base frame-length of an access field
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseFrameLength {
     /// Essentially "already assigned" - Access Code is meaningless in this Access Field
@@ -53,6 +54,7 @@ impl TryFrom<u64> for BaseFrameLength {
 }
 
 impl BaseFrameLength {
+    /// The 4-bit raw value.
     pub fn into_raw(self) -> u64 {
         match self {
             BaseFrameLength::ReservedSubslot => 0b0000,

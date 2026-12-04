@@ -1,10 +1,10 @@
-use crate::net_control::{ControlCommand, ControlEndpoint, ControlResponse};
-use crate::net_telemetry::TelemetrySink;
+use crate::netcom::entity::NetcomEntityLink;
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::{SharedConfig, StackState};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{Sap, TdmaTime, unimplemented_log};
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_core::unimplemented_log;
+use tetra_netcom::protocols::netcom::{request::NetcomRequest, response::NetcomResponse};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use tetra_pdus::cmce::enums::cmce_pdu_type_ul::CmcePduTypeUl;
 
@@ -12,10 +12,25 @@ use super::subentities::cc_bs::CcBsSubentity;
 use super::subentities::sds_bs::SdsBsSubentity;
 use super::subentities::ss_bs::SsBsSubentity;
 
+/// The CMCE entity of the base station. It routes each uplink CMCE PDU by its type to a
+/// sub-entity:
+///
+/// - [`CcBsSubentity`]: call control. Group and individual calls, the latter simplex or duplex,
+///   between MSes of the cell or with the network through Brew. Floor control, hangtime, and
+///   D-SETUP repetition for late entry. It creates and releases the circuits in the shared state
+///   through its [`CircuitMgr`](crate::cmce::components::circuit_mgr::CircuitMgr).
+/// - [`SdsBsSubentity`]: SDS and status messages. It delivers SDS to an MS registered on the cell
+///   or to a group with attached MSes on the cell, and status messages to a registered MS.
+///   Otherwise it forwards them to Brew, if configured. SDS from Brew or from a Netcom `SendSds`
+///   request is delivered only to an MS registered on the cell.
+/// - [`SsBsSubentity`]: supplementary services. U-FACILITY is not implemented.
+///
+/// Over the Control SAP, call control gets the subscriber events of MM and the call events of
+/// Brew. Over Netcom, CMCE answers `SendSds` and `GetCallStates`, and sends `CallState`
+/// telemetry.
 pub struct CmceBs {
     config: SharedConfig,
-    telemetry: Option<TelemetrySink>,
-    control: Option<ControlEndpoint>,
+    control: Option<NetcomEntityLink>,
 
     cc: CcBsSubentity,
     sds: SdsBsSubentity,
@@ -23,13 +38,13 @@ pub struct CmceBs {
 }
 
 impl CmceBs {
-    pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>, control: Option<ControlEndpoint>) -> Self {
+    pub fn new(config: SharedConfig, state: StackState, control: Option<NetcomEntityLink>) -> Self {
+        let telemetry = control.as_ref().map(|c| c.telemetry_sink());
         Self {
             config: config.clone(),
-            telemetry,
             control,
-            sds: SdsBsSubentity::new(config.clone()),
-            cc: CcBsSubentity::new(config.clone()),
+            sds: SdsBsSubentity::new(config.clone(), state.clone()),
+            cc: CcBsSubentity::new(config.clone(), state, telemetry),
             ss: SsBsSubentity::new(),
         }
     }
@@ -88,18 +103,22 @@ impl TetraEntityTrait for CmceBs {
         self.config = config;
     }
 
-    fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+    fn tick_start(&mut self, queue: &mut MessageQueue) {
         // Propagate tick to subentities
-        self.cc.tick_start(queue, ts);
+        self.cc.tick_start(queue);
 
         // Process incoming control commands, if control link is enabled
         if let Some(cep) = &self.control {
             while let Some(cmd) = cep.try_recv() {
                 match cmd {
-                    ControlCommand::SendSds { handle, .. } => {
+                    NetcomRequest::SendSds { handle, .. } => {
                         let success = self.sds.rx_sds_from_control(queue, cmd);
-                        let response = ControlResponse::SendSdsResponse { handle, success };
-                        cep.respond(response);
+                        let response = NetcomResponse::SendSdsResponse { handle, success };
+                        cep.put_response(response);
+                    }
+                    NetcomRequest::GetCallStates { handle } => {
+                        let calls = self.cc.call_infos();
+                        cep.put_response(NetcomResponse::CallStates { handle, calls });
                     }
                     _ => {
                         panic!("Unsupported command {:?}", cmd);
@@ -111,7 +130,6 @@ impl TetraEntityTrait for CmceBs {
 
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::debug!("rx_prim: {:?}", message);
-        // tracing::debug!(ts=%message.dltime, "rx_prim: {:?}", message);
 
         match message.sap {
             Sap::LcmcSap => match message.msg {
@@ -123,11 +141,11 @@ impl TetraEntityTrait for CmceBs {
                 }
             },
             Sap::Control => match message.msg {
-                SapMsgInner::CmceCallControl(_) => {
-                    self.cc.rx_call_control(queue, message);
+                SapMsgInner::BrewCallEvent(event) => {
+                    self.cc.rx_brew_event(queue, event);
                 }
-                SapMsgInner::MmSubscriberUpdate(update) => {
-                    self.cc.handle_subscriber_update(queue, update);
+                SapMsgInner::MmSubscriberEvent(event) => {
+                    self.cc.rx_subscriber_event(queue, event);
                 }
                 SapMsgInner::CmceSdsData(_) => {
                     self.sds.rx_sds_from_brew(queue, message);

@@ -1,0 +1,9 @@
+name = "daylight"
+title = "Daylight"
+description = "Warm paper tones, ink text and a single petrol accent, set in IBM Plex."
+version = "1.0.0"
+author = "BlueStation"
+color_scheme = "light"
+stylesheets = ["theme.css"]
+logo = "logo.svg"
+favicon = "favicon.svg"

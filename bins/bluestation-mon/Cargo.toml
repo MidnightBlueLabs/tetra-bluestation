@@ -1,0 +1,23 @@
+[package]
+name = "bluestation-mon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bluestation-mon"
+path = "src/main.rs"
+
+[dependencies]
+tetra-core = { workspace = true }
+tetra-config = { workspace = true }
+tetra-entities = { workspace = true }
+
+clap = { workspace = true }
+ctrlc = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }

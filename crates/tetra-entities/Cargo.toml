@@ -2,32 +2,39 @@
 name = "tetra-entities"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 tetra-core = { workspace = true }
 tetra-config = { workspace = true }
 tetra-saps = { workspace = true }
 tetra-pdus = { workspace = true }
+tetra-netcom = { workspace = true }
+tetra-crypto = { workspace = true }
+
 as-any = { workspace = true }
 num = { workspace = true }
 num-complex = { workspace = true }
 rustfft = { workspace = true }
+soapysdr = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
 crossbeam-channel = { workspace = true }
-soapysdr = { workspace = true }
-
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-bitcode = { workspace = true }
-quinn = "0.11"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-rustls-native-certs = "0.7"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
-tungstenite = { workspace = true }
-httparse = { workspace = true }
 uuid = { workspace = true }
-md5 = "0.7"
-base64 = "0.22"
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+
+[dev-dependencies]
+# Plays the MS side of an authentication exchange in tests
+tetra-crypto-prims = { workspace = true }
+# Tests encryption when opted in (crates/tetra-crypto/README.md)
+tetra-crypto = { workspace = true, features = ["aie-all"] }
+
+[features]
+default = ["net-transport-websocket"]
+
+# Transport types for networked components
+net-transport-websocket = []

@@ -1,10 +1,11 @@
-use tetra_config::bluestation::{SharedConfig, StackMode};
+use tetra_config::bluestation_bs::{SharedConfig, StackMode, StackState};
+use tetra_core::TdmaTime;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BurstType, PhyBlockNum, PhysicalChannel, Sap, TdmaTime, TrainingSequence};
 use tetra_saps::tmv::TmvUnitdataInd;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tp::{TpUnitdataInd, TpUnitdataReqSlot};
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{BurstType, PhyBlockNum, TrainingSequence};
+use tetra_saps::{PhysicalChannel, Sap, SapMsg, SapMsgInner};
 
 use crate::lmac::components::{errorcontrol, scrambler};
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
@@ -33,19 +34,30 @@ impl Default for LmacTrafficChan {
 //     pub blk2_stolen: bool,
 // }
 
+/// The LMAC entity of the base station.
+///
+/// Downlink: codes the timeslot UMAC sends (AACH and one or two blocks) and passes it to PHY,
+/// with the burst type the logical channel of the first block calls for: SDB for BSCH, NDB
+/// otherwise.
+///
+/// Uplink: determines the logical channel of each received block from its burst, its training
+/// sequence and what UMAC scheduled: SCH/HU in a control uplink burst, otherwise SCH/F, STCH or
+/// TCH/S. Decoded signalling goes to UMAC with [`MessagePrio::Immediate`], so UMAC can signal
+/// a stolen second half slot before LMAC decodes it; blocks failing the CRC are dropped, except
+/// in monitor mode. TCH/S speech goes to UMAC even if its CRC fails, for concealment.
 pub struct LmacBs {
-    /// Timeslot time, provided by upper layer and then maintained in sync here
+    /// Downlink time cached from StackState at the start of each tick
     dltime: TdmaTime,
     config: SharedConfig,
+    state: StackState,
 
     /// Cached from global config
     stack_mode: StackMode,
     scrambling_code: u32,
 
-    /// Traffic channels and associated state
+    // Traffic channels and associated state
     // ul_circuits: [Option<LmacTrafficChan>; 4],
     // dl_circuits: [Option<LmacTrafficChan>; 4],
-
     /// Per-timeslot UL physical channel indicator from UMAC.
     /// UL bursts arrive 2 timeslots after the corresponding DL slot, so we must
     /// keep this keyed by timeslot rather than a single "latest" value.
@@ -58,7 +70,7 @@ pub struct LmacBs {
 }
 
 impl LmacBs {
-    pub fn new(config: SharedConfig) -> Self {
+    pub fn new(config: SharedConfig, state: StackState) -> Self {
         // Retrieve initial basic network params from config
         let (stack_mode, sc) = {
             let c = config.config();
@@ -77,6 +89,7 @@ impl LmacBs {
 
         Self {
             config,
+            state,
             stack_mode,
             scrambling_code: sc,
 
@@ -221,16 +234,9 @@ impl LmacBs {
         let (type1bits, crc_pass) = errorcontrol::decode_cp(lchan, blk, Some(self.scrambling_code));
         let type1bits = type1bits.unwrap(); // Guaranteed since scramb code set
 
-        // tracing::debug!("rx_blk_cp {:?} CRC: {} type1 {:?}",
-        //     lchan,
-        //     if crc_pass { "ok" } else { "WRONG" },
-        //     type1bits
-        // );
+        // Active stacks discard failed CRCs; a passive monitor retains them for diagnosis.
         tracing::debug!("rx_blk_cp {:?} CRC: {}", lchan, if crc_pass { "ok" } else { "WRONG" });
-
-        // TODO FIXME, for now, we're not passing broken CRC msgs up to Lmac
-        // If we see purpose, we may pass it up in the future
-        if !crc_pass {
+        if !crc_pass && self.stack_mode != StackMode::Mon {
             return;
         }
 
@@ -243,7 +249,7 @@ impl LmacBs {
                 pdu: type1bits,
                 logical_channel: lchan,
                 block_num,
-                crc_pass,
+                crc_pass: Some(crc_pass),
                 scrambling_code: self.scrambling_code,
             }),
         };
@@ -269,10 +275,12 @@ impl LmacBs {
             prim.block_num != PhyBlockNum::Block1 || !self.blk2_stolen,
             "blk2_stolen must be false when receiving block1"
         );
-        assert!(
-            pchan == PhysicalChannel::Tp || !self.blk2_stolen,
-            "blk2_stolen must be false when not in a traffic burst"
-        );
+        // Stolen second half slot (ETSI length indication 1111102) can arrive after its circuit
+        // closed, as the uplink block trails the schedule by two timeslots. Honour blk2_stolen
+        // and resolve to STCH below.
+        if self.blk2_stolen && pchan != PhysicalChannel::Tp {
+            tracing::debug!("blk2 stolen on ts {} that left traffic, treating as STCH", ts_idx + 1);
+        }
 
         match lchan {
             LogicalChannel::Clch => {}
@@ -439,8 +447,8 @@ impl TetraEntityTrait for LmacBs {
         }
     }
 
-    fn tick_start(&mut self, _queue: &mut MessageQueue, ts: TdmaTime) {
-        self.dltime = ts;
+    fn tick_start(&mut self, _queue: &mut MessageQueue) {
+        self.dltime = self.state.get_dl_time();
         self.blk2_stolen = false; // reset in case it was set during this tick
     }
 }

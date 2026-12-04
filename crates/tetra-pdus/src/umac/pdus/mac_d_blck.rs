@@ -1,24 +1,25 @@
 use core::fmt;
 
-use tetra_core::BitBuffer;
 use tetra_core::pdu_parse_error::PduParseErr;
+use tetra_core::{BitBuffer, expect_pdu_type};
 
+use crate::umac::enums::mac_pdu_type::MacPduType;
 use crate::umac::fields::basic_slotgrant::BasicSlotgrant;
 
 /// Clause 21.4.3.4 MAC-D-BLCK
 #[derive(Debug, Clone)]
 pub struct MacDBlck {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
-    // 2
+    /// 2 bit
     pub encryption_mode: u8,
-    // 10
+    /// 10 bit
     pub event_label: u16,
-    // 1
+    /// 1 bit
     pub imm_napping_permission: bool,
     // 1
     // pub slot_granting_flag: bool,
-    // 8 opt
+    /// 8 bit, optional
     pub slot_granting_element: Option<BasicSlotgrant>,
 }
 
@@ -34,7 +35,9 @@ impl MacDBlck {
         };
 
         // required constant mac_pdu_type
-        assert!(buf.read_field(2, "mac_pdu_type")? == 3);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::SuppMacUSignal)?;
+
         // required constant pdu_subtype
         assert!(buf.read_field(1, "pdu_subtype")? == 0);
 

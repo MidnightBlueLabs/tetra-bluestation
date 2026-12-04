@@ -1,0 +1,25 @@
+[package]
+name = "tetra-crypto"
+version.workspace = true
+edition.workspace = true
+description = "Cryptographic functions for air interface encryption and authentication"
+authors = ["Jos Wetzels", "Wouter Bokslag"]
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tetra-core = { workspace = true }
+tetra-pdus = { workspace = true }
+tracing = { workspace = true }
+
+tetra-crypto-prims = { workspace = true }
+getrandom = { workspace = true }
+
+[features]
+default = []
+# Air interface encryption algorithms compiled in. A base station only uses those its
+# configuration enables with an explicit approval ([security] aie_approval).
+aie-tea1 = ["tetra-crypto-prims/tea1"]
+aie-tea2 = ["tetra-crypto-prims/tea2"]
+aie-tea3 = ["tetra-crypto-prims/tea3"]
+aie-all = ["aie-tea1", "aie-tea2", "aie-tea3"]

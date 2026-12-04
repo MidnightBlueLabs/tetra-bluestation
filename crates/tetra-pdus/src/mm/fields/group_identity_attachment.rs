@@ -5,13 +5,13 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 /// 16.10.19 Group Identity Attachment
 #[derive(Debug, Clone)]
 pub struct GroupIdentityAttachment {
-    /// 2 bits.
+    /// 2 bit
     /// 0: Attachment not needed
     /// 1: Attachment for next ITSI attach required
     /// 2: Attachment not allowed for next ITSI attach
     /// 3: Attachment for next location update required (good default)
     pub group_identity_attachment_lifetime: u8,
-    /// 3 bits
+    /// 3 bit
     pub class_of_usage: u8,
 }
 

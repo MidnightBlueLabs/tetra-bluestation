@@ -1,6 +1,11 @@
+//! Logical channels at the lower MAC boundary.
+
 use std::fmt;
 
 /// Logical channels as defined in the standard
+///
+/// Phase modulation logical channels (clause 19.2.4) as used at the TMV-SAP, with the signalling
+/// channel split into its half slot and full slot variants.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LogicalChannel {
     /// Access Assignment CHannel
@@ -17,11 +22,11 @@ pub enum LogicalChannel {
 
     /// Traffic Channel (Voice)
     TchS,
-    /// Traffic Channel (24 kbps)
+    /// Traffic Channel, net rate 2,4 kbit/s (TCH/2,4)
     Tch24,
-    /// Traffic Channel (48 kbps)
+    /// Traffic Channel, net rate 4,8 kbit/s (TCH/4,8)
     Tch48,
-    /// Traffic Channel (72 kbps)
+    /// Traffic Channel, net rate 7,2 kbit/s (TCH/7,2)
     Tch72,
 
     /// Broadcast Synchronization Channel
@@ -36,7 +41,7 @@ pub enum LogicalChannel {
 }
 
 impl LogicalChannel {
-    /// Returns the number of bits required to represent the logical channel
+    /// Returns true if channel is a traffic channel (TCH/S, TCH/2,4, TCH/4,8 or TCH/7,2)
     pub fn is_traffic(self) -> bool {
         matches!(
             self,
@@ -44,7 +49,8 @@ impl LogicalChannel {
         )
     }
 
-    /// TODO FIXME actually, BNCH, BSCH, AACH are also part of CP
+    /// Returns true if channel is a control channel: AACH, BSCH, BNCH, SCH/HD, SCH/F, STCH or
+    /// SCH/HU
     pub fn is_control_channel(self) -> bool {
         match self {
             LogicalChannel::Aach | // Odd one since very different decoding, but actually part of CP

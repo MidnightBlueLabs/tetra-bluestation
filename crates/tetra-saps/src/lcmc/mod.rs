@@ -1,12 +1,47 @@
-use tetra_core::{BitBuffer, EndpointId, Layer2Service, LinkId, MleHandle, TetraAddress, Todo, TxReporter};
+//! LCMC-SAP: the services of the MLE to the circuit mode control entity (CMCE), clauses 17.3.3
+//! and 17.3.4.
+//!
+//! The CMCE uses the LCMC-SAP to exchange its PDUs with the peer CMCE, and to pass inter-layer
+//! management information about circuit mode calls to the lower layers, for example whether
+//! transmission is granted and which type of traffic channel is used. The MLE tells the CMCE
+//! through it whether the communication resources are available (figure 17.4). Requests go from
+//! the CMCE to the MLE, indications and confirms from the MLE to the CMCE.
+//!
+//! | Primitive (table 17.3) | Types | Routed |
+//! | --- | --- | --- |
+//! | MLE-ACTIVITY request | [`LcmcMleActivityReq`] | no |
+//! | MLE-BREAK indication | [`LcmcMleBreakInd`] | no |
+//! | MLE-BUSY indication | [`LcmcMleBusyInd`] | no |
+//! | MLE-CANCEL request | [`LcmcMleCancelReq`] | no |
+//! | MLE-CLOSE indication | [`LcmcMleCloseInd`] | no |
+//! | MLE-CONFIGURE request, indication | [`LcmcMleConfigureReq`], [`LcmcMleConfigureInd`] | no |
+//! | MLE-DISABLE indication | [`LcmcMleDisableInd`] | no |
+//! | MLE-ENABLE indication | [`LcmcMleEnableInd`] | no |
+//! | MLE-IDENTITIES request | [`LcmcMleIdentitiesReq`] | no |
+//! | MLE-IDLE indication | [`LcmcMleIdleInd`] | no |
+//! | MLE-INFO indication | [`LcmcMleInfoInd`] | no |
+//! | MLE-OPEN indication | [`LcmcMleOpenInd`] | no |
+//! | MLE-REOPEN indication | [`LcmcMleReopenInd`] | no |
+//! | MLE-REPORT indication | [`LcmcMleReportInd`] | no |
+//! | MLE-RESTORE request, confirm | [`LcmcMleRestoreReq`], [`LcmcMleRestoreConf`] | no |
+//! | MLE-RESUME indication | [`LcmcMleResumeInd`] | no |
+//! | MLE-UNITDATA request | [`LcmcMleUnitdataReq`] | yes |
+//! | MLE-UNITDATA indication | [`LcmcMleUnitdataInd`] | yes |
+//!
+//! Custom fields on [`LcmcMleUnitdataReq`] let the BS CMCE request a channel allocation that the
+//! MAC sends with the PDU ([`fields::chan_alloc_req::CmceChanAllocReq`]), and track the
+//! transmission ([`TxReporter`]).
 
-use crate::{control::enums::circuit_mode_type::CircuitModeType, lcmc::fields::chan_alloc_req::CmceChanAllocReq};
+use tetra_core::{BitBuffer, TetraAddress};
+
+use crate::common::tx_receipt::TxReporter;
+use crate::{
+    EndpointId, Layer2Service, LinkId, MleHandle, Todo, control::enums::circuit_mode_type::CircuitModeType,
+    lcmc::fields::chan_alloc_req::CmceChanAllocReq,
+};
 
 pub mod enums;
 pub mod fields;
-
-/// Call ID as allocated by CMCE
-pub type CallId = u16;
 
 // Clause 17.3.3 Service state diagram for the LCMC-SAP (MLE-CMCE)
 
@@ -14,6 +49,7 @@ pub type CallId = u16;
 /// mode call(s).
 #[derive(Debug, Clone)]
 pub struct LcmcMleActivityReq {
+    /// Call state: idle, or a group or individual call with or without transmit permission.
     pub call_state: Todo,
 }
 
@@ -22,6 +58,7 @@ pub struct LcmcMleActivityReq {
 /// service degradation mode this primitive indicates which services can access communication resources.
 #[derive(Debug, Clone)]
 pub struct LcmcMleBreakInd {
+    /// Services permitted in MS graceful service degradation mode.
     pub permitted_services_in_ms_graceful_service_degradation_mode: Todo,
 }
 
@@ -35,6 +72,7 @@ pub struct LcmcMleBusyInd {}
 /// of the CMCE PDU.
 #[derive(Debug, Clone)]
 pub struct LcmcMleCancelReq {
+    /// Handle of the request to cancel.
     pub handle: Todo,
 }
 
@@ -48,13 +86,21 @@ pub struct LcmcMleCloseInd {}
 /// Contents not fully standardized.
 #[derive(Debug, Clone)]
 pub struct LcmcMleConfigureReq {
+    /// Endpoint identifier (clause 20.2.4.22).
     pub endpoint_id: EndpointId,
+    /// Channel change accepted (clause 20.2.4.5).
     pub chan_change_accepted: Option<bool>,
+    /// Channel change handle (clause 20.2.4.6).
     pub chan_change_handle: Todo,
+    /// Call release (clause 20.2.4.3).
     pub call_release: Option<Todo>,
-    pub encryption_flag: bool,
+    /// Encryption flag: whether the circuit mode traffic is end-to-end encrypted.
+    pub etee_encryption_flag: bool,
+    /// Circuit mode type: the traffic channel type and interleaving depth.
     pub circuit_mode_type: CircuitModeType,
+    /// Temporary GSSI to add.
     pub add_temp_gssi: Option<Todo>,
+    /// Temporary GSSI to delete.
     pub del_temp_gssi: Option<Todo>,
 
     // These three fields are related. Only four valid combos (14.5.1.4.0):
@@ -74,10 +120,16 @@ pub struct LcmcMleConfigureReq {
 /// circuit mode calls and packet data conflicts.
 #[derive(Debug, Clone)]
 pub struct LcmcMleConfigureInd {
+    /// Endpoint identifier (clause 20.2.4.22).
     pub endpoint_id: EndpointId,
+    /// Channel change response required (clause 20.2.4.7).
     pub chan_change_responce_required: bool,
+    /// Channel change handle (clause 20.2.4.6).
     pub chan_change_handle: Todo,
+    /// Reason: reception or transmission stopped, usage marker mismatch, or loss or recovery of
+    /// radio resources.
     pub reason_for_config_indication: Todo,
+    /// Endpoint identifier of the conflicting radio resource.
     pub conflicting_endpoint_id: EndpointId,
 }
 
@@ -85,11 +137,12 @@ pub struct LcmcMleConfigureInd {
 /// temporarily disabled state.
 #[derive(Debug, Clone)]
 pub struct LcmcMleDisableInd {
+    /// Services permitted in the temporarily disabled state.
     pub permitted_services_in_temp_disabled_mode: Todo,
 }
 
 /// MLE-ENABLE indication: this primitive shall be used by the MLE entity to instruct the CMCE entity to recover from
-/// the tamporarily [sic] disabled state.
+/// the tamporarily \[sic\] disabled state.
 #[derive(Debug, Clone)]
 pub struct LcmcMleEnableInd {}
 
@@ -97,6 +150,7 @@ pub struct LcmcMleEnableInd {}
 /// the list of group identities.
 #[derive(Debug, Clone)]
 pub struct LcmcMleIdentitiesReq {
+    /// List of GSSIs.
     pub gssi_list: Vec<Todo>,
 }
 
@@ -110,8 +164,11 @@ pub struct LcmcMleIdleInd {}
 /// subscriber class of the MS, and to indicate if the present cell is a permitted cell.
 #[derive(Debug, Clone)]
 pub struct LcmcMleInfoInd {
+    /// Broadcast information from the SYNC and SYSINFO PDUs.
     pub broadcast_params: Todo,
+    /// Whether the broadcast subscriber class matches that of the MS.
     pub subscriber_class_match: Todo,
+    /// Whether the present cell is a permitted cell.
     pub permitted_cell_info: Todo,
 }
 
@@ -119,7 +176,9 @@ pub struct LcmcMleInfoInd {
 /// communication resources and that the data transfer service can be used.
 #[derive(Debug, Clone)]
 pub struct LcmcMleOpenInd {
+    /// Mobile country code of the current network.
     pub mcc: Todo, // current network
+    /// Mobile network code of the current network.
     pub mnc: Todo, // current network
 }
 
@@ -134,20 +193,30 @@ pub struct LcmcMleReopenInd {}
 /// request procedure. The result of the transfer attempt shall be passed as a parameter.
 #[derive(Debug, Clone)]
 pub struct LcmcMleReportInd {
+    /// Handle: a local SDU identifier.
     pub handle: Todo,
+    /// Transfer result.
     pub transfer_result: Todo,
+    /// Channel change response required (clause 20.2.4.7).
     pub channel_change_response_required: bool,
+    /// Channel change handle (clause 20.2.4.6).
     pub channel_change_handle: Todo,
 }
 
 /// MLE-RESTORE request: this primitive shall be used by the CMCE to restore a call after a successful cell reselection
 #[derive(Debug, Clone)]
 pub struct LcmcMleRestoreReq {
+    /// The CMCE PDU to send.
     pub sdu: Todo,
+    /// Handle: a local SDU identifier.
     pub handle: Todo,
+    /// Layer 2 service to use.
     pub layer2service: Layer2Service,
+    /// PDU priority (clause 20.2.4.52).
     pub pdu_prio: Todo,
+    /// Whether the MAC may steal from a traffic channel (clause 20.2.4.64).
     pub stealing_permission: bool,
+    /// Stealing repeats flag (clause 20.2.4.65).
     pub stealing_repeats_flag: bool,
 }
 
@@ -155,7 +224,9 @@ pub struct LcmcMleRestoreReq {
 /// a previously issued MLE-RESTORE request.
 #[derive(Debug, Clone)]
 pub struct LcmcMleRestoreConf {
+    /// The received CMCE PDU.
     pub sdu: Todo,
+    /// Handle: a local SDU identifier.
     pub handle: Todo,
 }
 
@@ -164,7 +235,9 @@ pub struct LcmcMleRestoreConf {
 /// attempt to restore any circuit mode calls.
 #[derive(Debug, Clone)]
 pub struct LcmcMleResumeInd {
+    /// Mobile country code of the current network.
     pub mcc: Todo, // current network
+    /// Mobile network code of the current network.
     pub mnc: Todo, // current network
 }
 
@@ -172,24 +245,36 @@ pub struct LcmcMleResumeInd {
 /// TETRA infrastructure side. Parameter indicates which layer 2 service is required.
 #[derive(Debug, Clone)]
 pub struct LcmcMleUnitdataReq {
+    /// The CMCE PDU. The MLE adds the MLE protocol discriminator.
     pub sdu: BitBuffer,
+    /// Handle: a local SDU identifier.
     pub handle: MleHandle,
+    /// Endpoint identifier (clause 20.2.4.22).
     pub endpoint_id: EndpointId,
+    /// Link identifier (clause 20.2.4.36).
     pub link_id: LinkId,
+    /// Layer 2 service to use.
     pub layer2service: Layer2Service,
+    /// PDU priority (clause 20.2.4.52).
     pub pdu_prio: Todo,
+    /// Quality of service for layer 2.
     pub layer2_qos: Todo,
+    /// Whether the MAC may steal from a traffic channel (clause 20.2.4.64).
     pub stealing_permission: bool,
+    /// Stealing repeats flag (clause 20.2.4.65).
     pub stealing_repeats_flag: bool,
-    /// We use this to indicate it may be retransmitted
-    /// This may differ from what ETSI envisioned
+    // We use this to indicate it may be retransmitted
+    // This may differ from what ETSI envisioned
     // pub eligible_for_graceful_degradation: bool,
-
     /// Custom field to allow for creating circuits
+    ///
+    /// The PDU is sent to this address.
     pub main_address: TetraAddress,
+    /// Custom: optional channel allocation request that the MAC sends with the PDU.
     pub chan_alloc: Option<CmceChanAllocReq>,
     // Transmit 4 times (if capacity allows)
     // pub redundant_transmission: u8,
+    /// Custom: optional transmit receipt, to track transmission and acknowledgement.
     pub tx_reporter: Option<TxReporter>,
 }
 
@@ -197,11 +282,21 @@ pub struct LcmcMleUnitdataReq {
 /// been received from a peer entity on the TETRA infrastructure side.
 #[derive(Debug, Clone)]
 pub struct LcmcMleUnitdataInd {
+    /// The received CMCE PDU. The BS MLE passes the buffer positioned after the MLE protocol
+    /// discriminator.
     pub sdu: BitBuffer,
+    /// Handle: a local SDU identifier.
     pub handle: MleHandle,
+    /// BS uplink: timeslot (1-4) the PDU was received on (EN 300 392-2 clause 20.2.4.22)
     pub endpoint_id: EndpointId,
+    /// Link identifier (clause 20.2.4.36).
     pub link_id: LinkId,
+    /// Address the PDU was received with.
     pub received_tetra_address: TetraAddress, // ITSI/GTSI
+    /// Channel change response required (clause 20.2.4.7).
     pub chan_change_resp_req: bool,
+    /// Channel change handle (clause 20.2.4.6).
     pub chan_change_handle: Option<Todo>,
+    /// Custom: received with air interface encryption, as reported by layer 2
+    pub aie_encryption: bool,
 }

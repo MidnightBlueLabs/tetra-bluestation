@@ -1,0 +1,41 @@
+/* Classic: the original dashboard colours on the shared layout. System fonts only. */
+
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --surface-sunken: #eef1f4;
+  --border: #d6dce2;
+  --border-strong: #bcc5ce;
+  --text: #1d2733;
+  --text-muted: #5f6b78;
+  --text-faint: #8a949e;
+
+  --accent: #1f5fae;
+  --accent-hover: #194f91;
+  --accent-text: #ffffff;
+  --accent-soft: #e3ecf7;
+
+  --topbar-bg: #1f5fae;
+  --topbar-text: #ffffff;
+  --topbar-muted: rgba(255, 255, 255, 0.8);
+  --topbar-border: #1a518f;
+  --topbar-chip-bg: rgba(255, 255, 255, 0.14);
+  --sidebar-bg: #ffffff;
+
+  --online: #2e8540;
+  --stale: #b07d00;
+  --unknown: #8a949e;
+  --error: #b3261e;
+
+  --link-control: #6f8fb8;
+  --link-brew: #7b4fb3;
+  --link-netcom: #1f8a8a;
+
+  --radius: 4px;
+  --radius-sm: 3px;
+}
+
+.topbar .stream[data-stream="live"]::before { background: #8fe39b; box-shadow: none; }
+.topbar .stream::before { background: #ffd166; }
+.topbar .avatar { background: rgba(255, 255, 255, 0.2); color: #ffffff; }
+.topbar .nav-toggle { border-color: rgba(255, 255, 255, 0.4); }

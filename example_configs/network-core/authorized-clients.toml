@@ -1,0 +1,35 @@
+# Example authorized clients file for bluestation-network-core, referenced by
+# `authorized_clients_file` in network-core.toml. Every server (control, subscriber service,
+# network core) uses this format for the nodes that may connect to it.
+#
+# One [[client]] per base station (or group of base stations sharing credentials):
+#
+#   username        HTTP Basic Auth username, equal to the base station's [brew] username.
+#                   A string without ':' (required)
+#   password_hash   Salted Argon2 hash of the base station's [brew] password, as
+#                   "$argon2id$..." (required). Generate an entry with:
+#                     infra_helper generate-credential --format client
+#   label           OPTIONAL: name used in logs. Default: the username
+#   node_type       Always "BaseStation" (required): only base stations connect to the core.
+#   authorizations  Subset of ["GroupCall", "IndividualCall", "Sds"] (required).
+#                   Traffic types not listed are refused with a Brew RESTRICTED error.
+
+# Base stations must use HTTP Basic Auth: leave `use_digest_auth` unset (or false) in their
+# [brew] section. Use TLS so passwords are not sent in the clear.
+#
+# Credentials below are username 1000001 / password "secret-a" and 1000002 / "secret-b".
+# Do not use them in production.
+
+[[client]]
+username = "1000001"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$uCljnK/fHC0nxmUdE5eLjg$kC/fDCGWxrXthoCLRdqHNZShIw1uIbKAUaxfYKmeYcY"
+label = "Site A"
+node_type = "BaseStation"
+authorizations = ["GroupCall", "IndividualCall", "Sds"]
+
+[[client]]
+username = "1000002"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$zW/DjqPl4FLYeGTIycgLBQ$o7Lsj6aPJD2MO1+YnXXT0fPHPLtwTTXuJUBlxJQCWo4"
+label = "Site B"
+node_type = "BaseStation"
+authorizations = ["GroupCall", "Sds"]

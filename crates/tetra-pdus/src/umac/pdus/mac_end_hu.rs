@@ -8,13 +8,13 @@ use crate::umac::enums::reservation_requirement::ReservationRequirement;
 /// Clause 21.4.2.2 MAC-END-HU
 #[derive(Debug, Clone)]
 pub struct MacEndHu {
-    // 1
+    /// 1 bit
     pub fill_bits: bool,
     // 1
     // pub length_ind_or_cap_req: bool,
-    // 4 opt
+    /// 4 bit, optional
     pub length_ind: Option<u8>,
-    // 4 opt
+    /// 4 bit, optional
     pub reservation_req: Option<ReservationRequirement>,
 }
 

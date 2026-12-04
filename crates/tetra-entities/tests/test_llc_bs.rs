@@ -1,11 +1,11 @@
 mod common;
 
 use common::ComponentTest;
-use tetra_config::bluestation::StackMode;
+use tetra_config::bluestation_bs::StackMode;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, debug};
-use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
+use tetra_core::{BitBuffer, SsiType, TdmaTime, TetraAddress, debug};
 use tetra_saps::tma::TmaUnitdataInd;
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 #[test]
 fn test_udata_with_broken_mm_payload() {
@@ -25,7 +25,7 @@ fn test_udata_with_broken_mm_payload() {
         endpoint_id: 0,
         new_endpoint_id: None,
         css_endpoint_id: None,
-        air_interface_encryption: 0,
+        aie_encryption: false,
         chan_change_response_req: false,
         chan_change_handle: None,
         chan_info: None,

@@ -7,11 +7,11 @@ use crate::mle::fields::bs_service_details::BsServiceDetails;
 /// Clause 18.4.2.2
 #[derive(Debug, Clone)]
 pub struct DMleSysinfo {
-    // 14
+    /// 14 bit
     pub location_area: u16,
-    // 16
+    /// 16 bit
     pub subscriber_class: u16,
-    // 12
+    /// 12 bit
     pub bs_service_details: BsServiceDetails,
 }
 

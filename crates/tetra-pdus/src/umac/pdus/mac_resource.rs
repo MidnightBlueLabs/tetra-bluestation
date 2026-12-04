@@ -1,15 +1,16 @@
 use core::fmt;
-use std::panic;
 
-use tetra_core::{BitBuffer, SsiType, TetraAddress, pdu_parse_error::PduParseErr};
+use tetra_core::{BitBuffer, SsiType, TetraAddress, expect_pdu_type, pdu_parse_error::PduParseErr};
 
 use crate::umac::{
-    enums::mac_resource_addr_type::MacResourceAddrType,
+    enums::{mac_pdu_type::MacPduType, mac_resource_addr_type::MacResourceAddrType},
     fields::{EventLabel, basic_slotgrant::BasicSlotgrant, channel_allocation::ChanAllocElement},
 };
 
 // Constants for length_ind field
+/// `length_ind` value for the start of fragmentation.
 pub const MAC_RESOURCE_LENGTH_FRAG_START: u8 = 0b111111;
+/// `length_ind` value signalling that the second half slot is stolen.
 pub const MAC_RESOURCE_LENGTH_2ND_SLOT_STOLEN: u8 = 0b111110;
 
 /// Clause 21.4.3.1 MAC-RESOURCE
@@ -23,33 +24,33 @@ pub struct MacResource {
     /// 0 -> current chan, 1 -> grant on allocated chan
     /// Carries no meaning if Null PDU
     pub pos_of_grant: u8,
-    /// 2 bits. upper bit = encryption enabled, lower bit = cck parity
+    /// 2 bit, upper bit = encryption enabled, lower bit = cck parity
     /// Carries no meaning if Null PDU
     pub encryption_mode: u8,
-    /// 1 bit. If true, random access acknowledged
+    /// 1 bit, If true, random access acknowledged
     /// Carries no meaning if Null PDU
     pub random_access_flag: bool,
-    /// 6 bits, 0b111111 = FRAG START, 0b111110 = 2ND SLOT STOLEN
+    /// 6 bit, 0b111111 = FRAG START, 0b111110 = 2ND SLOT STOLEN
     /// May be left as 0 and updated through MacResource::update_len_and_fill_ind
     pub length_ind: u8,
 
-    /// 3 bits.
+    /// 3 bit
     /// If not present, this is a null PDU
     pub addr: Option<TetraAddress>,
     // pub addr_type: MacResourceAddrType,
     // // 24 opt
     // pub ssi: Option<u32>,
-    // // 10 opt
+    /// 10 bit, optional
     pub event_label: Option<EventLabel>,
-    // // 6 opt
+    /// 6 bit, optional
     pub usage_marker: Option<u8>,
     // 1
     // pub power_control_flag: bool,
-    /// 4 opt
+    /// 4 bit, optional
     pub power_control_element: Option<u8>,
     // 1
     // pub slot_granting_flag: bool,
-    /// 8 opt
+    /// 8 bit, optional
     pub slot_granting_element: Option<BasicSlotgrant>,
     // 1
     // pub chan_alloc_flag: bool,
@@ -57,6 +58,7 @@ pub struct MacResource {
 }
 
 impl MacResource {
+    /// A null PDU, without address, event label or usage marker.
     pub fn null_pdu() -> Self {
         MacResource {
             fill_bits: false,
@@ -89,7 +91,9 @@ impl MacResource {
         };
 
         // required constant mac_pdu_type
-        assert!(buf.read_field(2, "mac_pdu_type")? == 0);
+        let pdu_type = buf.read_field(2, "pdu_type")?;
+        expect_pdu_type!(pdu_type, MacPduType::MacResourceMacData)?;
+
         s.fill_bits = buf.read_field(1, "fill_bits")? != 0;
         s.pos_of_grant = buf.read_field(1, "pos_of_grant")? as u8;
         s.encryption_mode = buf.read_field(2, "encryption_mode")? as u8;
@@ -184,8 +188,13 @@ impl MacResource {
         Ok(s)
     }
 
-    pub fn to_bitbuf(&self, buf: &mut BitBuffer) {
-        assert!(self.length_ind > 0, "length_ind must be set before writing MacResource PDU");
+    pub fn to_bitbuf(&self, buf: &mut BitBuffer) -> Result<(), PduParseErr> {
+        if self.length_ind == 0 {
+            return Err(PduParseErr::InvalidValue {
+                field: "length_ind",
+                value: 0,
+            });
+        }
 
         buf.write_bits(0, 2);
         buf.write_bits(self.fill_bits as u8 as u64, 1);
@@ -197,14 +206,34 @@ impl MacResource {
         // Derive SSI type from provided info
         let addr_type;
         if self.is_null_pdu() {
-            assert!(!self.fill_bits, "fill_bits carries no meaning for Null PDU");
-            assert!(self.pos_of_grant == 0, "pos_of_grant carries no meaning for Null PDU");
-            assert!(self.encryption_mode == 0, "encryption_mode carries no meaning for Null PDU");
-            assert!(!self.random_access_flag, "random_access_flag carries no meaning for Null PDU");
+            if self.fill_bits {
+                return Err(PduParseErr::Inconsistency {
+                    field: "fill_bits",
+                    reason: "fill_bits carries no meaning for Null PDU",
+                });
+            }
+            if self.pos_of_grant != 0 {
+                return Err(PduParseErr::Inconsistency {
+                    field: "pos_of_grant",
+                    reason: "pos_of_grant carries no meaning for Null PDU",
+                });
+            }
+            if self.encryption_mode != 0 {
+                return Err(PduParseErr::Inconsistency {
+                    field: "encryption_mode",
+                    reason: "encryption_mode carries no meaning for Null PDU",
+                });
+            }
+            if self.random_access_flag {
+                return Err(PduParseErr::Inconsistency {
+                    field: "random_access_flag",
+                    reason: "carries no meaning for Null PDU",
+                });
+            }
 
             addr_type = MacResourceAddrType::NullPdu;
         } else if let Some(addr) = self.addr {
-            if addr.ssi_type == SsiType::Ssi || addr.ssi_type == SsiType::Gssi || addr.ssi_type == SsiType::Issi {
+            if matches!(addr.ssi_type, SsiType::Ssi | SsiType::Gssi | SsiType::Issi | SsiType::Esi) {
                 if self.event_label.is_none() && self.usage_marker.is_none() {
                     addr_type = MacResourceAddrType::Ssi;
                 } else if self.event_label.is_some() && self.usage_marker.is_none() {
@@ -212,48 +241,67 @@ impl MacResource {
                 } else if self.usage_marker.is_some() && self.event_label.is_none() {
                     addr_type = MacResourceAddrType::SsiAndUsageMarker;
                 } else {
-                    panic!("Invalid address type");
+                    return Err(PduParseErr::Inconsistency {
+                        field: "event_label and usage_marker",
+                        reason: "only one can be present",
+                    });
                 }
             } else if addr.ssi_type == SsiType::Ussi && self.event_label.is_none() && self.usage_marker.is_none() {
                 addr_type = MacResourceAddrType::Ussi;
             } else if addr.ssi_type == SsiType::Smi {
-                assert!(self.usage_marker.is_none());
+                if self.usage_marker.is_some() {
+                    return Err(PduParseErr::Inconsistency {
+                        field: "usage_marker",
+                        reason: "not allowed with SMI",
+                    });
+                }
                 if self.event_label.is_some() {
                     addr_type = MacResourceAddrType::SmiAndEventLabel;
                 } else {
                     addr_type = MacResourceAddrType::Smi;
                 }
             } else {
-                panic!("Invalid address type");
+                return Err(PduParseErr::Inconsistency {
+                    field: "addr_type",
+                    reason: "non-encodable address combination",
+                });
             }
         } else {
-            assert!(self.usage_marker.is_none());
-            assert!(self.event_label.is_some());
-            if self.event_label.is_none() {
-                addr_type = MacResourceAddrType::NullPdu;
-            } else {
-                addr_type = MacResourceAddrType::EventLabel;
+            if self.usage_marker.is_some() {
+                return Err(PduParseErr::Inconsistency {
+                    field: "usage_marker",
+                    reason: "requires an SSI address",
+                });
             }
+            if self.event_label.is_none() {
+                return Err(PduParseErr::FieldNotPresent {
+                    field: Some("event_label"),
+                });
+            }
+            addr_type = MacResourceAddrType::EventLabel;
         }
+
+        // if let Some(addr) = self.addr {
+        //     if (addr.ssi_type == SsiType::Esi) != (self.encryption_mode != 0) {
+        //         return Err(PduParseErr::Inconsistency { field: "addr and encryption_mode", reason: "ESI address required if and only if encryption is enabled" });
+        //     }
+        // }
 
         // Write address type and fields
         buf.write_bits(addr_type as u64, 3);
         match addr_type {
             MacResourceAddrType::NullPdu => {}
             MacResourceAddrType::Ssi | MacResourceAddrType::Ussi | MacResourceAddrType::Smi => {
-                assert!((self.addr.unwrap().ssi_type == SsiType::Esi) == (self.encryption_mode != 0));
                 buf.write_bits(self.addr.unwrap().ssi as u64, 24);
             }
             MacResourceAddrType::EventLabel => {
                 buf.write_bits(self.event_label.unwrap() as u64, 10);
             }
             MacResourceAddrType::SsiAndEventLabel | MacResourceAddrType::SmiAndEventLabel => {
-                assert!((self.addr.unwrap().ssi_type == SsiType::Esi) == (self.encryption_mode != 0));
                 buf.write_bits(self.addr.unwrap().ssi as u64, 24);
                 buf.write_bits(self.event_label.unwrap() as u64, 10);
             }
             MacResourceAddrType::SsiAndUsageMarker => {
-                assert!((self.addr.unwrap().ssi_type == SsiType::Esi) == (self.encryption_mode != 0));
                 buf.write_bits(self.addr.unwrap().ssi as u64, 24);
                 buf.write_bits(self.usage_marker.unwrap() as u64, 6);
             }
@@ -261,7 +309,7 @@ impl MacResource {
 
         if addr_type == MacResourceAddrType::NullPdu {
             // No additional fields
-            return;
+            return Ok(());
         }
 
         if let Some(v) = self.power_control_element {
@@ -284,12 +332,16 @@ impl MacResource {
         } else {
             buf.write_bits(0, 1);
         }
+
+        Ok(())
     }
 
+    /// True if there is no address, event label or usage marker.
     pub fn is_null_pdu(&self) -> bool {
         self.addr.is_none() && self.event_label.is_none() && self.usage_marker.is_none()
     }
 
+    /// Header length in bits.
     pub fn compute_header_len(&self) -> usize {
         let mut ret = 16;
         if self.is_null_pdu() {
@@ -389,7 +441,7 @@ mod tests {
         assert_eq!(pdu.chan_alloc_element.as_ref().unwrap().carrier_num, 1528);
 
         let mut new = BitBuffer::new_autoexpand(buffer.get_len());
-        pdu.to_bitbuf(&mut new);
+        pdu.to_bitbuf(&mut new).unwrap();
         assert_eq!(new.to_bitstr(), buffer.to_bitstr());
     }
 }

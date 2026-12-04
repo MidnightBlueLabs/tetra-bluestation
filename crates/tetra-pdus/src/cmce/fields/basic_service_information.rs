@@ -6,15 +6,15 @@ use tetra_saps::control::enums::{circuit_mode_type::CircuitModeType, communicati
 /// Clause 14.8.2 Basic service information
 #[derive(Debug, Clone)]
 pub struct BasicServiceInformation {
-    // 3
+    /// 3 bit
     pub circuit_mode_type: CircuitModeType,
-    // 1, 0 = unencrypted, 1 = E2EE encrypted
-    pub encryption_flag: bool,
-    // 2, 0 = point-to-point, 1 = point-to-multipoint, 2 = point-to-multipoint acknowledged, 3 = broadcast
+    /// 1 bit, 0 = unencrypted, 1 = E2EE encrypted
+    pub etee_encryption_flag: bool,
+    /// 2 bit, 0 = point-to-point, 1 = point-to-multipoint, 2 = point-to-multipoint acknowledged, 3 = broadcast
     pub communication_type: CommunicationType,
-    /// 2 opt, 0 = 1 slot, 1 = 2 slots, 2 = 3 slots, 3 = 4 slots
+    /// 2 bit, optional, 0 = 1 slot, 1 = 2 slots, 2 = 3 slots, 3 = 4 slots
     pub slots_per_frame: Option<u8>,
-    /// 2 opt, 00 = TETRA encoded speech, 1|2 = reserved, 3 = proprietary
+    /// 2 bit, optional, 00 = TETRA encoded speech, 1|2 = reserved, 3 = proprietary
     pub speech_service: Option<u8>,
 }
 
@@ -40,7 +40,7 @@ impl BasicServiceInformation {
 
         let s = BasicServiceInformation {
             circuit_mode_type,
-            encryption_flag,
+            etee_encryption_flag: encryption_flag,
             communication_type,
             slots_per_frame,
             speech_service,
@@ -51,7 +51,7 @@ impl BasicServiceInformation {
 
     pub fn to_bitbuf(&self, buf: &mut BitBuffer) -> Result<(), PduParseErr> {
         buf.write_bits(self.circuit_mode_type as u64, 3);
-        buf.write_bits(self.encryption_flag as u64, 1);
+        buf.write_bits(self.etee_encryption_flag as u64, 1);
         buf.write_bits(self.communication_type as u64, 2);
 
         // Sanity check
@@ -83,8 +83,8 @@ impl fmt::Display for BasicServiceInformation {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "BasicServiceInformation {{ circuit_mode_type: {:?} encryption_flag: {:?} communication_type: {:?} slots_per_frame: {:?} speech_service: {:?} }}",
-            self.circuit_mode_type, self.encryption_flag, self.communication_type, self.slots_per_frame, self.speech_service,
+            "BasicServiceInformation {{ circuit_mode_type: {:?} etee_encryption_flag: {:?} communication_type: {:?} slots_per_frame: {:?} speech_service: {:?} }}",
+            self.circuit_mode_type, self.etee_encryption_flag, self.communication_type, self.slots_per_frame, self.speech_service,
         )
     }
 }

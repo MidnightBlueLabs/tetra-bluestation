@@ -1,13 +1,14 @@
 use crossbeam_channel::Sender;
 use std::panic;
 
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::{SharedConfig, StackState};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, BurstType, PhyBlockNum, PhyBlockType, Sap, TdmaTime, TrainingSequence};
+use tetra_core::{BitBuffer, TdmaTime};
 use tetra_pdus::phy::traits::rxtx_dev::RxBurstBits;
 use tetra_pdus::phy::traits::rxtx_dev::{RxTxDev, TxSlotBits};
 use tetra_saps::tp::TpUnitdataInd;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{BurstType, PhyBlockNum, PhyBlockType, TrainingSequence};
+use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use crate::phy::components::phy_io_file::{FileWriteMsg, PhyIoFileMode};
 use crate::phy::components::{burst_consts::*, slotter, train_consts::*};
@@ -16,8 +17,17 @@ use crate::{MessageQueue, TetraEntityTrait};
 
 use super::components::phy_io_file::PhyIoFile;
 
+/// The PHY entity of the base station, with radio device `D`.
+///
+/// For each timeslot LMAC sends, it builds the downlink burst (SDB or NDB) and passes it to the
+/// device for transmission at the downlink time plus
+/// [`MACSCHED_TX_AHEAD`]. The device call
+/// blocks, which paces the stack. The uplink bursts the device returns go to LMAC, split into
+/// their blocks. With the `[phy_io]` file options, it records the transmitted or received bursts,
+/// or transmits a downlink read from a file instead of the one from LMAC.
 pub struct PhyBs<D: RxTxDev> {
     config: SharedConfig,
+    state: StackState,
     dltime: TdmaTime,
 
     /// Channel for asynchronous downlink TX data logging
@@ -37,7 +47,7 @@ pub struct PhyBs<D: RxTxDev> {
 }
 
 impl<D: RxTxDev> PhyBs<D> {
-    pub fn new(config: SharedConfig, rxtxdev: D) -> Self {
+    pub fn new(config: SharedConfig, state: StackState, rxtxdev: D) -> Self {
         let c = &config.config().phy_io;
 
         // Create async writers for file logging of generated DL and received UL signals
@@ -64,6 +74,7 @@ impl<D: RxTxDev> PhyBs<D> {
 
         Self {
             config,
+            state,
             dltime: TdmaTime::default(), // updated in tick_start
             dl_tx_sender: dl_tx_logger,
             ul_rx_sender: ul_rx_logger,
@@ -98,7 +109,10 @@ impl<D: RxTxDev> PhyBs<D> {
         queue.push_back(sapmsg);
     }
 
-    fn split_rxslot_and_send_to_lmac(queue: &mut MessageQueue, burst: &RxBurstBits<'_>) {
+    /// Splits a received burst into blocks and passes them to the Lmac. `subslot` is the
+    /// subslot (Block1 or Block2) a control uplink burst was received in; the Umac uses it to
+    /// resolve the owner of a granted subslot.
+    fn split_rxslot_and_send_to_lmac(queue: &mut MessageQueue, burst: &RxBurstBits<'_>, subslot: PhyBlockNum) {
         let train_seq = burst.train_type;
         match train_seq {
             TrainingSequence::NormalTrainSeq1 => {
@@ -123,13 +137,18 @@ impl<D: RxTxDev> PhyBs<D> {
             }
             TrainingSequence::ExtendedTrainSeq => {
                 assert!(burst.bits.len() == CUB_BITS);
+                assert!(
+                    matches!(subslot, PhyBlockNum::Block1 | PhyBlockNum::Block2),
+                    "CUB must be in subslot Block1 or Block2, got {:?}",
+                    subslot
+                );
 
                 let mut blk = BitBuffer::new(CUB_BLK_BITS * 2);
                 blk.copy_bits_from_bitarr(&burst.bits[CUB_BLK1_OFFSET..CUB_BLK1_OFFSET + CUB_BLK_BITS]);
                 blk.copy_bits_from_bitarr(&burst.bits[CUB_BLK2_OFFSET..CUB_BLK2_OFFSET + CUB_BLK_BITS]);
                 blk.seek(0);
 
-                Self::send_rxblock_to_lmac(queue, train_seq, BurstType::CUB, PhyBlockType::SSN1, PhyBlockNum::Block1, blk);
+                Self::send_rxblock_to_lmac(queue, train_seq, BurstType::CUB, PhyBlockType::SSN, subslot, blk);
             }
 
             _ => panic!(),
@@ -223,7 +242,7 @@ impl<D: RxTxDev> PhyBs<D> {
         // The Lmac error correction will eliminate the false positives
         for rx_slot in rx {
             if let Some(rx_slot) = rx_slot {
-                let mut slot_sent = false;
+                let mut fullslot_sent = false;
                 if rx_slot.slot.train_type != TrainingSequence::NotFound {
                     tracing::info!(ts=%self.dltime, "rx_tpsap_prim got {:?} in fullslot", rx_slot.slot.train_type);
 
@@ -232,12 +251,14 @@ impl<D: RxTxDev> PhyBs<D> {
                         let _ = ul_rx_sender.try_send(FileWriteMsg::WriteHeaderAndBlock(3, self.tick, rx_slot.slot.bits.to_vec()));
                     }
 
-                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.slot);
-                    slot_sent = true;
+                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.slot, PhyBlockNum::Block1);
+                    fullslot_sent = true;
                 }
+                // Bursts in both subslots are distinct bursts (e.g. from two MSs granted one subslot each),
+                // only a subslot burst overlapping a full slot burst is a duplicate.
                 if rx_slot.subslot1.train_type != TrainingSequence::NotFound {
                     tracing::info!(ts=%self.dltime, "rx_tpsap_prim got {:?} in subslot1", rx_slot.subslot1.train_type);
-                    if slot_sent {
+                    if fullslot_sent {
                         tracing::warn!("Sending same burst twice to LMAC");
                     }
                     if let Some(ul_rx_sender) = &self.ul_rx_sender {
@@ -245,12 +266,11 @@ impl<D: RxTxDev> PhyBs<D> {
                         let _ = ul_rx_sender.try_send(FileWriteMsg::WriteHeaderAndBlock(1, self.tick, rx_slot.subslot1.bits.to_vec()));
                     }
 
-                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.subslot1);
-                    slot_sent = true;
+                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.subslot1, PhyBlockNum::Block1);
                 }
                 if rx_slot.subslot2.train_type != TrainingSequence::NotFound {
                     tracing::info!(ts=%self.dltime, "rx_tpsap_prim got {:?} in subslot2", rx_slot.subslot2.train_type);
-                    if slot_sent {
+                    if fullslot_sent {
                         tracing::warn!("Sending same burst twice to LMAC");
                     }
                     if let Some(ul_rx_sender) = &self.ul_rx_sender {
@@ -258,7 +278,7 @@ impl<D: RxTxDev> PhyBs<D> {
                         let _ = ul_rx_sender.try_send(FileWriteMsg::WriteHeaderAndBlock(2, self.tick, rx_slot.subslot2.bits.to_vec()));
                     }
 
-                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.subslot2);
+                    Self::split_rxslot_and_send_to_lmac(queue, &rx_slot.subslot2, PhyBlockNum::Block2);
                 }
             }
         }
@@ -291,7 +311,50 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyBs<D> {
         }
     }
 
-    fn tick_start(&mut self, _queue: &mut MessageQueue, ts: TdmaTime) {
-        self.dltime = ts;
+    fn tick_start(&mut self, _queue: &mut MessageQueue) {
+        self.dltime = self.state.get_dl_time();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tetra_pdus::phy::traits::rxtx_dev::RxSlotBits;
+
+    fn split_cub(subslot: PhyBlockNum) -> PhyBlockNum {
+        let bits = [0u8; CUB_BITS];
+        let burst = RxBurstBits {
+            train_type: TrainingSequence::ExtendedTrainSeq,
+            bits: &bits,
+        };
+        let mut queue = MessageQueue::new();
+        PhyBs::<RxSlotBitsDev>::split_rxslot_and_send_to_lmac(&mut queue, &burst, subslot);
+        let Some(SapMsg {
+            msg: SapMsgInner::TpUnitdataInd(prim),
+            ..
+        }) = queue.pop_front()
+        else {
+            panic!("expected TpUnitdataInd");
+        };
+        assert!(queue.pop_front().is_none());
+        assert_eq!(prim.burst_type, BurstType::CUB);
+        prim.block_num
+    }
+
+    /// Placeholder device type; split_rxslot_and_send_to_lmac does not touch the device.
+    struct RxSlotBitsDev;
+    impl RxTxDev for RxSlotBitsDev {
+        fn rxtx_timeslot(
+            &mut self,
+            _tx: &[TxSlotBits],
+        ) -> Result<Vec<Option<RxSlotBits<'_>>>, tetra_pdus::phy::traits::rxtx_dev::RxTxDevError> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn test_cub_block_num_follows_subslot() {
+        assert_eq!(split_cub(PhyBlockNum::Block1), PhyBlockNum::Block1);
+        assert_eq!(split_cub(PhyBlockNum::Block2), PhyBlockNum::Block2);
     }
 }

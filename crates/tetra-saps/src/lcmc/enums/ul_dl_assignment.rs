@@ -1,11 +1,19 @@
+//! The up/downlink assigned element of a channel allocation.
+
 /// 21.5.2 Channel allocation
 /// Bits: 2
+///
+/// The up/downlink assigned element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UlDlAssignment {
+    /// Augmented channel allocation
     Augmented = 0,
+    /// Downlink only
     Dl = 1,
+    /// Uplink only
     Ul = 2,
+    /// Both uplink and downlink
     Both = 3,
 }
 

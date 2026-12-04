@@ -1,7 +1,10 @@
+//! [`TetraEntity`] identifies the protocol entities (layers) of the stack; SAP messages are
+//! addressed with it.
+
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-// Entities as used in the standard
+/// Entities as used in the standard
 #[derive(PartialEq, Eq, Hash, Clone, Debug, Copy, Encode, Decode, Serialize, Deserialize)]
 pub enum TetraEntity {
     /// Physical layer
@@ -21,9 +24,6 @@ pub enum TetraEntity {
     /// SubNetwork Dependent Convergence Protocol
     Sndcp,
 
-    /// Any U-plane entity. SAP determines routing
-    User,
-
-    /// Brew protocol bridge (TetraPack/BrandMeister integration)
+    /// Brew protocol bridge (TetraPack/BrandMeister integration, or self-hosted network core)
     Brew,
 }

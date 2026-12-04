@@ -11,6 +11,8 @@ pub enum AccessAssignUlUsage {
 }
 
 impl AccessAssignUlUsage {
+    /// Decodes a 6-bit uplink usage marker: 0 is unallocated, 4 to 63 are traffic.
+    /// Returns `None` and logs a warning for the reserved values 1 to 3.
     pub fn from_usage_marker(field: u8) -> Option<Self> {
         match field {
             0 => Some(AccessAssignUlUsage::Unallocated),
@@ -25,6 +27,8 @@ impl AccessAssignUlUsage {
         }
     }
 
+    /// Encodes back into the usage marker. `None` for the variants that the
+    /// ACCESS-ASSIGN header expresses instead.
     pub fn to_usage_marker(&self) -> Option<u8> {
         match self {
             AccessAssignUlUsage::Unallocated => Some(0),
@@ -33,10 +37,12 @@ impl AccessAssignUlUsage {
         }
     }
 
+    /// True for a traffic usage marker.
     pub fn is_traffic(&self) -> bool {
         matches!(self, AccessAssignUlUsage::Traffic(_))
     }
 
+    /// The usage marker, if this is traffic.
     pub fn get_tchan(&self) -> Option<u8> {
         if let AccessAssignUlUsage::Traffic(chan) = self {
             Some(*chan)

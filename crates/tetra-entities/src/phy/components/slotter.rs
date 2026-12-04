@@ -1,4 +1,4 @@
-use tetra_core::TrainingSequence;
+use tetra_saps::TrainingSequence;
 
 use crate::phy::components::{burst_consts::*, train_consts::*};
 
@@ -196,8 +196,6 @@ pub fn build_ndb(
 #[cfg(test)]
 mod tests {
     use tetra_core::bitbuffer::BitBuffer;
-
-    use crate::phy::components::train_consts::*;
 
     use super::*;
 

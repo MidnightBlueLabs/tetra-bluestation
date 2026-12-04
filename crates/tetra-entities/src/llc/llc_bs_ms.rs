@@ -2,17 +2,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic;
 
 use crate::{MessageQueue, TetraEntityTrait};
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation_bs::{SharedConfig, StackState};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Layer2Service, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, unimplemented_log};
+use tetra_core::{BitBuffer, SsiType, TdmaTime, TetraAddress, unimplemented_log};
 use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::tla::{TlaTlDataIndBl, TlaTlUnitdataIndBl};
 use tetra_saps::tma::TmaUnitdataReq;
-use tetra_saps::{SapMsg, SapMsgInner};
+use tetra_saps::{Layer2Service, Sap, SapMsg, SapMsgInner, TxReporter};
 
-use crate::llc::components::fcs;
+use crate::llc::components::fcs::{self, compute_fcs};
 use tetra_pdus::llc::consts::consts::N252_BL_MAX_TLSDU_RETRANSMITS_ACKED;
 use tetra_pdus::llc::consts::timers::T251_SENDER_RETRY_TIMER;
 use tetra_pdus::llc::enums::llc_pdu_type::LlcPduType;
@@ -62,8 +62,25 @@ pub struct ScheduledOutAck {
     pub ts: u8,
 }
 
+/// The LLC entity of both the BS and the MS stack: the basic link, with BL-DATA, BL-ADATA,
+/// BL-UDATA and BL-ACK, each with or without FCS.
+///
+/// - **Acknowledged service** (TL-DATA, individual addresses only). Each SSI has at most one
+///   message waiting for its acknowledgement; later messages for the SSI wait. If no
+///   acknowledgement arrives within T.251 after UMAC transmitted or discarded the message, LLC
+///   retransmits it, up to N.252 times, then reports it lost through its
+///   [`TxReporter`].
+/// - **Acknowledgement of received messages**. An acknowledgement owed to an SSI goes out with
+///   the next message to it, as BL-ADATA, or otherwise as BL-ACK in
+///   [`tick_end`](TetraEntityTrait::tick_end).
+/// - **Unacknowledged service** (TL-UNITDATA), as BL-UDATA.
+///
+/// Received TL-SDUs go to MLE, after the FCS check if present. Outgoing PDUs go to UMAC in
+/// [`tick_end`](TetraEntityTrait::tick_end). The advanced link and the supplementary and layer 2
+/// signalling PDU types are not implemented.
 pub struct Llc {
     config: SharedConfig,
+    state: StackState,
     dltime: TdmaTime,
 
     /// When we receive a message, and it needs to be acknowledged, we store it here for later
@@ -81,10 +98,11 @@ pub struct Llc {
 }
 
 impl Llc {
-    pub fn new(config: SharedConfig) -> Self {
+    pub fn new(config: SharedConfig, state: StackState) -> Self {
         Self {
             dltime: TdmaTime::default(),
             config,
+            state,
             scheduled_out_acks: VecDeque::new(),
             outbound_messages: VecDeque::new(),
             outbound_udata_messages: VecDeque::new(),
@@ -207,10 +225,9 @@ impl Llc {
         };
 
         let mut pdu_buf = BitBuffer::new_autoexpand(32);
-        let pdu = BlUdata { has_fcs: false };
+        let pdu = BlUdata { has_fcs: prim.fcs_flag };
         pdu.to_bitbuf(&mut pdu_buf);
-        let sdu_len = prim.tl_sdu.get_len_remaining();
-        pdu_buf.copy_bits(&mut prim.tl_sdu, sdu_len);
+        Self::append_tl_sdu(&mut pdu_buf, &mut prim.tl_sdu, prim.fcs_flag);
         pdu_buf.seek(0);
         tracing::debug!("-> {:?} sdu {}", pdu, pdu_buf.dump_bin());
 
@@ -237,6 +254,21 @@ impl Llc {
         self.outbound_udata_messages.push_back(sapmsg);
     }
 
+    /// Appends the TL-SDU (from its current position) to the LLC PDU, followed by the
+    /// FCS computed over that TL-SDU if requested (clause 22.3.1.5).
+    fn append_tl_sdu(pdu_buf: &mut BitBuffer, tl_sdu: &mut BitBuffer, with_fcs: bool) {
+        let fcs = if with_fcs {
+            Some(compute_fcs(tl_sdu, tl_sdu.get_pos(), tl_sdu.get_len()))
+        } else {
+            None
+        };
+        let sdu_len = tl_sdu.get_len_remaining();
+        pdu_buf.copy_bits(tl_sdu, sdu_len);
+        if let Some(fcs) = fcs {
+            pdu_buf.write_bits(fcs as u64, 32);
+        }
+    }
+
     /// Schedules a message that was not acked in time for a retransmission
     fn submit_for_acknowledged_transmission(queue: &mut MessageQueue, ack: &mut ExpectedInAck, dltime: TdmaTime) {
         // Clone the sapmsg. Make sure we set (or for retransmission: reset) timers properly
@@ -256,11 +288,14 @@ impl Llc {
             panic!()
         };
 
-        if prim.stealing_permission {
-            panic!("Can't send BL-DATA for STCH message");
-        }
         if prim.main_address.ssi_type == SsiType::Gssi {
-            panic!("Can't send BL-DATA for GSSI-addressed message. ");
+            // Acknowledged service to a group requires a slot grant for the low level presence
+            // indication (clause 23.5.2.2.7), which is not supported. No ACK could ever match.
+            tracing::warn!("rejecting BL-DATA for GSSI {}, use unacknowledged service", prim.main_address.ssi);
+            if let Some(tx_reporter) = prim.tx_reporter.take() {
+                tx_reporter.mark_discarded();
+            }
+            return;
         }
 
         // If an ack still needs to be sent, get the relevant expected sequence number
@@ -281,9 +316,7 @@ impl Llc {
                 ns,
             };
             pdu.to_bitbuf(&mut pdu_buf);
-            // Append SDU
-            let sdu_len = prim.tl_sdu.get_len_remaining();
-            pdu_buf.copy_bits(&mut prim.tl_sdu, sdu_len);
+            Self::append_tl_sdu(&mut pdu_buf, &mut prim.tl_sdu, prim.fcs_flag);
             pdu_buf.seek(0);
             tracing::debug!(ts=%self.dltime, "-> {:?} sdu {}", pdu, pdu_buf.dump_bin());
         } else {
@@ -293,9 +326,7 @@ impl Llc {
                 ns,
             };
             pdu.to_bitbuf(&mut pdu_buf);
-            // Append SDU
-            let sdu_len = prim.tl_sdu.get_len_remaining();
-            pdu_buf.copy_bits(&mut prim.tl_sdu, sdu_len);
+            Self::append_tl_sdu(&mut pdu_buf, &mut prim.tl_sdu, prim.fcs_flag);
             pdu_buf.seek(0);
             tracing::debug!(ts=%self.dltime, "-> {:?} sdu {}", pdu, pdu_buf.dump_bin());
         }
@@ -368,7 +399,8 @@ impl Llc {
         // Determine which type of TL-SDU we have
         let pdu_type = if let SapMsgInner::TmaUnitdataInd(prim) = &mut message.msg {
             let Some(pdu) = prim.pdu.as_ref() else {
-                panic!("no pdu");
+                tracing::warn!("rx_tma_unitdata_ind: no pdu");
+                return;
             };
             let Some(bits) = pdu.peek_bits(4) else {
                 tracing::warn!("insufficient bits: {}", pdu.dump_bin());
@@ -406,9 +438,8 @@ impl Llc {
             | LlcPduType::AlDisc => {
                 unimplemented_log!("LlcPduType Advanced Link: {}", pdu_type);
             }
-
-            _ => {
-                panic!();
+            LlcPduType::SuppLlcPdu | LlcPduType::L2SigPdu => {
+                unimplemented_log!("LlcPduType unsupported: {}", pdu_type);
             }
         }
     }
@@ -421,7 +452,8 @@ impl Llc {
             panic!();
         };
         let Some(mut pdu) = prim.pdu.take() else {
-            panic!("no pdu");
+            tracing::warn!("rx_tma_unitdata_ind_bl: no pdu");
+            return;
         };
         let Some(bits) = pdu.peek_bits(4) else {
             tracing::warn!("insufficient bits: {}", pdu.dump_bin());
@@ -479,10 +511,14 @@ impl Llc {
             }
         };
 
-        // If FCS is present, check it. If wrong, we bail here
-        if has_fcs && !fcs::check_fcs(&pdu) {
-            tracing::warn!("FCS check failed");
-            return;
+        // If FCS is present, check it and strip it from the TL-SDU (clause 22.3.1.5).
+        // check_fcs guarantees at least 32 bits remain when it passes.
+        if has_fcs {
+            if !fcs::check_fcs(&pdu) {
+                tracing::warn!("FCS check failed");
+                return;
+            }
+            pdu.set_raw_end(pdu.get_raw_end() - 32);
         }
 
         // If ns is present, we need to send an ACK
@@ -497,65 +533,69 @@ impl Llc {
             self.process_incoming_ack(prim.main_address, nr);
         }
 
-        if pdu_type == LlcPduType::BlAck || pdu_type == LlcPduType::BlAckFcs {
-            // No payload, no need to do anything further
-            if pdu.get_len_remaining() > 4 {
-                tracing::warn!("BL-ACK PDU with unexpected payload, ignoring extra bits: {}", pdu.dump_bin());
-            }
+        // Nothing to deliver to the service user (e.g. a plain BL-ACK)
+        if pdu.get_len_remaining() == 0 {
             return;
         }
 
-        // If unacknowledged data transfer service, we send a TL-UNITDATA indication
-        // to MLE. If acknowledged data transfer service, we send a TL-DATA indication
+        // BL-UDATA is delivered as TL-UNITDATA indication. BL-DATA, BL-ADATA and a BL-ACK carrying
+        // a TL-SDU (from the peer's TL-DATA response, clause 22.3.2.3 j) as TL-DATA indication.
         pdu.set_raw_start(pdu.get_raw_pos());
-        let s = if pdu_type == LlcPduType::BlUdata || pdu_type == LlcPduType::BlUdataFcs {
-            // Unacknowledged data transfer service
-            let m = TlaTlUnitdataIndBl {
-                // address_type: 0, // TODO FIXME
-                main_address: prim.main_address,
-                link_id: 0,
-                endpoint_id: prim.endpoint_id,
-                new_endpoint_id: prim.new_endpoint_id,
-                css_endpoint_id: prim.css_endpoint_id,
-                tl_sdu: if pdu.get_len_remaining() > 0 { Some(pdu) } else { None },
-                scrambling_code: prim.scrambling_code,
-                fcs_flag: has_fcs,
-                air_interface_encryption: prim.air_interface_encryption,
-                chan_change_resp_req: prim.chan_change_response_req,
-                chan_change_handle: prim.chan_change_handle,
-                chan_info: prim.chan_info,
-                report: None, // TODO FIXME
-            };
-            SapMsg {
-                sap: Sap::TlaSap,
-                src: TetraEntity::Llc,
-                dest: TetraEntity::Mle,
-                msg: SapMsgInner::TlaTlUnitdataIndBl(m),
+        let s = match pdu_type {
+            LlcPduType::BlUdata | LlcPduType::BlUdataFcs => {
+                let m = TlaTlUnitdataIndBl {
+                    // address_type: 0, // TODO FIXME
+                    main_address: prim.main_address,
+                    link_id: 0,
+                    endpoint_id: prim.endpoint_id,
+                    new_endpoint_id: prim.new_endpoint_id,
+                    css_endpoint_id: prim.css_endpoint_id,
+                    tl_sdu: Some(pdu),
+                    scrambling_code: prim.scrambling_code,
+                    fcs_flag: has_fcs,
+                    aie_encryption: prim.aie_encryption,
+                    chan_change_resp_req: prim.chan_change_response_req,
+                    chan_change_handle: prim.chan_change_handle,
+                    chan_info: prim.chan_info,
+                    report: None, // TODO FIXME
+                };
+                SapMsg {
+                    sap: Sap::TlaSap,
+                    src: TetraEntity::Llc,
+                    dest: TetraEntity::Mle,
+                    msg: SapMsgInner::TlaTlUnitdataIndBl(m),
+                }
             }
-        } else {
-            // Acknowledged data transfer service
-            let m = TlaTlDataIndBl {
-                // address_type: 0, // TODO FIXME
-                main_address: prim.main_address,
-                link_id: 0,
-                endpoint_id: prim.endpoint_id,
-                new_endpoint_id: prim.new_endpoint_id,
-                css_endpoint_id: prim.css_endpoint_id,
-                tl_sdu: if pdu.get_len_remaining() > 0 { Some(pdu) } else { None },
-                scrambling_code: prim.scrambling_code,
-                fcs_flag: has_fcs,
-                air_interface_encryption: prim.air_interface_encryption,
-                chan_change_resp_req: prim.chan_change_response_req,
-                chan_change_handle: prim.chan_change_handle,
-                chan_info: prim.chan_info,
-                req_handle: 0, // TODO FIXME
-            };
-            SapMsg {
-                sap: Sap::TlaSap,
-                src: TetraEntity::Llc,
-                dest: TetraEntity::Mle,
-                msg: SapMsgInner::TlaTlDataIndBl(m),
+            LlcPduType::BlAdata
+            | LlcPduType::BlAdataFcs
+            | LlcPduType::BlData
+            | LlcPduType::BlDataFcs
+            | LlcPduType::BlAck
+            | LlcPduType::BlAckFcs => {
+                let m = TlaTlDataIndBl {
+                    // address_type: 0, // TODO FIXME
+                    main_address: prim.main_address,
+                    link_id: 0,
+                    endpoint_id: prim.endpoint_id,
+                    new_endpoint_id: prim.new_endpoint_id,
+                    css_endpoint_id: prim.css_endpoint_id,
+                    tl_sdu: Some(pdu),
+                    scrambling_code: prim.scrambling_code,
+                    fcs_flag: has_fcs,
+                    aie_encryption: prim.aie_encryption,
+                    chan_change_resp_req: prim.chan_change_response_req,
+                    chan_change_handle: prim.chan_change_handle,
+                    chan_info: prim.chan_info,
+                    req_handle: 0, // TODO FIXME
+                };
+                SapMsg {
+                    sap: Sap::TlaSap,
+                    src: TetraEntity::Llc,
+                    dest: TetraEntity::Mle,
+                    msg: SapMsgInner::TlaTlDataIndBl(m),
+                }
             }
+            _ => unreachable!("not basic link"),
         };
 
         queue.push_back(s);
@@ -783,28 +823,28 @@ impl TetraEntityTrait for Llc {
         }
     }
 
-    fn tick_start(&mut self, _queue: &mut MessageQueue, ts: TdmaTime) {
-        self.dltime = ts;
+    fn tick_start(&mut self, _queue: &mut MessageQueue) {
+        self.dltime = self.state.get_dl_time();
     }
 
-    fn tick_end(&mut self, queue: &mut MessageQueue, _ts: TdmaTime) -> bool {
-        let mut had_activity = false;
+    fn tick_end(&mut self, queue: &mut MessageQueue) {
+        let mut _had_activity = false;
 
         // Step 1 / 4: Check if we have any transmitted messages that were not acked within the expected window
         // Schedule a retransmission if appropriate.
-        had_activity |= self.submit_retransmissions_to_umac(queue);
+        _had_activity |= self.submit_retransmissions_to_umac(queue);
 
         // Step 2 / 4: Check if there are any messages that were not yet sent down, that we can now send down the stack
         // Messages may be kept since the target SSI has not yet acked them . If the link is now free, we can send the message down and register that we expect an ACK for it.
-        had_activity |= self.submit_free_messages_to_umac(queue);
+        _had_activity |= self.submit_free_messages_to_umac(queue);
 
         // Step 3 / 4: Check if any unsent ACKs are still here
         // Take oldest element from scheduled_out_acks, and remove it from the list
-        had_activity |= self.submit_ack_replies_to_umac(queue);
+        _had_activity |= self.submit_ack_replies_to_umac(queue);
 
         // Step 4 / 4: Send any U-DATA messages
-        had_activity |= self.submit_udata_msgs_to_umac(queue);
+        _had_activity |= self.submit_udata_msgs_to_umac(queue);
 
-        had_activity
+
     }
 }
