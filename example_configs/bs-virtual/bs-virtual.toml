@@ -34,9 +34,11 @@ subscribers = [
 ###############################################################################
 
 # OPTIONAL: voice playback. Calls from the backend to the subscribers above are decoded
-# (TETRA ACELP) and played on a sound card; simultaneous calls are mixed. Requires the ETSI codec
-# tables of the tetra-acelp crate, see crates/tetra-acelp/README.md.
-# [audio]
+# (TETRA ACELP, the external tetra-acelp crate) and played on a sound card; simultaneous
+# calls are mixed. Playback is off unless this section is present, as in this example; remove
+# the section to discard the voice. If the sound card cannot be opened, an error is logged and
+# the voice is discarded.
+[audio]
 # Output device: a case-insensitive part of its name. Omit for the system default device.
 # An unknown name logs the available devices.
 # output_device = "USB"

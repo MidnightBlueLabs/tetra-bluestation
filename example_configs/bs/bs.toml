@@ -4,7 +4,7 @@
 
 config_version = "0.7"
 
-# Stack operation mode: "Bs" (Base Station), "Ms" (Mobile Station), or "Mon" (Monitor)
+# Stack operation mode. Always "Bs" (Base Station) for bluestation-bs.
 stack_mode = "Bs"
 
 # Name of this base station. Required for air interface encryption, whose approval applies
@@ -31,6 +31,8 @@ backend = "SoapySdr"
 # DEBUG/TESTING code. Capture files get large quickly.
 # dl_tx_file = "./dl_output.bin"    # Debugging; uncomment to save generated DL RF samples to file
 # ul_rx_file = "./ul_output.bin"    # Debugging; uncomment to save received UL RF samples to file
+# ul_input_file = "./ul_input.bin"  # Testing; read the uplink from this file instead of the radio
+# dl_input_file = "./dl_input.bin"  # Testing; transmit this file, repeated, instead of the stack's downlink
 
 [phy_io.soapysdr]
 # Transmit tx(dl) and rx(ul) frequencies in Hz
@@ -38,8 +40,11 @@ backend = "SoapySdr"
 tx_freq = 438025000
 rx_freq = 433025000
 
-# Adjust if your SDR has a non-negligible tuning error
+# Adjust if your SDR has a non-negligible tuning error (default 0.0)
 # ppm_err = 0.0
+
+# RX and TX sample rate in Hz. If not specified, the device-specific default is used.
+# sample_rate = 1000000
 
 ################################################################################################
 ## OPTIONAL: specific device, antenna, gain selection                                         ##
@@ -55,6 +60,10 @@ rx_freq = 433025000
 # device = "driver=plutosdr,uri=ip:192.168.42.42"
 # To select a LimeSDR with a given serial number (check with SoapySDRUtil --find):
 # device = "driver=lime,serial=123456789"
+
+# Optional channel numbers, to override the device-specific defaults
+# rx_channel = 0
+# tx_channel = 0
 
 # Optional antenna selection to override device-specific defaults
 # Check antenna names with SoapySDRUtil --probe
@@ -104,36 +113,32 @@ colour_code = 1
 
 # OPTIONAL: Additional cell parameters
 # WIP; uncomment and configure as needed, many are not currently implemented,
-# defaults should be fine
+# defaults should be fine. The values shown in comments are the defaults.
 
 # Neighbor cell broadcast settings
 # neighbor_cell_broadcast = 0
 
-# Cell load (Channel Allocation) - current load
-# cell_load_ca = 0
-
 # Late entry support - allows joining ongoing group calls
-# late_entry_supported = true
+# late_entry_supported = false
 
-# Subscriber class - defines which MS classes can access this cell
+# Subscriber class - defines which MS classes can access this cell (bitmap, default all)
 # subscriber_class = 0xFFFF
 
-# Registration and mobility features
-# registration = true
-# deregistration = true
+# Mobility features. Registration and deregistration are always enabled and cannot be set.
 # priority_cell = false
 # no_minimum_mode = false
 # migration = false
 
 # Service availability flags
+# system_wide_services defaults to false; this example enables it.
 system_wide_services = true  # If false, radios will operate in fallback mode (ignored when Brew enabled)
 voice_service = true
-# circuit_mode_data_service = true
-# sndcp_service = true
+# circuit_mode_data_service = false
+# sndcp_service = false
 # advanced_link = false
 
-# System code (0-15) - identifies the TETRA system version
-# system_code = 0
+# System code (0-15) - identifies the TETRA system version. 3 = ETSI EN 300 392-2 V3.1.1
+# system_code = 3
 
 # Accept class 1 registrations if the initial subscriber-service query cannot
 # be answered (unavailable or timeout). Explicit refusals and authentication
@@ -164,6 +169,7 @@ voice_service = true
 # This overrides any settings in brew section, if enabled.
 # Also, incoming brew traffic on those ranges will be dropped
 # Range end is INCLUSIVE, so the range end number IS inside the ranges
+# Default if omitted: [[0, 90]]
 local_ssi_ranges = [
     [0, 90],
 ]
@@ -209,13 +215,16 @@ security_class = 1
 
 # [brew]
 
-# Server address
+# Required: host, tls, username and password. All other fields are optional.
+
+# Server address (port defaults to 443)
 # host = "core.tetrapack.online"
 # port = 443
 
-# Use TLS (wss:// / https://)
+# Use TLS (wss:// / https://). No default: it must be set.
 # tls = true
 # Optional private CA certificate in PEM format (requires TLS).
+# If not supplied, your system CA store will be used. 
 # ca_cert = "./ca-cert.pem"
 
 # HTTP auth credentials. The username is a string and must not contain ':'.
@@ -261,8 +270,10 @@ use_tls = false
 # ca_cert = "./ca-cert.pem"
 authorizations = ["Telemetry", "ControlSendSds", "ControlLst"]
 
-# Subscriber service — answers authentication, group-store and CCK queries.
+# Subscriber service — answers authentication, group-store, CCK and subscriber-store queries.
 # See example_configs/subscriber-service/subscriber-service.toml.
+# usage selects which queries this BS sends; the service must authorize them for this BS.
+# Also available: "SubscriberStoreQuery" (the subscriber list).
 [[netcom]]
 host = "localhost"
 port = 9003

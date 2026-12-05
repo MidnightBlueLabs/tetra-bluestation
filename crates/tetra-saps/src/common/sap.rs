@@ -20,8 +20,10 @@ pub enum Sap {
 
     /// UMAC/LLC
     TmaSap,
+
     // TmbSap, // UMAC/ TLB-SAP, broadcast, merged with TLB-SAP in TLMB-SAP
     // TmcSap, // UMAC/ TLC-SAP, mgmt, merged with TLC-SAP in TLMC-SAP
+
     /// TMD-SAP for circuit mode traffic between the upper MAC and the U-plane (clause 20.4.4).
     TmdSap, // Uplane
 

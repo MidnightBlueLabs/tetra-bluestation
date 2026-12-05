@@ -1,9 +1,17 @@
 # Infrastructure helper
 
-`infra_helper` creates a private certificate authority (CA), service
-certificates and a random password for every link between nodes. It is a Rust
-workspace binary and needs OpenSSL 1.1.1+ on `PATH`. Use this helper for all
-certificate and credential generation.
+## Purpose
+
+`infra_helper` is an offline, interactive provisioning tool for a BlueStation network. From
+a few answers (which services, hostnames, MCC/MNC, radio settings) it creates a private
+certificate authority (CA), a CA-signed certificate for every server, a random password
+for every link between nodes, and a ready-to-run config folder per node. Use it for all
+certificate and credential generation. It never starts or contacts a service.
+
+It is a Rust workspace binary and needs OpenSSL 1.1.1+ on `PATH`. Everything it knows is
+kept in one file, `secrets.toml`, from which all node files can be regenerated.
+
+## Basic usage
 
 ```sh
 cargo build --release -p infra_helper
@@ -19,9 +27,74 @@ infra_helper show       # list nodes (never prints secrets)
 infra_helper generate-configs  # create or update per-node configs from saved settings
 ```
 
-Everything is stored in `./my_infra/secrets.toml` (mode 600). Use `-d DIR` or
-`BLUESTATION_INFRA_DIR` for another directory. The directory is ignored by Git.
-Keep it private: it contains the CA key, all service private keys and all passwords.
+Typical workflow:
+- `infra_helper init` to initalize your infrastructure
+- `infra_helper add bs` for each base station you want to add
+- `infra_helper generate-configs` to generate the config files you can pass to the binaries
+
+You can re-run `generate-configs` again after every later change; it writes only what changed and lists
+the nodes to restart. Each node folder contains a `RUN.txt` with its start command.
+`generate-configs` reads the examples in `./example_configs`, so run it from the repository
+root or pass `--example-config` to take different config files as the basis. 
+
+| Command | Purpose |
+| --- | --- |
+| `init` | Create the CA, choose the services (subscriber service, network core, control), set MCC/MNC. |
+| `add bs\|subscriber-service\|network-core\|control` | Add one node, with credentials for every link it takes part in. |
+| `remove <id>` | Delete a node, its keys, its links and its config folder (asks first). |
+| `approve-aie [--aie-algs TEA1,TEA3]` | Approve or revoke air interface encryption for all base stations. |
+| `add-ms` | Save one subscriber record for the subscriber service. |
+| `generate-configs [--example-config DIR] [--overwrite]` | Write or update the node folders. |
+| `show` | List nodes, certificate expiry and approvals, without secrets. |
+| `generate-credential [--format line\|client]` | Print a salted Argon2 credential; needs no infrastructure directory. |
+
+## Connectivity
+
+The helper itself has no network connections. It sets up the links between the nodes,
+with TLS and authentication enabled on every one:
+
+| Node | Connects to |
+| --- | --- |
+| Base station (`bs01`...) | Subscriber service (Netcom), network core (Brew, Basic Auth) or TetraPack instead (Brew, Digest Auth), control (Netcom). |
+| Subscriber service (`ss01`) | Control (Netcom). |
+| Network core (`nc01`) | Control (Netcom). |
+| Control (`ctl01`) | Nothing: it only accepts connections. |
+
+Each link has a username (the client's node id), a random password and the
+authorizations its server grants (see [What is generated](#what-is-generated)). Only
+defined nodes get folders and links, and one server of each type is supported. Default
+ports are control 9002, subscriber service 9003 and network core 9005.
+
+## Configuration
+
+Options:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `-d <dir>` (global) | `$BLUESTATION_INFRA_DIR`, else `./my_infra` | Directory holding `secrets.toml`. Not used by `generate-credential`. |
+| `generate-configs --example-config` | `./example_configs` | Directory with the per-service example config folders. |
+| `generate-configs --overwrite` | off | Also replace existing main configs and databases by the examples. |
+| `approve-aie --aie-algs` | as approved before, else asked | Algorithms to approve, e.g. `TEA1,TEA3`. |
+
+The helper is driven by prompts, not by a config file. Its state is `secrets.toml`
+(mode 600, in a directory of mode 700, ignored by Git). Keep it private: it contains the
+CA key, all service private keys and all passwords. It is written atomically under a lock
+file (`.infra-helper.lock`); remove a stale one only if no helper is running. Edit it
+only for the fields marked as editable; the rest is managed by the commands.
+
+| Key | Purpose |
+| --- | --- |
+| `version` | Schema version, currently `1`. |
+| `[ca]` | `cert` and `key` of the private CA, created by `init`. Never exported. |
+| `[network]` | `mcc` and `mnc`, asked by `init`. Editable; regenerate with `--overwrite`, which revokes encryption approvals. |
+| `[nodes.<id>]` | Per node: `type`, `host` (must match what clients connect to), `cert`, `key`, `not_after`; for base stations `[radio]` (device, band, carrier, offset, duplex spacing, reverse operation) and `[aie]`; for control `web_admin_password_hash` and `[web_certificate]`. |
+| `[[links]]` | Per link: `from`, `to`, `username`, `password`, `password_hash`, `authorizations`. Edit `authorizations` to restrict a client, then regenerate. |
+| `[subscriber_service]` | `allow_when_unavailable` and `allow_unknown`, applied to the base station and subscriber service configs. |
+| `[tetrapack]` | `username` and `password` of a TetraPack account, used instead of a network core. |
+| `[[subscribers]]` | Records from `add-ms`: `ssi`, `tei`, `enabled`, `key_k`, `groups`. |
+| `[aie]` | Infrastructure-wide approval of air interface encryption: `algs` and `approval`. |
+
+The sections below describe what is generated and each command in detail.
 
 ## What is generated
 

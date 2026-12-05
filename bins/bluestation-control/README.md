@@ -1,19 +1,113 @@
-# bluestation-control
+# Control service
 
-Control service of a BlueStation network. Base stations, subscriber services and network cores
-connect to it over Netcom and feed it telemetry. The service keeps the state of every node, logs
-history to SQLite, and lets operators inspect and control the network from a web dashboard.
-Without a `[web]` section the service runs headless, only logging to the database.
+## Purpose
 
+The control service is the operator's view of a BlueStation network. Base stations, subscriber
+services and network cores connect to it over Netcom and feed it telemetry. It keeps the state
+of every node, logs history to SQLite, and lets operators inspect the network and send
+commands from a web dashboard. Without a `[web]` section it runs headless, only logging to the
+database. The executable is called `bluestation-control-service`.
+
+## Basic usage
+
+Start it with one TOML configuration file; log output goes to stdout (`RUST_LOG` selects the
+level, default `info`) and it runs until Ctrl-C or SIGTERM:
+
+```sh
+bluestation-control-service /path/to/control.toml
+bluestation-control-service --list-themes [control.toml]   # dashboard themes found, then exit
 ```
-bluestation-control-service control.toml
-bluestation-control-service --list-themes [control.toml]   # dashboard themes found
+
+or from the source tree: `cargo run --release -p bluestation-control -- control.toml`.
+Relative file paths in the config, including the database, resolve from the directory of the
+config file. The dashboard is a cargo feature (`web`, on by default); a build without it can
+only run headless.
+
+**Generating a config.** `infra_helper` is the recommended way to set up the service as part
+of a network. `infra_helper init` offers to create the control service and asks for a password
+for the dashboard user `admin` (leave it empty for a headless service); `infra_helper add
+control` adds it later. `generate-configs` writes the node folder (`ctl01/`) with
+`control.toml`, `authorized-clients.toml` (every node the helper linked to it), its TLS
+certificate and key, the dashboard certificate, and a `RUN.txt` with the start command and the
+dashboard URL. Import `ca-cert.pem` into your browser to trust the dashboard. The `control.toml`
+itself is only seeded from the example, so your edits are kept; the authorized clients file and
+certificates are regenerated. See the [infra_helper README](../infra_helper/README.md).
+Without the helper, copy the
+[example config](../../example_configs/control/control.toml) and
+[example clients file](../../example_configs/control/authorized-clients.toml), and create
+entries with:
+
+```sh
 infra_helper generate-credential                   # username:<argon2 hash> line for [web] users
 infra_helper generate-credential --format client   # [[client]] entry for the authorized clients file
 ```
 
-See [`example_configs/control/control.toml`](../../example_configs/control/control.toml) and
-[`example_configs/control/authorized-clients.toml`](../../example_configs/control/authorized-clients.toml).
+## Connectivity
+
+The control service only serves; it makes no outgoing connections.
+
+- **Nodes (Netcom server, `listen`):** base stations, subscriber services and network cores
+  connect to it with a `[[netcom]]` entry pointing at it. They authenticate with HTTP Basic Auth
+  against the Argon2 hashes in the authorized clients file, over TLS when `cert` and `key` are
+  set (the nodes then need `use_tls = true`, and `ca_cert` for a private CA). A node that sends
+  nothing for 45 seconds is dropped. What the service may do at a node is decided by the node:
+  its `[[netcom]] authorizations` must grant `Telemetry`, and for a base station optionally
+  `ControlSendSds` and `ControlLst`. The control service itself grants its peers nothing.
+- **Operators (web dashboard, `[web] listen`):** HTTPS when `[web] cert` and `key` are set,
+  plain HTTP otherwise (then keep it on a loopback address or behind a TLS-terminating proxy).
+  Users sign in with a username and password from `[web] users`.
+- **Storage:** a SQLite database file.
+
+## Configuration
+
+An annotated example is in
+[example_configs/control/control.toml](../../example_configs/control/control.toml). Unknown
+fields are rejected. Relative paths (`authorized_clients_file`, `cert`, `key`, `database.path`,
+`web.cert`, `web.key` and `web.themes_dir`) resolve from the directory of the config file,
+absolute paths are kept.
+
+### Main config
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `listen` | `"127.0.0.1:9002"` | Address (`host:port`) on which nodes connect. Use `0.0.0.0:<port>` to accept remote nodes. |
+| `authorized_clients_file` | none | Nodes that may connect (see below). Exactly one of this and `allow_anonymous` must be set. |
+| `allow_anonymous` | `false` | Development only, instead of the clients file: accept any node without credentials. Such nodes are forgotten when they disconnect. |
+| `cert`, `key` | none | PEM server certificate chain and private key for the node listener. Both or neither; setting them serves TLS (`wss`). |
+| `[database]` | see below | Optional table. |
+| `[web]` | absent | Optional table; without it the service runs headless. |
+
+### `[database]`
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `path` | `"./control.sqlite"` | SQLite database with the telemetry, connection and command history. Created if missing. |
+| `dont_log_client_systemstate` | `false` | Do not store the periodic `SystemState` samples of the nodes (one per node every 5 s). The dashboard then only shows the samples received since startup. |
+
+### `[web]`
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `listen` | `"127.0.0.1:8443"` | Address of the dashboard. |
+| `cert`, `key` | none | PEM certificate chain and private key for HTTPS. Both or neither. With them the session cookie is `Secure`. |
+| `users` | required | Dashboard users as `"username:<argon2 hash>"` strings, at least one, unique usernames. Print one with `infra_helper generate-credential`. |
+| `session_idle_timeout_secs` | `1800` | A session ends after this much inactivity. At least 1. |
+| `session_max_lifetime_secs` | `43200` | A session ends after this time at the latest. At least 1. |
+| `theme` | `"daylight"` | Dashboard theme by name (lowercase letters, digits and `-`): built in `daylight` or `classic`, or one in `themes_dir`. See [Themes](#themes). |
+| `themes_dir` | none | Folder of additional themes, one sub-folder per theme. A theme there overrides a built-in theme of the same name. |
+
+### Authorized clients file
+
+A list of `[[client]]` entries, the format shared by all servers. Every declared node is shown
+on the dashboard from startup on and remembered in the database.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `username` | required | Basic Auth username of the node's `[[netcom]]` entry for this service; also the node's permanent key in the dashboard and database. Non-empty, without `:`, unique. A number is accepted. |
+| `password_hash` | required | Salted Argon2 hash (`$argon2id$...`) of the node's password. |
+| `label` | the username | Display name. |
+| `node_type` | required | `"BaseStation"`, `"SubscriberService"` or `"NetworkCore"`. A node reporting another type is refused; `"Control"` is rejected. |
+| `authorizations` | required | Must be `[]`: the control service grants its peers nothing. |
 
 ## Nodes
 

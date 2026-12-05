@@ -6,10 +6,10 @@
 //!
 //! Everything lives in [`bluestation_bs`], which re-exports the contents of its submodules:
 //!
-//! - Configuration, fixed at startup: [`StackConfig`](bluestation::StackConfig), read from TOML
-//!   by [`parsing`](bluestation::parsing) and shared read-only as
-//!   [`SharedConfig`](bluestation::SharedConfig).
-//! - Runtime state, changed while the stack runs: [`StackState`](bluestation::StackState),
+//! - Configuration, fixed at startup: [`StackConfig`](bluestation_bs::StackConfig), read from TOML
+//!   by [`parsing`](bluestation_bs::parsing) and shared read-only as
+//!   [`SharedConfig`](bluestation_bs::SharedConfig).
+//! - Runtime state, changed while the stack runs: [`StackState`](bluestation_bs::StackState),
 //!   shared by the entities on the stack thread.
 
 pub mod bluestation_bs;

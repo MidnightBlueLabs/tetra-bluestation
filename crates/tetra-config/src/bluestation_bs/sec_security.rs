@@ -27,19 +27,21 @@ TETRA BlueStation: air interface encryption approval
 
 BlueStation supports TETRA authentication out of the box. Air interface
 encryption with the TETRA Encryption Algorithms (TEA1, TEA2, TEA3) is only
-used after you explicitly approve it for a base station.
+used after you explicitly approve it for your set of base stations.
 
-The TEA algorithms may only be used by parties that are licensed to do so.
-Their use may additionally be restricted by export control and
-telecommunications regulations in your jurisdiction.
+Especially relevant is that on a HAM radio license, operating using 
+encryption is generally forbidden. Authentication may be fine. 
 
-By approving, you confirm that you are licensed to use the TEA algorithm(s)
-you enable for this base station, and that you will only use them within the
-terms of that license.
+By approving, you confirm that:
+- You are aware of limitations on the use of encryption in refuses
+- You can legally use the TEA algorithm(s)
 
+Please note:
 Use of TetraPack with an encryption-enabled configuration is disabled: a base
 station configured with security class 3 refuses to connect to the TetraPack
-Brew endpoint (core.tetrapack.online).";
+Brew endpoint (core.tetrapack.online).
+
+You can run this command again to change or withdraw use of AIE algorithms.";
 
 /// The operator types this to approve.
 pub const AIE_CONSENT_PHRASE: &str = "I am licensed to use the selected TETRA encryption algorithms";
