@@ -3,7 +3,7 @@ FROM ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main
 RUN dpkg --add-architecture arm64 && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        cmake git g++ && \
+        cmake git g++ libasound2-dev:arm64 && \
     rm -rf /var/lib/apt/lists/*
 
 RUN git clone https://github.com/pothosware/SoapySDR.git --branch soapy-sdr-0.8.1 && \

@@ -18,30 +18,36 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            bin_path: target/x86_64-unknown-linux-gnu/release/bluestation-bs
-            build_cmd: cargo build --release --target x86_64-unknown-linux-gnu -p bluestation-bs --bin bluestation-bs
-            artifact_name: bluestation-bs-x86_64
+            build_tool: cargo
+            suffix: x86_64
 
           - target: aarch64-unknown-linux-gnu
-            bin_path: target/aarch64-unknown-linux-gnu/release/bluestation-bs
-            build_cmd: cross build --release --target aarch64-unknown-linux-gnu -p bluestation-bs --bin bluestation-bs
-            artifact_name: bluestation-bs-aarch64-generic
+            build_tool: cross
+            suffix: aarch64-generic
 
           - target: aarch64-unknown-linux-gnu
-            bin_path: target/aarch64-unknown-linux-gnu/release/bluestation-bs
-            build_cmd: cross build --release --target aarch64-unknown-linux-gnu -p bluestation-bs --bin bluestation-bs
-            artifact_name: bluestation-bs-rpi4
+            build_tool: cross
+            suffix: rpi4
             cpu_rustflags: "-C target-cpu=cortex-a72"
 
           - target: aarch64-unknown-linux-gnu
-            bin_path: target/aarch64-unknown-linux-gnu/release/bluestation-bs
-            build_cmd: cross build --release --target aarch64-unknown-linux-gnu -p bluestation-bs --bin bluestation-bs
-            artifact_name: bluestation-bs-rpi5
+            build_tool: cross
+            suffix: rpi5
             cpu_rustflags: "-C target-cpu=cortex-a76"
+
+    env:
+      # package:binary pairs; bluestation-mon is intentionally not released
+      ALL_BINS: >-
+        bluestation-bs:bluestation-bs
+        bluestation-bs-virtual:bluestation-bs-virtual
+        bluestation-control:bluestation-control-service
+        bluestation-network-core:bluestation-network-core
+        bluestation-subscriber-service:bluestation-subscriber-service
+        infra_helper:infra_helper
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -71,16 +77,30 @@ jobs:
           pkg-config --modversion SoapySDR
 
       - name: Build
-        run: ${{ matrix.build_cmd }}
+        run: |
+          args=""
+          for pair in $ALL_BINS; do args="$args -p ${pair%%:*}"; done
+          ${{ matrix.build_tool }} build --release --target ${{ matrix.target }} $args
+          mkdir dist
+          for pair in $ALL_BINS; do
+            bin="${pair##*:}"
+            cp "target/${{ matrix.target }}/release/$bin" "dist/$bin"
+          done
+          cp -r example_configs dist/
+          rm -r dist/example_configs/mon
 
-      - name: Rename binary
-        run: cp ${{ matrix.bin_path }} ${{ matrix.artifact_name }}
+      - name: Package
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          cd dist
+          zip -r "../bluestation-bs-$VERSION-$SHORT_SHA-${{ matrix.suffix }}.zip" *
 
-      - name: Upload binary
-        uses: actions/upload-artifact@v4.6.0
+      - name: Upload package
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
+          path: bluestation-bs-*.zip
+          archive: false
 
   release:
     name: Publish latest release
@@ -89,7 +109,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7
 
       - name: Read version from Cargo.toml
         id: version
@@ -100,13 +120,13 @@ jobs:
           echo "name=v$VERSION-$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Download all binaries
-        uses: actions/download-artifact@v4.2.1
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2.3.2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.name }}
