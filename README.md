@@ -11,11 +11,14 @@ It's currently in beta, it should be largely functional but is by no means featu
 
 ## Getting started
 
-Build and configure a network with [`infra_helper`](bins/infra_helper/README.md). It is the
-recommended starting point: from a few prompts it creates your private infrastructure CA, 
-certificates for the various services, credentials for authorizing access to those services,
-and a ready-to-run config folder per node (with a `RUN.txt` holding the start command). 
-Start there, then adjust the generated configs.
+Follow our [Getting Started guide](wiki/Home.md). It broadly involves the following steps:
+
+- Determine which frequencies and country/network code you'll use. Ensure the legality of use - emitting RF signals is strictly regulated. 
+- Use `infra_helper init` to set the basic parameters and security configuration of your base station and/or larger network. 
+- Use `infra_helper add bs` to then add one or more base stations to your setup.
+- Use `infra_helper generate-configs` to then automatically generate base config files for your setup.
+- Run your base station (`bluestation-bs`) and optionally, other infrastructure components (subscriber service, network core, control panel)
+
 
 ## Binaries
 
@@ -33,16 +36,19 @@ Each binary lives in `bins/<name>/`, with a README on its purpose, usage and con
 
 ## Documentation
 
-Project features source-level documentation which can be generated using `cargo doc-local`. 
-READMEs are available for the various binaries, and separate documentation is maintained in a wiki:
+Project features source-level documentation which can be generated using `cargo doc-local`, and is published for `main` at
+https://midnightbluelabs.github.io/tetra-bluestation/ (workflow `.github/workflows/publish-docs.yml`).
+READMEs are available for the various binaries. The Getting Started guide is kept in the
+[`wiki/`](wiki/Home.md) folder and published to the project's
+[GitHub wiki](https://github.com/MidnightBlueLabs/tetra-bluestation/wiki) from `main`.
 
-https://github.com/MidnightBlueLabs/tetra-bluestation-docs/wiki
-
-The wiki contains:
-- Hardware and SDR considerations 
-- Configuration file reference and examples  
-- Build and runtime instructions   
-- Practical notes 
+The guide covers:
+- Planning your base station and infrastructure
+- Hardware selection
+- Software installation (Ubuntu, Debian/Raspberry Pi OS, SDR drivers, prebuilt binaries, building from source)
+- Configuring your mobile radios
+- Configuring BlueStation with `infra_helper`, including remote hosts
+- Running BlueStation, including as system services
 
 ## Acknowledgements
 
