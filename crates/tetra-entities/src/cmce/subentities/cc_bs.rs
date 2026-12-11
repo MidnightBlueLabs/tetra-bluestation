@@ -170,7 +170,7 @@ impl CcBsSubentity {
         }
     }
 
-    fn build_sapmsg_stealing(sdu: BitBuffer, address: TetraAddress, ts: u8) -> SapMsg {
+    fn build_sapmsg_stealing(sdu: BitBuffer, address: TetraAddress, ts: u8, reporter: Option<TxReporter>) -> SapMsg {
         // For FACCH stealing on traffic channel, must specify target timeslot
         let mut timeslots = [false; 4];
         timeslots[(ts - 1) as usize] = true;
@@ -198,7 +198,7 @@ impl CcBsSubentity {
                 stealing_repeats_flag: false,
                 chan_alloc: Some(chan_alloc),
                 main_address: address,
-                tx_reporter: None,
+                tx_reporter: reporter,
             }),
         }
     }
@@ -1391,6 +1391,7 @@ impl CcBsSubentity {
         } else {
             vec![(call.caller_addr(), call.ul_ts()), (call.callee_addr(), call.callee_ts())]
         };
+        let mut reporters = Vec::with_capacity(legs.len());
         for (addr, party_ts) in legs {
             let d_release = DRelease {
                 call_identifier: call_id,
@@ -1402,11 +1403,13 @@ impl CcBsSubentity {
             let mut sdu = BitBuffer::new_autoexpand(20);
             d_release.to_bitbuf(&mut sdu).expect("Failed to serialize DRelease");
             sdu.seek(0);
+            let reporter = TxReporter::new_unacked();
             let msg = if on_traffic {
-                Self::build_sapmsg_stealing(sdu, addr, party_ts)
+                Self::build_sapmsg_stealing(sdu, addr, party_ts, Some(reporter.clone()))
             } else {
-                Self::build_sapmsg(sdu, None, addr, Layer2Service::Unacknowledged, None)
+                Self::build_sapmsg(sdu, None, addr, Layer2Service::Unacknowledged, Some(reporter.clone()))
             };
+            reporters.push(reporter);
             queue.push_back(msg);
         }
 
@@ -1420,9 +1423,7 @@ impl CcBsSubentity {
             );
         }
 
-        // Defer teardown so the stolen D-RELEASE goes out. finalize_release only emits Brew
-        // group notifications for group circuits, so an individual call stays inert there.
-        self.circuits.begin_release(call_id);
+        self.circuits.begin_release(call_id, reporters);
     }
 
     /// Floor holder of a simplex individual call released. Send D-TX CEASED to the on-air
@@ -1452,7 +1453,7 @@ impl CcBsSubentity {
             let mut sdu = BitBuffer::new_autoexpand(25);
             d_tx_ceased.to_bitbuf(&mut sdu).expect("Failed to serialize DTxCeased");
             sdu.seek(0);
-            queue.push_back(Self::build_sapmsg_stealing(sdu, addr, ts));
+            queue.push_back(Self::build_sapmsg_stealing(sdu, addr, ts, None));
         }
 
         tracing::info!("individual call_id={} floor released", call_id);
@@ -1531,7 +1532,7 @@ impl CcBsSubentity {
         let mut sdu = BitBuffer::new_autoexpand(50);
         d_tx_granted.to_bitbuf(&mut sdu).expect("Failed to serialize DTxGranted");
         sdu.seek(0);
-        queue.push_back(Self::build_sapmsg_stealing(sdu, target, ts));
+        queue.push_back(Self::build_sapmsg_stealing(sdu, target, ts, None));
     }
 
     pub fn route_xx_deliver(&mut self, _queue: &mut MessageQueue, mut message: SapMsg) {
@@ -1637,7 +1638,7 @@ impl CcBsSubentity {
                     }
 
                     // Clean up call state, which also drops the cached setup and frees the slot
-                    self.circuits.begin_release(call_id);
+                    self.circuits.begin_release(call_id, vec![]);
                     self.circuits.destroy_circuit(call_id);
                 }
 
@@ -1657,9 +1658,8 @@ impl CcBsSubentity {
 
     /// Release a group call. Moves it to Releasing immediately so it cannot be re-keyed or
     /// reused, steals one D-RELEASE onto the traffic channel, and leaves the teardown to the
-    /// circuit manager's FinalizeRelease command. The circuit and timeslot stay allocated
-    /// until then, which lets the stolen D-RELEASE transmit before the slot leaves traffic
-    /// mode. With no cached D-SETUP there is no D-RELEASE to send, so it tears down at once.
+    /// circuit manager's FinalizeRelease command after the D-RELEASE finishes transmitting.
+    /// With no cached D-SETUP there is no D-RELEASE to send, so it tears down at once.
     fn release_call(&mut self, queue: &mut MessageQueue, call_id: u16, disconnect_cause: DisconnectCause) {
         let Some(call) = self.circuits.live_group_circuit(call_id) else {
             return;
@@ -1669,12 +1669,13 @@ impl CcBsSubentity {
         match self.circuits.take_setup(call_id) {
             Some(cached) => {
                 let sdu = Self::build_d_release_from_d_setup(&cached.pdu, disconnect_cause);
-                queue.push_back(Self::build_sapmsg_stealing(sdu, cached.dest_addr, ts));
-                self.circuits.begin_release(call_id);
+                let reporter = TxReporter::new_unacked();
+                queue.push_back(Self::build_sapmsg_stealing(sdu, cached.dest_addr, ts, Some(reporter.clone())));
+                self.circuits.begin_release(call_id, vec![reporter]);
             }
             None => {
                 tracing::warn!("No cached D-SETUP for call_id={}, cleaning up without D-RELEASE", call_id);
-                self.circuits.begin_release(call_id);
+                self.circuits.begin_release(call_id, vec![]);
                 self.finalize_release(queue, call_id);
             }
         }
@@ -1821,7 +1822,7 @@ impl CcBsSubentity {
         tracing::info!("-> {:?} sdu {}", d_tx_ceased, sdu.dump_bin());
 
         // Send via FACCH (stealing channel) so radios on the traffic channel hear the beep
-        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts);
+        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts, None);
         queue.push_back(msg);
 
         // Notify Brew to stop forwarding audio. Only a session Brew opened for this call has
@@ -1933,7 +1934,7 @@ impl CcBsSubentity {
         tracing::info!("-> {:?} sdu {}", d_tx_granted_individual, sdu.dump_bin());
 
         let requesting_addr = TetraAddress::new(requesting_party.ssi, SsiType::Issi);
-        let msg = Self::build_sapmsg_stealing(sdu, requesting_addr, ts);
+        let msg = Self::build_sapmsg_stealing(sdu, requesting_addr, ts, None);
         queue.push_back(msg);
 
         // ETSI 14.5.2.2.1 b): Send group D-TX GRANTED (GrantedToOtherUser) to GSSI
@@ -2358,7 +2359,7 @@ impl CcBsSubentity {
         tracing::info!("-> FACCH {:?} sdu {}", pdu, sdu.dump_bin());
 
         let dest_addr = TetraAddress::new(dest_gssi, SsiType::Gssi);
-        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts);
+        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts, None);
         queue.push_back(msg);
     }
 
@@ -2403,7 +2404,7 @@ impl CcBsSubentity {
         tracing::info!("-> FACCH {:?} sdu {}", pdu, sdu.dump_bin());
 
         let dest_addr = TetraAddress::new(dest_gssi, SsiType::Gssi);
-        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts);
+        let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts, None);
         queue.push_back(msg);
     }
 }

@@ -25,7 +25,7 @@ use tetra_pdus::umac::{
     pdus::{access_assign::AccessAssign, access_assign_fr18::AccessAssignFr18, mac_resource::MacResource},
     structs::base_frame_length::BaseFrameLength,
 };
-use tetra_saps::PhyBlockNum;
+use tetra_saps::{PhyBlockNum, TxReporter, TxState};
 use tetra_saps::{
     control::enums::communication_type::CommunicationType,
     tmv::{TmvUnitdataReqSlot, enums::logical_chans::LogicalChannel},
@@ -88,6 +88,38 @@ fn stch_resource() -> MacResource {
             ssi: 4321,
         }),
         ..Default::default()
+    }
+}
+
+#[test]
+fn test_release_stealing_does_not_survive_slot_reuse() {
+    for close_first in [false, true] {
+        let (mut sched, state) = get_testing_slotter();
+        open_test_circuit(&state, 2, 6);
+        sched.tick_start(sched.cur_dltime.add_timeslots(1));
+        let old_reporter = TxReporter::new_unacked();
+        sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr("00001111"), Some(old_reporter.clone()));
+
+        let mut next = state.with_circuits(|c| c.take_circuit(1)).unwrap();
+        if close_first {
+            sched.tick_start(sched.cur_dltime.add_timeslots(1));
+            assert_eq!(old_reporter.get_state(), TxState::Discarded);
+        }
+        next.call_id = 2;
+        next.usage_id = 7;
+        state.with_circuits(|c| c.put_circuit(next));
+        let new_reporter = TxReporter::new_unacked();
+        sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr("10110000"), Some(new_reporter.clone()));
+        sched.tick_start(sched.cur_dltime.add_timeslots(1));
+        assert_eq!(old_reporter.get_state(), TxState::Discarded);
+        assert_eq!(new_reporter.get_state(), TxState::Pending);
+
+        let slot = finalize_slot(&mut sched, TdmaTime { h: 0, m: 1, f: 1, t: 2 });
+        let mut block = slot.blk1.unwrap().mac_block;
+        block.seek(0);
+        MacResource::from_bitbuf(&mut block).unwrap();
+        assert_eq!(block.read_bits(8), Some(0b10110000));
+        assert_eq!(new_reporter.get_state(), TxState::Transmitted);
     }
 }
 

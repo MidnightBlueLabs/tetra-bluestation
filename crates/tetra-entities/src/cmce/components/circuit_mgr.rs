@@ -16,9 +16,6 @@ use crate::netcom::telemetry::{TelemetrySink, unix_time_ms};
 const CIRCUIT_EXPIRY_TIMESLOTS: i32 = 6 * 60 * 18 * 4; // 6 minutes
 /// Group call hangtime: 5 multiframes ≈ 5 s of free floor before the call is released.
 const HANGTIME_TIMESLOTS: u32 = 5 * 18 * 4;
-/// Timeslots between the start of a release and teardown: the stolen D-RELEASE drains over
-/// the next frame while the slot is still in its previous mode, then teardown a frame later.
-const CLOSE_AFTER_RELEASE_TIMESLOTS: u32 = 8;
 /// ETSI 14.6: T303 calling set-up timer 60 s. In timeslots (~14 ms each).
 const SETUP_TIMEOUT_TIMESLOTS: u32 = 4235; // ~60 s
 /// ETSI 14.6: call length timer T310. In timeslots (~14 ms each).
@@ -35,7 +32,7 @@ pub enum CircuitMgrCmd {
     SendClose(CallId),
     /// Group call spent its hangtime without a new talker and should be released.
     HangtimeExpired(CallId),
-    /// Releasing circuit's D-RELEASE had time to transmit; tear the circuit down.
+    /// The D-RELEASE PDUs of a releasing circuit were transmitted; tear the circuit down.
     FinalizeRelease(CallId),
     /// Individual call passed its setup/no-answer or call-length timeout.
     IndividualTimeout(CallId),
@@ -85,6 +82,8 @@ pub struct CircuitMgr {
     dltime: TdmaTime,
     /// Cached D-SETUP PDUs for late-entry re-sends, keyed by call id.
     cached_setups: HashMap<CallId, CachedSetup>,
+    /// Pending D-RELEASE receipts; their completion starts the channel-close guard.
+    release_reporters: HashMap<CallId, Vec<TxReporter>>,
     /// Wall-clock start time of each circuit, in ms since the Unix epoch, for telemetry.
     started_unix_ms: HashMap<CallId, u64>,
     telemetry: Option<TelemetrySink>,
@@ -98,6 +97,7 @@ impl CircuitMgr {
             next_usage_id: 4,
             dltime: TdmaTime::default(),
             cached_setups: HashMap::new(),
+            release_reporters: HashMap::new(),
             started_unix_ms: HashMap::new(),
             telemetry,
         }
@@ -270,13 +270,15 @@ impl CircuitMgr {
         });
     }
 
-    /// Starts the teardown of a circuit. The channel mode it was in (traffic or hangtime
-    /// signalling) is frozen so the stolen D-RELEASE goes out the way the slot was running.
-    pub fn begin_release(&self, call_id: CallId) {
+    /// Starts the teardown of a circuit. The channel and the mode it was in (traffic or
+    /// hangtime signalling) are kept until the D-RELEASE PDUs tracked by `reporters` are
+    /// transmitted, since UMAC sends only one stolen half slot per frame on a timeslot.
+    pub fn begin_release(&mut self, call_id: CallId, reporters: Vec<TxReporter>) {
         self.update_circuit(call_id, |c| {
             c.hangtime_at_release = c.in_hangtime();
             c.state = CircuitState::Releasing { age: 0 };
         });
+        self.release_reporters.insert(call_id, reporters);
     }
 
     /// Sets the floor holder of a circuit. A grant restarts the uplink inactivity timer.
@@ -471,6 +473,7 @@ impl CircuitMgr {
     /// unknown.
     pub fn destroy_circuit(&mut self, call_id: CallId) -> Option<TetraCircuit> {
         self.cached_setups.remove(&call_id);
+        self.release_reporters.remove(&call_id);
         let started_unix_ms = self.started_unix_ms.remove(&call_id);
         let circuit = self.state.with_circuits(|cs| cs.take_circuit(call_id));
         let Some(circuit) = circuit else {
@@ -512,9 +515,17 @@ impl CircuitMgr {
                 tasks.push(CircuitMgrCmd::HangtimeExpired(call_id));
             }
 
-            // Deferred teardown, once the stolen D-RELEASE had time to transmit.
-            for call_id in c.find_call_ids(|x| x.is_releasing() && x.state.get_age() >= CLOSE_AFTER_RELEASE_TIMESLOTS) {
-                tasks.push(CircuitMgrCmd::FinalizeRelease(call_id));
+            // Deferred teardown. A D-RELEASE is marked transmitted once its block is built for
+            // the PHY, which no longer depends on the circuit, so the slot can close right away.
+            // Every lower-layer drop path marks the receipt discarded, so none stays pending.
+            for call_id in c.find_call_ids(|x| x.is_releasing()) {
+                if self
+                    .release_reporters
+                    .get(&call_id)
+                    .is_none_or(|r| r.iter().all(TxReporter::is_in_final_state))
+                {
+                    tasks.push(CircuitMgrCmd::FinalizeRelease(call_id));
+                }
             }
 
             // Individual call setup/no-answer and call-length timeouts.
@@ -628,7 +639,7 @@ mod tests {
         mgr.update_circuit(call_id, |c| c.ul1_source = CircuitStreamSrc::Remote(None));
         assert!(source.try_recv().is_none());
 
-        mgr.begin_release(call_id);
+        mgr.begin_release(call_id, vec![]);
         assert!(matches!(
             source.try_recv(),
             Some(TelemetryEvent::CallUpdated { call }) if call.phase == CallPhase::Releasing
@@ -643,7 +654,7 @@ mod tests {
         let (mut mgr, source) = mgr_with_telemetry(false);
         let call_id = mgr.allocate_circuit(group_request()).unwrap();
         mgr.set_state(call_id, CircuitState::TxCeased { age: 0 });
-        mgr.begin_release(call_id);
+        mgr.begin_release(call_id, vec![]);
         mgr.destroy_circuit(call_id);
         assert!(source.try_recv().is_none());
     }

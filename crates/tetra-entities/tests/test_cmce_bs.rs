@@ -4,6 +4,7 @@ use tetra_config::bluestation_bs::{GroupStore, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{AieAlg, BitBuffer, SecurityClass, SsiType, TdmaTime, TetraAddress, debug};
 use tetra_crypto::components::aie::keys::{Cck, Dck};
+use tetra_entities::cmce::components::circuit_mgr::{CircuitMgr, CircuitRequest};
 use tetra_netcom::protocols::netcom::convert::ToWire;
 use tetra_netcom::protocols::netcom::subscriber_service::GroupRecord;
 use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
@@ -12,19 +13,137 @@ use tetra_pdus::cmce::enums::transmission_grant::TransmissionGrant;
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
 use tetra_pdus::cmce::pdus::d_release::DRelease;
 use tetra_pdus::cmce::pdus::d_tx_granted::DTxGranted;
+use tetra_pdus::cmce::pdus::u_disconnect::UDisconnect;
 use tetra_pdus::cmce::pdus::u_setup::USetup;
 use tetra_pdus::cmce::pdus::u_tx_demand::UTxDemand;
+use tetra_pdus::llc::enums::llc_pdu_type::LlcPduType;
+use tetra_pdus::llc::pdus::{bl_data::BlData, bl_udata::BlUdata};
+use tetra_pdus::umac::pdus::mac_resource::MacResource;
 use tetra_saps::TxState;
 use tetra_saps::control::enums::circuit_mode_type::CircuitModeType;
 use tetra_saps::control::enums::communication_type::CommunicationType;
 use tetra_saps::control::subscriber::MmSubscriberEvent;
 use tetra_saps::lcmc::LcmcMleUnitdataInd;
+use tetra_saps::tma::TmaUnitdataInd;
+use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::{Sap, SapMsg, SapMsgInner};
 
 use crate::common::ComponentTest;
 
 const TEST_GSSI: u32 = 91;
 const TEST_ISSI: u32 = 1000001;
+
+#[test]
+fn test_private_release_waits_for_both_radios() {
+    const CALLED: u32 = TEST_ISSI + 1;
+    for (duplex, sender, frame) in [
+        (false, TEST_ISSI, 1),
+        (false, CALLED, 1),
+        (false, TEST_ISSI, 17),
+        (false, CALLED, 17),
+        (true, TEST_ISSI, 17),
+        (true, CALLED, 17),
+    ] {
+        let mut test = ComponentTest::new(
+            StackMode::Bs,
+            Some(TdmaTime {
+                h: 0,
+                m: 1,
+                f: frame,
+                t: 4,
+            }),
+        );
+        test.populate_entities(
+            vec![TetraEntity::Cmce, TetraEntity::Mle, TetraEntity::Llc, TetraEntity::Umac],
+            vec![TetraEntity::Lmac, TetraEntity::Brew],
+        );
+        test.state.with_subscribers(|s| {
+            s.register(TEST_ISSI, None, None);
+            s.register(CALLED, None, None);
+        });
+        let mut circuits = CircuitMgr::new(test.state.clone(), None);
+        let call_id = circuits
+            .allocate_circuit(CircuitRequest {
+                caller: TEST_ISSI,
+                callee: CALLED,
+                comm_type: CommunicationType::P2p,
+                state: tetra_config::bluestation_bs::CircuitState::new_tx(),
+                is_duplex: duplex,
+                second_channel: duplex,
+                over_brew: false,
+                hook_on_off: true,
+                is_local_origin: true,
+                is_mobile_terminated: false,
+                origin_brew_uuid: None,
+                floor: (!duplex).then_some(TEST_ISSI),
+                aie: None,
+            })
+            .unwrap();
+        let call = circuits.get_circuit_by_callid(call_id).unwrap();
+        let sender_ts = if sender == TEST_ISSI { call.ul_ts() } else { call.callee_ts() };
+
+        let mut sdu = BitBuffer::new_autoexpand(64);
+        BlData { has_fcs: false, ns: 0 }.to_bitbuf(&mut sdu);
+        sdu.write_bits(2, 3); // MLE CMCE discriminator.
+        UDisconnect {
+            call_identifier: call_id,
+            disconnect_cause: DisconnectCause::UserRequestedDisconnection,
+            facility: None,
+            proprietary: None,
+        }
+        .to_bitbuf(&mut sdu)
+        .unwrap();
+        sdu.seek(0);
+        test.submit_message(SapMsg {
+            sap: Sap::TmaSap,
+            src: TetraEntity::Umac,
+            dest: TetraEntity::Llc,
+            msg: SapMsgInner::TmaUnitdataInd(TmaUnitdataInd {
+                pdu: Some(sdu),
+                main_address: TetraAddress::new(sender, SsiType::Issi),
+                scrambling_code: 0,
+                endpoint_id: u32::from(sender_ts),
+                new_endpoint_id: None,
+                css_endpoint_id: None,
+                aie_encryption: false,
+                chan_change_response_req: false,
+                chan_change_handle: None,
+                chan_info: None,
+            }),
+        });
+
+        let mut releases = Vec::new();
+        for _ in 0..40 {
+            test.run_stack(Some(1));
+            let allocated = test.state.with_circuits(|c| c.get_circuit_by_callid(call_id).is_some());
+            for msg in test.dump_sinks() {
+                assert_ne!(msg.dest, TetraEntity::Brew, "local release must not involve the network core");
+                let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else { continue };
+                let Some(block) = slot.blk1.filter(|b| b.logical_channel == LogicalChannel::Stch) else {
+                    continue;
+                };
+                let mut buf = block.mac_block;
+                buf.seek(0);
+                let resource = MacResource::from_bitbuf(&mut buf).unwrap();
+                if buf.peek_bits(4) != Some(LlcPduType::BlUdata.into_raw()) {
+                    continue;
+                }
+                BlUdata::from_bitbuf(&mut buf).unwrap();
+                assert_eq!(buf.read_bits(3), Some(2));
+                let release = DRelease::from_bitbuf(&mut buf).unwrap();
+                assert_eq!(release.call_identifier, call_id);
+                assert_eq!(release.disconnect_cause, DisconnectCause::UserRequestedDisconnection);
+                releases.push(resource.addr.unwrap().ssi);
+            }
+            if !allocated {
+                break;
+            }
+        }
+        releases.sort_unstable();
+        assert_eq!(releases, vec![TEST_ISSI, CALLED], "duplex={duplex}, sender={sender}, frame={frame}");
+        assert!(test.state.with_circuits(|c| c.get_circuit_by_callid(call_id).is_none()));
+    }
+}
 
 /// Helper: register a subscriber on a GSSI so CMCE accepts calls for that group.
 // TODO: MM owns the subscriber store now, so these events no longer register anything. The

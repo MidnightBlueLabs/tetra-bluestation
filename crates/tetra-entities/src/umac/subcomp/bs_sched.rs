@@ -126,8 +126,9 @@ pub enum DlSchedElem {
 
     /// MAC-RESOURCE and TM-SDU to be sent by FACCH/stealing a half-slot from a traffic channel.
     /// Delivers time-critical signaling (D-TX CEASED, D-TX GRANTED) per EN 300 392-2, clause 23.5.
+    /// The call id prevents a queued message from crossing a timeslot's ownership change.
     /// The STCH block is built at transmission time, as encryption depends on the frame number.
-    Stealing(MacResource, BitBuffer, Option<TxReporter>),
+    Stealing(CallId, MacResource, BitBuffer, Option<TxReporter>),
 }
 
 const EMPTY_SCHED_ELEM: TimeslotSchedule = TimeslotSchedule {
@@ -497,13 +498,20 @@ impl BsChannelScheduler {
     /// Enqueue a MAC-RESOURCE for FACCH/stealing on a traffic timeslot. The header and TM-SDU
     /// must fit an STCH half slot of SCH_HD_CAP type1 bits.
     pub fn dl_enqueue_stealing(&mut self, ts: u8, pdu: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) {
+        let Some(slot) = self.mac_slot(ts) else {
+            tracing::warn!("dl_enqueue_stealing: no circuit on ts {}, discarding", ts);
+            if let Some(reporter) = tx_reporter {
+                reporter.mark_discarded();
+            }
+            return;
+        };
         tracing::info!(
             "dl_enqueue_stealing: ts {} enqueueing STCH {:?} ({} SDU bits)",
             ts,
             pdu,
             sdu.get_len()
         );
-        self.dltx_queues[ts as usize - 1].push(DlSchedElem::Stealing(pdu, sdu, tx_reporter));
+        self.dltx_queues[ts as usize - 1].push(DlSchedElem::Stealing(slot.call_id, pdu, sdu, tx_reporter));
     }
 
     /// Builds the STCH half slot for a stolen MAC-RESOURCE at its transmission time `t`. When the
@@ -862,7 +870,7 @@ impl BsChannelScheduler {
                             buf_opt = Some(buf);
                         }
 
-                        DlSchedElem::Stealing(_, _, tx_reporter) => {
+                        DlSchedElem::Stealing(_, _, _, tx_reporter) => {
                             // Stealing items should only appear on traffic timeslots; discard if found here
                             tracing::warn!(
                                 "dl_build_block_from_signalling_schedule: Stealing item found on non-traffic ts {}, discarding",
@@ -918,7 +926,7 @@ impl BsChannelScheduler {
             let q = &mut self.dltx_queues[ts.t as usize - 1];
             if let Some(i) = q.iter().position(|e| matches!(e, DlSchedElem::Stealing(..))) {
                 match q.remove(i) {
-                    DlSchedElem::Stealing(pdu, sdu, tx_reporter) => (Some(self.build_stch_block(pdu, sdu, ts)), tx_reporter),
+                    DlSchedElem::Stealing(_, pdu, sdu, tx_reporter) => (Some(self.build_stch_block(pdu, sdu, ts)), tx_reporter),
                     _ => unreachable!(),
                 }
             } else {
@@ -1025,6 +1033,21 @@ impl BsChannelScheduler {
                     owner
                 );
                 self.clear_tx_data(slot);
+                let queue = &mut self.dltx_queues[idx];
+                let mut i = 0;
+                while i < queue.len() {
+                    if matches!(&queue[i], DlSchedElem::Stealing(call_id, ..) if Some(*call_id) != owner) {
+                        let DlSchedElem::Stealing(call_id, _, _, reporter) = queue.remove(i) else {
+                            unreachable!()
+                        };
+                        tracing::warn!("Discarding stale FACCH for call_id={} on ts {} (owner={:?})", call_id, slot, owner);
+                        if let Some(reporter) = reporter {
+                            reporter.mark_discarded();
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
                 self.slot_owner[idx] = owner;
             }
 
