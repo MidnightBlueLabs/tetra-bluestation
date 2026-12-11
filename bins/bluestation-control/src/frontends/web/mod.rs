@@ -805,7 +805,7 @@ mod tests {
 
         /// A private CA and a `localhost` server certificate it signed, like infra_helper issues.
         fn issue_certificates(dir: &Path) {
-            let ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
+            let ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-sha384"];
             openssl(
                 dir,
                 &[
@@ -843,6 +843,7 @@ mod tests {
                     "-CAcreateserial",
                     "-days",
                     "1",
+                    "-sha384",
                     "-extfile",
                     "web.ext",
                     "-out",

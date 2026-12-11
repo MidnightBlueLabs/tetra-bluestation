@@ -105,7 +105,7 @@ The sections below describe what is generated and each command in detail.
 | Network core | `nc01` | Key and CA-signed certificate, plus a password towards control. |
 | Control | `ctl01` | Key and CA-signed certificate, plus a web dashboard certificate if web access is enabled. |
 
-- CA and server certificates are ECDSA P-256, valid for 100 years (36,500 days).
+- CA and server certificates are ECDSA P-384 (SHA-384), valid for 100 years (36,500 days).
   Each server's name or IP address (asked per server) must match the `host` clients
   use. This validity applies to newly generated certificates; existing certificates
   keep their original expiry.
