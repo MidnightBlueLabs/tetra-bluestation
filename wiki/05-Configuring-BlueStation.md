@@ -12,7 +12,7 @@ a hosts file.
 - [Step 3: `infra_helper generate-configs`](#step-3-infra_helper-generate-configs)
 - [Step 4: add your radios (optional)](#step-4-add-your-radios-optional)
 - [Editing the config files](#editing-the-config-files)
-- [Remote hosts](#remote-hosts): [distribute](#distributing-the-node-folders) · [listen addresses](#let-the-servers-listen-on-the-network) · [hosts file](#making-hostnames-resolve-the-hosts-file) · [firewall](#firewall)
+- [Remote hosts](#remote-hosts): [distribute](#distributing-the-node-folders) · [listen addresses](#let-the-servers-listen-on-the-network) · [hosts file](#making-hostnames-resolve-the-hosts-file) · [port forwarding](#port-forwarding)
 - [Changing the network later](#changing-the-network-later)
 - [Air interface encryption](#air-interface-encryption)
 - [Without `infra_helper`](#without-infra_helper)
@@ -32,14 +32,18 @@ be regenerated from it. It contains the CA key, all private keys and all passwor
 private and backed up, and keep it off the base station hosts**. The tool is offline: it never
 starts or contacts a service. It needs `openssl` on the `PATH`.
 
-Run it from the folder that holds `example_configs/` (the repository root, or the unzipped release),
-because it uses those files as the starting point of every config. Otherwise pass
-`--example-config /path/to/example_configs`.
+It uses the `example_configs/` folder as the starting point of every config. Run it from the
+repository root of a source checkout (which has `./example_configs`), or pass
+`--example-config` with the folder from your prebuilt release. With the binaries linked into
+`/usr/bin` ([Software installation](03-Software-installation.md)), for example:
 
 ```bash
-cd ~/tetra-bluestation          # or the folder with the unzipped release
-export PATH="$PWD/target/release:$PATH"   # source builds; omit if installed on your PATH
+mkdir -p ~/bluestation-infra && cd ~/bluestation-infra
+infra_helper --help
 ```
+
+Only `generate-configs` reads the examples, so with a prebuilt release run it as
+`infra_helper generate-configs --example-config /opt/bluestation-bin/example_configs`.
 
 ## Step 1: `infra_helper init`
 
@@ -53,9 +57,9 @@ It generates your CA and asks, in this order (defaults in brackets, press Enter 
 | --- | --- |
 | `Mobile Country Code (MCC) (0-1023) [204]` | Your MCC from [planning](01-Planning-your-network.md#determining-mcc-and-mnc). |
 | `Mobile Network Code (MNC) (0-16383) [1337]` | Your MNC. |
-| `Do you want a subscriber_service node?` | Yes if you want a list of allowed radios. |
+| `Do you want a subscriber_service node?` | Yes if you want a list of allowed radios and/or radio authentication. |
 | `Hostname or IP address clients use to reach ss01 [ss01.localhost]` | See [below](#choosing-hostnames). |
-| `Do you want a base station to allow clients if it can't connect to subscriber-service?` | Yes keeps the cell usable when the service is down (class 1 only). |
+| `Do you want a base station to allow clients if it can't connect to subscriber-service?` | Yes keeps the cell usable when the subscriber service is down. |
 | `Do you want the subscriber-service to allow unknown radios on the network?` | Yes: any radio may register unless disabled. No: only the radios you add. |
 | `Do you want a network_core node?` | Yes for your own Brew backend. **No** if you use TetraPack or nothing. |
 | `Do you want to use TetraPack instead?` | Only asked when you declined the core. Then asks for your TetraPack username and password. |
@@ -69,14 +73,17 @@ Only the services you accept get a folder and credentials. You can add a decline
 
 For each server you enter **the hostname or IP address clients use to reach it**. It is
 written in the server's certificate and in every client's config, and clients check that it
-matches. So:
+matches. Pick one of the following options:
 
-- **One host:** keep the default (`ss01.localhost`, `nc01.localhost`, `ctl01.localhost`).
-  These names resolve to the machine itself.
-- **Remote hosts:** enter a real DNS name or a fixed IP address that the base station can reach
-  (for example `nc01.example.org`, or `192.168.1.10`). Use a stable address.
-- There is exactly one name per server. If a server must be reachable under two names, pick
-  one and make both machines use it (see [the hosts file](#making-hostnames-resolve-the-hosts-file)).
+- (default) **A local DNS name**: `ss01.localhost`, which will by default point to the machine itself
+- - Ideal for when you use a single host to run all BlueStation services
+- - If you switch to multiple base stations and really don't want to re-configure the infra, it can [overridden using the `hosts` file](#remote-hosts). 
+- A real DNS name: `nc01.example.org`, with a DNS A-record pointing to the right IP. 
+- - Once again, if real DNS resolution is not feasible, you can [override the host/IP mapping using the `hosts` file](#remote-hosts). 
+- An IP address: `192.168.1.10`, pointing to the right machine.
+
+Note:
+- There is exactly one name per server. 
 - A changed name needs a new certificate: `infra_helper remove nc01`, then `add network-core`.
 
 ## Step 2: `infra_helper add bs`
@@ -100,16 +107,16 @@ infra_helper add bs
 
 The default answers give a downlink of 438.025 MHz and an uplink of 433.025 MHz. These are
 placeholders: [choose your own](01-Planning-your-network.md#determining-your-frequencies).
-The base station gets ID `bs01`, then `bs02` and so on, and a password for every service it
-connects to. Existing nodes are never changed.
+The first base station gets ID `bs01`, then `bs02` and so on. It automatically gets passwords for 
+every service it needs to connect to. 
 
 ## Step 3: `infra_helper generate-configs`
 
 ```bash
-infra_helper generate-configs
+infra_helper generate-configs        # prebuilt release: add --example-config /opt/bluestation-bin/example_configs
 ```
 
-It writes one folder per node into the infrastructure directory:
+It writes one folder per node (bs, core, etc) into the infrastructure directory:
 
 ```text
 my_infra/
@@ -165,7 +172,8 @@ you edit yourself.
 
 ## Editing the config files
 
-Edit the seeded files with any editor. They are annotated; the field reference is in the READMEs:
+After generating the configs, you can edit them with any editor. They are annotated; the field 
+reference is in the READMEs:
 [bluestation-bs](../bins/bluestation-bs/README.md),
 [subscriber service](../bins/bluestation-subscriber-service/README.md),
 [network core](../bins/bluestation-network-core/README.md) and
@@ -186,17 +194,17 @@ The settings of `bs.toml` you will most likely look at:
 | `[cell_info]` | `location_area`, `colour_code` | Give neighbouring cells different values. |
 | `[cell_info]` | `timezone` | e.g. `"Europe/Amsterdam"`: radios set their clock from the cell. |
 | `[cell_info]` | `local_ssi_ranges` | SSIs that stay inside this cell (default 0–90). |
-| `[cell_info]` | `ms_txpwr_max_cell` | Maximum transmit power radios may use. |
 | `[security]` | `security_class` | `1` (default) or `3` with [encryption](#air-interface-encryption). |
-| top | `debug_log` | Verbose log file; grows quickly. |
 
 The `[brew]` and `[[netcom]]` sections are in `remote-servers.toml`; the helper owns it.
 
 ## Remote hosts
 
-When the services run on **different machines**, three things are needed on top of the steps
-above: the folders have to get to the right host, the servers have to **listen** on a reachable
-address, and every client has to be able to **resolve** the server names.
+
+When base stations or services run on **different machines**, three things are needed:
+- copy the binaries and configs to the remote machine
+- Make sure the servers (control, core, subscriber service) **listen** on a reachable address
+- Make sure the remote machine can **resolve** the server names.
 
 All connections are made by the base station (and by the subscriber service and network core
 towards control). Servers need to be reachable; base stations need no open ports.
@@ -204,7 +212,7 @@ towards control). Servers need to be reachable; base stations need no open ports
 ### Distributing the node folders
 
 Run `infra_helper` on **one** machine, your administration machine, and copy each node's folder
-to the host it will run on. Never copy `secrets.toml` or other nodes' folders.
+to the host it will run on. Don't copy `secrets.toml` or other nodes' folders. Example: 
 
 ```bash
 rsync -a my_infra/bs01/ pi@bs-host:/opt/bluestation/bs01/
@@ -271,9 +279,9 @@ getent hosts nc01.example.lan          # resolves?
 nc -vz nc01.example.lan 9005           # reachable? (package: netcat-openbsd)
 ```
 
-### Firewall
+### Port forwarding
 
-Open the ports on the **server** hosts only, ideally restricted to the base station addresses:
+Open the ports on the **server** hosts only, ideally restricted to the base station addresses. The default ports are given below. 
 
 | Service | Port |
 | --- | --- |
@@ -281,10 +289,6 @@ Open the ports on the **server** hosts only, ideally restricted to the base stat
 | Subscriber service | 9003/tcp |
 | Network core | 9005/tcp |
 | Control dashboard | 8443/tcp |
-
-```bash
-sudo ufw allow from 203.0.113.20 to any port 9005 proto tcp     # example: network core
-```
 
 TetraPack needs only outgoing TCP port 443 from the base station.
 
@@ -301,10 +305,13 @@ TetraPack needs only outgoing TCP port 443 from the base station.
 | Change the SDR or frequencies of a base station | Edit `bs.toml`, keeping `tx_freq`/`rx_freq` and `[cell_info]` consistent, or `remove` and re-add it |
 | Create a credential by hand | `infra_helper generate-credential` (see its [README](../bins/infra_helper/README.md)) |
 
+Other tasks can be achieved to regenerating the config files or editing the config files by hand. 
+
 ## Air interface encryption
 
 Encryption (TEA1/2/3, security class 3) may only be used by licensed parties, and is only
-possible with a network core (not TetraPack). Approve it for **all** base stations at once:
+possible with a network core (not TetraPack). If you are sure you want to and are allowed 
+to use it, approve it for **all** base stations using the following command:
 
 ```bash
 infra_helper approve-aie                 # asks for the algorithms; "none" revokes

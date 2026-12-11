@@ -1,7 +1,7 @@
 # 2. Hardware selection
 
 You need a **host computer** and an **SDR** that can transmit and receive at the same time with
-accurate timing, plus antennas and, for anything beyond a bench test, some RF filtering.
+accurate sample timestamping, plus antennas.
 
 - [Host computer](#host-computer)
 - [Supported SDRs](#supported-sdrs)
@@ -11,15 +11,18 @@ accurate timing, plus antennas and, for anything beyond a bench test, some RF fi
 
 ## Host computer
 
-The base station runs real-time DSP and has to keep a strict timing. A "good enough"
-computer is one that does this reliably without excessive latency.
+The base station runs real-time mod/demod code and has to keep a strict timing. A "good enough"
+computer is one that does this reliably.
+
+In all cases, high system load may/will cause samples to drop, degrading performance. GUI events
+will typically cause this even on faster systems. 
 
 | | Notes |
 | --- | --- |
-| **Raspberry Pi 4 (2 GB or more)** | Confirmed to run reliably in typical test setups. |
-| **Raspberry Pi 5** | Supported; a prebuilt binary is provided. |
-| Raspberry Pi 3, Pi Zero, Pi Zero 2 | Reported by some to work, but unstable in many cases. Not recommended. |
-| **x86_64 laptop, desktop or small server** | Anything comparable to or better than a Pi 4 works. |
+| Raspberry Pi 3, Pi Zero, Pi Zero 2 | UNSUPPORTED but reported by some to work. May be unstable, not recommended |
+| **Raspberry Pi 4 (2 GB or more)** | **Use desktopless minimal trixie** Supported, runs reliably in typical setups |
+| **Raspberry Pi 5** | **Use desktopless minimal trixie** Supported, runs reliably in typical setups |
+| **x86_64 laptop, desktop or small server** | Should usually work fine for testing |
 
 Minimum practical requirements:
 
@@ -36,14 +39,16 @@ Real-time scheduling and CPU frequency scaling affect performance, as does loggi
 
 ### Operating system
 
-- Tested with recent stable Debian releases. On Raspberry Pi most testing was done with
+- On Raspberry Pi most testing was done with
   [Raspberry Pi OS **Lite**, 64-bit, based on Debian 13 "Trixie"](https://www.raspberrypi.com/software/operating-systems/).
-  Do **not** use the "Full" image with a desktop: the GUI can interfere with some SDRs such
-  as the SXceiver.
-- Ubuntu LTS releases also work; see [Software installation](03-Software-installation.md).
+  Do **not** use the "Full" image with a desktop: the GUI causes performance drops which
+  will cause samples to drop, degrading connection quality. 
+- For desktop/laptop systems, Ubuntu LTS releases 24.04, 26.04 should work, same for recent 
+  Debian builds. See [Software installation](03-Software-installation.md).
 - Other Linux distributions may work but are not documented.
 
 ### Prebuilt binaries by CPU
+Pre-built images of the `main` branch are available for each release. 
 
 | Machine | Download suffix |
 | --- | --- |
@@ -79,8 +84,6 @@ How to choose:
   standard Debian and Ubuntu packages.
 - **Compact and low power, for a Pi-based cell:** SXceiver or µCell on a Raspberry Pi.
   Output power is low (see below), which suits a hotspot.
-- **Cheapest:** a Pluto, but it requires flashing firmware, building a driver, and a
-  frequency correction.
 - Make sure the SDR tunes to your frequencies. Check the vendor's tuning range, and mind that
   some boards ship with filters or matching networks for part of a band only.
 
@@ -126,12 +129,13 @@ for example `tx_gain_pad = 50.0`. See the
 
 Being able to look at what you transmit is vital.
 
-- An **RTL-SDR** gives more information than you would expect, and is cheap. Use it with
+- An **RTL-SDR** is cheap and gives you a lot of information on your network. Use it with
+  [osmocom tetra](https://github.com/osmocom/osmo-tetra) or with 
   [SDR++](https://www.sdrpp.org/) and the
   [SDR++ TETRA demodulator plugin](https://github.com/cropinghigh/sdrpp-tetra-demodulator)
   to see and decode your cell. SDR# works similarly.
 - A **spectrum analyser** is ideal for checking spectral purity and adjacent channel power.
-- Optionally, a **TETRA radio** programmed for your cell is the real test; see
+- Optionally, a **TETRA radio** programmed for your cell; see
   [Configuring your mobile radios](04-Configuring-your-mobile-radios.md).
 
 Continue with [Software installation](03-Software-installation.md).

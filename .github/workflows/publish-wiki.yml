@@ -6,6 +6,16 @@ name: Publish wiki
 #
 # One-time setup: enable the wiki in the repository settings and create its
 # first page by hand, otherwise the wiki git repository does not exist yet.
+#
+# Manual runs (Actions -> Publish wiki -> Run workflow, or `gh workflow run publish-wiki.yml
+# --ref <branch>`) publish the wiki/ folder of the branch you select, so any branch can update
+# the wiki. The workflow file must exist on the default branch for the run button to appear.
+# Pushes only publish on the upstream repository, which is the only one with a wiki; on others
+# (private dev repository, forks) the job is skipped.
+#
+# To publish into another repository's wiki (for example from the dev repository into the
+# upstream one), set the `repository` input and add a repository secret WIKI_TOKEN: a token
+# with write access to that repository's contents (fine-grained PAT: "Contents: read and write").
 
 on:
   push:
@@ -14,6 +24,11 @@ on:
       - wiki/**
       - .github/workflows/publish-wiki.yml
   workflow_dispatch:
+    inputs:
+      repository:
+        description: "Wiki to publish to, as owner/name (default: this repository). Needs the WIKI_TOKEN secret if it is another repository."
+        required: false
+        default: ""
 
 concurrency:
   group: publish-wiki
@@ -24,6 +39,7 @@ permissions:
 
 jobs:
   publish-wiki:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'MidnightBlueLabs/tetra-bluestation'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -33,3 +49,5 @@ jobs:
         uses: Andrew-Chen-Wang/github-wiki-action@v5
         with:
           path: wiki/
+          repository: ${{ inputs.repository || github.repository }}
+          token: ${{ secrets.WIKI_TOKEN || github.token }}

@@ -4,7 +4,6 @@ With the [configs generated](05-Configuring-BlueStation.md), you start the servi
 their node folders. This chapter covers first runs, what to expect, real-time priority, and
 installing everything as system services that start at boot.
 
-- [Before you start](#before-you-start)
 - [Basic runs](#basic-runs)
 - [What to expect](#what-to-expect)
 - [Real-time priority](#real-time-priority)
@@ -14,17 +13,6 @@ installing everything as system services that start at boot.
 - [Other binaries](#other-binaries)
 - [Troubleshooting](#troubleshooting)
 
-## Before you start
-
-- You are **allowed to transmit** on your frequencies. For a first test use a dummy load or
-  a very low gain, with a radio next to it.
-- `SoapySDRUtil --find` shows your SDR, as the user that will run the base station.
-- The node folders are on the right hosts, owned by the right user (see
-  [Remote hosts](05-Configuring-BlueStation.md#remote-hosts)).
-- For several services on one machine, start the **servers first**, and the base station last.
-  A base station waits at most two seconds for the subscriber service and Brew, then starts
-  transmitting and keeps retrying the missing links, so the order is not critical, but a
-  clean start-up is easier to read in the logs.
 
 ## Basic runs
 
@@ -95,8 +83,8 @@ To let a normal user use real-time priority, add this line to `/etc/security/lim
 @users           -       rtprio          99
 ```
 
-**As a service**, systemd does it for you (`CPUSchedulingPolicy=fifo`, see below), so no limits
-change is needed.
+**As a service** (see [Installing as a system service](#installing-as-system-services)), 
+systemd can take care of this without needing this limits change.
 
 Also: keep the CPU frequency governor on `performance` if you see underruns on a Pi,
 and log to a fast disk or not at all.
@@ -114,117 +102,63 @@ sudo usermod -aG plugdev bluestation          # USB access to the SDR (base stat
 sudo mkdir -p /opt/bluestation
 # copy the node folders (see "Distributing the node folders"), then:
 sudo chown -R bluestation:bluestation /opt/bluestation
-sudo install -m 0755 bluestation-* infra_helper /usr/local/bin/   # the binaries
 ```
+
+The binaries must be on the `PATH` as `/usr/bin/bluestation-*`: symlinks to the unpacked release in
+`/opt/bluestation-bin` or to a build in a folder the service user can read, as described in
+[Downloading a prebuilt release](03-Software-installation.md#downloading-a-prebuilt-release) and
+[Building from source](03-Software-installation.md#building-from-source). An update then only
+needs a restart of the services.
 
 The node folders hold private keys and passwords, which is why the service user must own
 them (`infra_helper` creates them with mode `700`). Keep `secrets.toml` elsewhere.
 
 On a Pluto, also install its udev rule (see [Software installation](03-Software-installation.md#plutosdr)).
 
-### 2. The base station unit
+### 2. Take the unit templates
 
-Create `/etc/systemd/system/bluestation-bs.service`:
+The repository has a template for each service in [`contrib/systemd/`](../contrib/systemd/):
 
-```ini
-[Unit]
-Description=TETRA BlueStation base station
-After=network-online.target
-Wants=network-online.target
+| Service | Template | Node folder |
+| --- | --- | --- |
+| Base station | [`bluestation-bs.service`](../contrib/systemd/bluestation-bs.service) | `bs01` |
+| Subscriber service | [`bluestation-subscriber-service.service`](../contrib/systemd/bluestation-subscriber-service.service) | `ss01` |
+| Network core | [`bluestation-network-core.service`](../contrib/systemd/bluestation-network-core.service) | `nc01` |
+| Control service | [`bluestation-control.service`](../contrib/systemd/bluestation-control.service) | `ctl01` |
+| Virtual base station | [`bluestation-bs-virtual.service`](../contrib/systemd/bluestation-bs-virtual.service) | none: hand-made config |
 
-[Service]
-User=bluestation
-Group=bluestation
-Type=simple
-WorkingDirectory=/opt/bluestation/bs01
-ExecStart=/usr/local/bin/bluestation-bs bs.toml
-CPUSchedulingPolicy=fifo
-CPUSchedulingPriority=73
-KillSignal=SIGINT
-Restart=on-failure
-RestartSec=5
+Each template starts with comments on installing and using it. Copy the ones for the nodes on
+this host to `/etc/systemd/system/`, and adapt these lines in the `[Service]` section to the
+layout of this chapter:
 
-[Install]
-WantedBy=multi-user.target
+| Line | Set it to |
+| --- | --- |
+| `User=` and `Group=` | `bluestation` |
+| `WorkingDirectory=` | The node folder, for example `/opt/bluestation/bs01`. All paths in the config are relative to it. |
+| `ExecStart=` | The binary and config from the node's `RUN.txt`, for example `/usr/bin/bluestation-bs bs.toml`. The templates point at a source tree in `/home/user/tetra-bluestation` and a config in the home directory. |
+
+```bash
+sudo cp contrib/systemd/bluestation-bs.service /etc/systemd/system/      # from a source checkout
+# or, without one (for example with a prebuilt release):
+sudo curl -fsSL -o /etc/systemd/system/bluestation-bs.service \
+  https://raw.githubusercontent.com/MidnightBlueLabs/tetra-bluestation/main/contrib/systemd/bluestation-bs.service
+sudo nano /etc/systemd/system/bluestation-bs.service      # adapt the three lines above
 ```
 
-Adapt `WorkingDirectory` to your node folder (`bs01`, `bs02`, ...) and `ExecStart` to where
-the binary is. The repository contains sample units for all services in
-[`contrib/systemd/`](../contrib/systemd/); they assume a source tree in
-`/home/user/tetra-bluestation` and a config path you must adapt (`User`, `Group`,
-`WorkingDirectory`, `ExecStart`). The units here use the node folders as the working directory
-instead.
+Notes on the templates:
 
-### 3. The server units
+- The base station template runs with real-time scheduling (`CPUSchedulingPolicy=fifo`,
+  priority 73, equivalent to `chrt -f 73`), so no `rtprio` limit is needed for the service
+  user.
+- The base station template has no `Restart=` line. Add `Restart=on-failure` and
+  `RestartSec=5` to its `[Service]` section if it should come back after a crash. The server
+  templates already restart on failure.
+- If a server runs on the same host as the base station, add `Before=bluestation-bs.service` to
+  the `[Unit]` section of the server's unit, so it starts first.
 
-Same pattern; **the working directory is the node's folder** and the command is the one in `RUN.txt`.
-For a server on the same host as the base station, also add `Before=bluestation-bs.service`
-to its `[Unit]`, so it starts first.
+### 3. Enable and start
 
-`/etc/systemd/system/bluestation-subscriber-service.service`:
-
-```ini
-[Unit]
-Description=TETRA BlueStation subscriber service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=bluestation
-Group=bluestation
-WorkingDirectory=/opt/bluestation/ss01
-ExecStart=/usr/local/bin/bluestation-subscriber-service subscriber-service.toml
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`/etc/systemd/system/bluestation-network-core.service`:
-
-```ini
-[Unit]
-Description=TETRA BlueStation network core
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=bluestation
-Group=bluestation
-WorkingDirectory=/opt/bluestation/nc01
-ExecStart=/usr/local/bin/bluestation-network-core network-core.toml
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`/etc/systemd/system/bluestation-control.service`:
-
-```ini
-[Unit]
-Description=TETRA BlueStation control service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=bluestation
-Group=bluestation
-WorkingDirectory=/opt/bluestation/ctl01
-ExecStart=/usr/local/bin/bluestation-control-service control.toml
-KillSignal=SIGINT
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### 4. Enable and start
-
-On the host(s), enable the units for the nodes it runs, for example:
+On each host, enable the units for the nodes it runs, for example:
 
 ```bash
 sudo systemctl daemon-reload
@@ -232,7 +166,7 @@ sudo systemctl enable --now bluestation-control bluestation-subscriber-service b
 sudo systemctl enable --now bluestation-bs
 ```
 
-### 5. Manage
+### 4. Manage
 
 ```bash
 systemctl status bluestation-bs                   # current state
@@ -262,8 +196,8 @@ addresses or firewall rules.
 
 ## Updating and restarting
 
-- After **a config change**, restart the node. After `infra_helper generate-configs`, restart
-  the nodes it lists.
+- After **a config change**, restart the node. After `infra_helper generate-configs`, redistribute
+  the modified configs and restart the relevant services. 
 - To **update the software**, see [Updating](03-Software-installation.md#updating): replace the
   binaries (and `example_configs/`), then `sudo systemctl restart` the units. Look at the
   `config_version` of the new examples if a service refuses to start after an update.
@@ -282,9 +216,8 @@ addresses or firewall rules.
 | --- | --- |
 | `bluestation-bs` exits at startup with a config error | Read the message: `config_version`, unknown fields, frequencies that do not match `[cell_info]`. |
 | No SDR found | `SoapySDRUtil --find` as the same user; udev rules and groups (`plugdev`); the driver module is in `SoapySDRUtil --info`; for several SDRs set `device`; use Raspberry Pi OS Lite (no desktop) with SX/µCell. |
-| The SDR is found but the cell is not visible on the receiver | Frequencies and gains; antenna ports (`tx_antenna`); a TX antenna or dummy load connected; SDR timestamping firmware (Pluto). |
 | A radio does not register | See [the radio troubleshooting table](04-Configuring-your-mobile-radios.md#checking-registration-and-troubleshooting). |
-| TLS errors or `certificate` messages in a client log | The hostname does not match the one in the server's certificate, the name does not resolve, or `ca-cert.pem` of the node is outdated. See [the hosts file](05-Configuring-BlueStation.md#making-hostnames-resolve-the-hosts-file). |
+| TLS errors or `certificate` messages in a client log | The hostname does not match the one in the server's certificate, the name does not resolve, or `ca-cert.pem` of the node is invalid. See [the hosts file](05-Configuring-BlueStation.md#making-hostnames-resolve-the-hosts-file). |
 | Connection refused / timeout to a server | The server runs; its `listen` is not loopback only; the firewall; `nc -vz host port`. |
 | Authentication refused (401) | The node folder is out of date: run `generate-configs`, copy the folders again, restart the nodes listed. |
 | Dashboard does not open | Is `[web]` enabled (admin password given)? `[web] listen`; use `https://`; import `ca-cert.pem`. |

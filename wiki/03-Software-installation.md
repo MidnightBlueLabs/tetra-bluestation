@@ -100,17 +100,6 @@ For `bluestation-bs-virtual` audio, also `sudo apt install -y libasound2t64`.
 Trixie's packaged Rust is older than Rust 1.89, so use [rustup](#building-from-source) when
 building.
 
-### Differences at a glance
-
-| | Ubuntu LTS | Debian 13 / Raspberry Pi OS Lite |
-| --- | --- | --- |
-| SoapySDR packages | `universe` repository | Main repository |
-| Package names | Same as Debian for everything above | |
-| Desktop environment | Fine (but see SXceiver note) | Use **Lite**, no desktop |
-| ALSA runtime (bs-virtual only) | `libasound2t64` | `libasound2t64` |
-| Rust | rustup | rustup (distribution package too old) |
-| SX / µCell HAT | Not tested | Tested and documented here |
-
 ## SDR drivers
 
 Install only the section for your SDR. After each, `SoapySDRUtil --info` should list the
@@ -118,6 +107,8 @@ module, and `SoapySDRUtil --find` should show your device. If the device is only
 root, check its udev rules and your group membership (for example `plugdev`).
 
 ### SXceiver
+
+**Only needed if you plan on using a Pi + sxceiver SDR**
 
 SoapySX is built from source. It needs `git cmake g++ make libsoapysdr-dev`
 (see [above](#preparing-the-system)).
@@ -147,6 +138,8 @@ enable the hardware on your Pi. The SXceiver does not like a desktop environment
 
 ### µCell
 
+**Only needed if you plan on using a Pi + µCell SDR**
+
 The [µCell](https://github.com/Jankyneering/mu-cell) is a Raspberry Pi HAT. Its installer
 sets up the device-tree overlay and builds the SoapyMuCell driver. Download it, **read it**,
 then run it:
@@ -154,7 +147,7 @@ then run it:
 ```bash
 cd
 curl -fsSLO https://raw.githubusercontent.com/Jankyneering/mu-cell/main/install-mu-cell-sw.sh
-less install-mu-cell-sw.sh
+cat install-mu-cell-sw.sh
 bash install-mu-cell-sw.sh
 ```
 
@@ -279,29 +272,39 @@ Each release has one ZIP per architecture, named
 | `rpi4` | Raspberry Pi 4 (optimised for Cortex-A72) |
 | `aarch64-generic` | Other 64-bit ARM machines |
 
-Download with the [GitHub CLI](https://cli.github.com/) or manually in the browser:
+Unpack the release into a fixed folder that every user can read (a home directory is often not
+readable by a service user), and link the binaries into `/usr/bin` **once**. The links point at the
+unpacked files, so later updates only replace those files.
 
 ```bash
-mkdir -p ~/bluestation && cd ~/bluestation
+sudo mkdir -p /opt/bluestation-bin && sudo chown "$USER" /opt/bluestation-bin
+cd /opt/bluestation-bin
 gh release download --repo MidnightBlueLabs/tetra-bluestation --pattern '*-rpi4.zip'   # adapt the suffix
-unzip bluestation-bs-*.zip
+unzip -o bluestation-bs-*.zip && rm bluestation-bs-*.zip
 chmod +x bluestation-* infra_helper
+
+for bin in bluestation-bs bluestation-bs-virtual bluestation-control-service \
+           bluestation-network-core bluestation-subscriber-service infra_helper; do
+  sudo ln -sf "/opt/bluestation-bin/$bin" "/usr/bin/$bin"
+done
 ```
+
+(Download the ZIP in a browser instead of `gh` if you prefer, and unpack it in the same folder.)
 
 The ZIP contains the binaries (`bluestation-bs`, `bluestation-bs-virtual`,
 `bluestation-control-service`, `bluestation-network-core`, `bluestation-subscriber-service`,
-`infra_helper`) and an `example_configs/` folder. Keep `example_configs/` next to
-`infra_helper`: it generates your configs from it
-(see [Configuring BlueStation](05-Configuring-BlueStation.md)).
+`infra_helper`) and an `example_configs/` folder, which `infra_helper` generates your configs from.
+Work in a separate folder and pass `--example-config /opt/bluestation-bin/example_configs` to it
+(see [Configuring BlueStation](05-Configuring-BlueStation.md)), so your private `my_infra/`
+directory does not end up next to the binaries.
 
 > Releases made before the multi-binary packaging only contain `bluestation-bs` as a single
 > file. Use the latest release, or build from source.
 
-Put the binaries on your `PATH` if you like:
-
-```bash
-sudo install -m 0755 bluestation-* infra_helper /usr/local/bin/
-```
+To update, download and unpack the new release over the old one (the same `gh release download`,
+`unzip -o` and `chmod` lines). The links keep working, so no further step is needed; restart the
+services afterwards. To remove everything, delete the links in `/usr/bin` and the
+`/opt/bluestation-bin` folder.
 
 ## Building from source
 
@@ -323,22 +326,29 @@ git clone https://github.com/MidnightBlueLabs/tetra-bluestation
 cd tetra-bluestation
 ```
 
-`main` has the latest stable features. Use `git checkout <branch>` for another branch, or
-clone a fork's URL instead. Forks are used for experiments and may be incomplete.
+`main` has the latest stable features. Use `git checkout <branch>` for another branch. 
 
 ### 3. Build
 
 ```bash
-cargo build --release                          # base station, subscriber service, network core, control
-cargo build --release -p infra_helper          # provisioning tool, not part of the default set
-cargo build --release -p bluestation-bs-virtual   # optional: virtual base station
+cargo build --release                             # All base binaries
+cargo build --release --workspace --all-features  # All binaries
 ```
 
-The binaries end up in `target/release/`:
+The binaries end up in `target/release/`. Link them into `/usr/bin` once; every later `cargo build
+--release` replaces the files the links point at, so the newest build is used without any further
+step:
 
 ```bash
-export PATH="$PWD/target/release:$PATH"       # for this shell, or install them (see above)
+for bin in bluestation-bs bluestation-bs-virtual bluestation-control-service \
+           bluestation-network-core bluestation-subscriber-service infra_helper; do
+  sudo ln -sf "$PWD/target/release/$bin" "/usr/bin/$bin"
+done
 ```
+
+If you run the services as a separate user, clone and build in a folder that user can read, such as
+`/opt/tetra-bluestation`, instead of a home directory. Or, for the current shell only:
+`export PATH="$PWD/target/release:$PATH"`.
 
 The first build downloads and compiles many crates. On a Raspberry Pi this takes long and
 can run out of memory on small boards; limit the parallelism with `cargo build --release -j2`,
@@ -356,7 +366,6 @@ Run `infra_helper` from the repository root so it finds `./example_configs`.
 cd tetra-bluestation
 git pull
 cargo build --release
-cargo build --release -p infra_helper
 ```
 
 Dependencies that did not change are not rebuilt, so this is much faster.

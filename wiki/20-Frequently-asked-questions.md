@@ -15,7 +15,7 @@ No. It is beta software; see the warning on the [Home page](Home.md).
 ### May I connect it to TetraPack or tmo.services?
 
 Yes. They speak the Brew protocol, which BlueStation implements. See
-[Planning](01-Planning-your-network.md#tetrapack-or-your-own-infrastructure). Your radio may need
+[Planning](01-Planning-your-network.md#tetrapack-or-your-own-network-core). Your radio may need
 to be authorised by the network's sysop first.
 
 ### Is it legal to run this?
@@ -33,7 +33,7 @@ See [Hardware selection](02-Hardware-selection.md#supported-sdrs). Only SDRs wit
 ### Is the HackRF compatible?
 
 No. It is half-duplex and cannot transmit and receive simultaneously, which a TETRA base station
-must do.
+must do. 
 
 ### Is the PlutoSDR compatible?
 
@@ -85,7 +85,7 @@ Read the chapters in order, starting with [Planning](01-Planning-your-network.md
 ### Do I need all the services?
 
 No. Only the base station is required. See
-[Planning](01-Planning-your-network.md#what-you-can-build).
+[Planning](01-Planning-your-network.md#what-bluestation-offers).
 
 ### Can the base station and servers run on different machines?
 

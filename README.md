@@ -20,6 +20,25 @@ Follow our [Getting Started guide](wiki/Home.md). It broadly involves the follow
 - Run your base station (`bluestation-bs`) and optionally, other infrastructure components (subscriber service, network core, control panel)
 
 
+## Documentation
+
+The Getting Started guide and main user documentation is published to the project's
+[GitHub wiki](https://github.com/MidnightBlueLabs/tetra-bluestation/wiki) from `main`. 
+Sources of the wiki are in [`wiki/`](wiki/Home.md) folder.
+
+The guide covers:
+- Planning your base station and infrastructure
+- Hardware selection
+- Software installation (Ubuntu, Debian/Raspberry Pi OS, SDR drivers, prebuilt binaries, building from source)
+- Configuring your mobile radios
+- Configuring BlueStation with `infra_helper`, including remote hosts
+- Running BlueStation, including as system services
+
+Project features source-level documentation which can be generated using `cargo doc-local` and are published to Github Pages
+
+READMEs are available for the each of the compilable binaries. 
+
+
 ## Binaries
 
 Each binary lives in `bins/<name>/`, with a README on its purpose, usage and configuration.
@@ -34,21 +53,6 @@ Each binary lives in `bins/<name>/`, with a README on its purpose, usage and con
 | [`bluestation-mon`](bins/bluestation-mon/README.md) | Passive monitor for one DL/UL carrier pair. Work in progress, not fully functional. |
 | [`infra_helper`](bins/infra_helper/README.md) | Offline provisioning of configs, certificates and credentials. |
 
-## Documentation
-
-Project features source-level documentation which can be generated using `cargo doc-local`, and is published for `main` at
-https://midnightbluelabs.github.io/tetra-bluestation/ (workflow `.github/workflows/publish-docs.yml`).
-READMEs are available for the various binaries. The Getting Started guide is kept in the
-[`wiki/`](wiki/Home.md) folder and published to the project's
-[GitHub wiki](https://github.com/MidnightBlueLabs/tetra-bluestation/wiki) from `main`.
-
-The guide covers:
-- Planning your base station and infrastructure
-- Hardware selection
-- Software installation (Ubuntu, Debian/Raspberry Pi OS, SDR drivers, prebuilt binaries, building from source)
-- Configuring your mobile radios
-- Configuring BlueStation with `infra_helper`, including remote hosts
-- Running BlueStation, including as system services
 
 ## Acknowledgements
 

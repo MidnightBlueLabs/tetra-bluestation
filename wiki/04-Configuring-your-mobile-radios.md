@@ -67,12 +67,12 @@ Read the generic procedure, then do the model-specific steps from a reference be
 9. **Write the codeplug**, restart the radio, and select the network (or let the radio
    search automatically).
 
-For bridged calls, see below.
+For routed calls, see below.
 
 ## Radio settings for calls through a bridge
 
 If your cell is connected to TetraPack, the TetraPack project recommends a few radio settings
-for a better experience of bridged calls
+for a better experience of routed calls
 ([Generic settings for TetraPack](https://wiki.tetrapack.online/tetra/radio-settings/generic-settings-for-tetrapack/)):
 
 - **PTT call-back timer:** disabled.
@@ -86,15 +86,17 @@ automatically register you.
 
 ## Known devices and programming references
 
-BlueStation follows the ETSI standard, so standard-conforming radios should work, but the
-project does **not** maintain a certified compatibility list. What we can offer is
-documented experience; please extend this table by pull request if you have tested a radio.
+BlueStation aligns with the ETSI standard, so standard-conforming radios should work, but the
+project does **not** maintain a compatibility list. Below follows reported experiences, please 
+extend this table by pull request if you have tested a radio.
 
 | Radio | Experience | Programming reference |
 | --- | --- | --- |
-| **Motorola MTP850 S** | Programmed by the community for amateur TETRA cells (TMO). | [DL7OLG: Set up the Motorola MTP850s for TETRA TMO](https://dl7olg.de/en/dmr-tetra/motorola-mtp850s-tetra-tmo): CPS and LAB mode, frequency ranges, duplex table, ISSI, MCC/MNC, talkgroups. |
-| **Motorola TETRA terminals** (MTP/MTH/MTM families) | BlueStation contains specific fixes for Motorola behaviour, such as periodic disconnects. | The same procedure as the MTP850 S, in the CPS version for your codeplug. |
-| **Cleartone radios** | BlueStation contains specific compatibility fixes for registration and channel allocation signalling with Cleartone radios (since version 0.5.4). | Vendor documentation. |
+| **Motorola MTP850 S** | Should work | [DL7OLG: Set up the Motorola MTP850s for TETRA TMO](https://dl7olg.de/en/dmr-tetra/motorola-mtp850s-tetra-tmo): CPS and LAB mode, frequency ranges, duplex table, ISSI, MCC/MNC, talkgroups. |
+| **Motorola (other models)** (MTP/MTH/MTM families) | Should work | Usually a similar procedure as the MTP850 S, in the CPS version for your codeplug. |
+| **Sepura radios** | Should work | Vendor documentation. |
+| **Cleartone radios** | Should work | Vendor documentation. |
+| **Others** | Should work | Please add guides and experiences here |
 
 General references:
 
@@ -122,10 +124,10 @@ the registration, and the control dashboard (if you run it) shows the radio.
 
 | Symptom | Things to check |
 | --- | --- |
-| The radio does not find the cell | Is the cell transmitting (check with an RTL-SDR and SDR++)? Is the downlink in the radio's frequency list and inside its allowed range? Is the radio in TMO mode? Are you close enough (bench setups need very little power)? |
+| The radio does not find the cell | Is the cell transmitting (check with an RTL-SDR and SDR++)? Is the downlink in the radio's frequency list and inside its allowed range? Is the radio in TMO mode? Is your SDR's PPM error low enough? |
 | The radio sees the cell but does not register | MCC/MNC in the radio's network list; duplex spacing index and value; the radio's transmit frequency range; ISSI allowed by the subscriber service (`allow_unknown`, the subscriber's `enabled`, its authentication key); a `security_class` the radio supports |
 | It registers, but group calls fail | The GSSI is in the radio's list and allowed for the subscriber (`groups`); the group is not in `local_ssi_ranges` if you expect it to leave the cell; the Brew connection is up |
-| Registers, then drops after a while | Weak uplink: transmit gain, antenna isolation between TX and RX, frequency error of the SDR (`ppm_err`) |
+| Registers, then drops after a while | Codebase bugs, weak uplink, antenna isolation between TX and RX, frequency error of the SDR (`ppm_err`) |
 | Individual calls behave oddly | Radio hook method settings (see above) |
 
 Continue with [Configuring BlueStation](05-Configuring-BlueStation.md) if you have not

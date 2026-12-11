@@ -14,7 +14,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .cargo/**
-      - .github/workflows/publish-docs.yml
+      - .github/workflows/publish-dev-docs.yml
   workflow_dispatch:
 
 concurrency:
@@ -56,9 +56,9 @@ jobs:
             echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             echo '<title>BlueStation API documentation</title></head><body>'
             echo '<h1>BlueStation API documentation</h1>'
-            echo '<p>Built from <code>main</code> with <code>cargo doc-local</code>, commit'
+            echo "<p>Built from branch <code>${GITHUB_REF_NAME}</code> with <code>cargo doc-local</code>, commit"
             echo "<a href=\"https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}\"><code>${GITHUB_SHA::7}</code></a>.</p>"
-            echo '<p>Start with <a href="tetra_entities/index.html">tetra_entities</a>, or pick a crate:</p><ul>'
+            echo '<p></p><ul>'
             for dir in target/doc/*/; do
               crate=$(basename "$dir")
               [ -f "$dir/index.html" ] && echo "<li><a href=\"$crate/index.html\">$crate</a></li>"
