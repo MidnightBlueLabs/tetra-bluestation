@@ -2,8 +2,9 @@
 //!
 //! A node folder holds two kinds of files:
 //! - owned files, derived entirely from secrets.toml: the remote servers and authorized clients
-//!   files, certificates, keys and `RUN.txt`. They are rewritten whenever their content would
-//!   change, so adding or removing a node updates exactly the nodes linked to it.
+//!   files, certificates, keys and `RUN.txt`, the subscriber database once subscribers were added
+//!   and the CCK database once encryption was approved. They are rewritten whenever their content
+//!   would change, so adding or removing a node updates exactly the nodes linked to it.
 //! - seeded files, created once from the examples and then left to the operator: the main
 //!   configs and the subscriber service databases. `--overwrite` regenerates them.
 
@@ -17,6 +18,7 @@ use tetra_netcom::validate_password_hash;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::Result;
+use crate::aie::SUBSCRIBER_KEYS;
 use crate::certificates::{expires_within, generate_web_server, private_dir, private_file, valid_host, validate_certificate};
 use crate::infra::{Link, NodeType, OWNED_LOCK, Secrets};
 
@@ -362,6 +364,7 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
                     Some(binding) => {
                         write_aie_approval(doc, &binding);
                         write_security_class(doc, 3);
+                        crate::aie::write_bs_cck(doc, secrets.cck.as_ref());
                     }
                     None => println!(
                         "[!] The approval of air interface encryption for {id} no longer matches its settings; \
@@ -415,15 +418,16 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
                 }
                 doc["database"] = value(format!("./{SUBSCRIBER_DATABASE}"));
                 doc["groups"] = value("./subscriber-service-groups.toml");
-                doc["keys"] = value("./subscriber-service-keys.toml");
-                for name in [
-                    SUBSCRIBER_DATABASE,
-                    "subscriber-service-groups.toml",
-                    "subscriber-service-keys.toml",
-                ] {
+                doc["keys"] = value(format!("./{SUBSCRIBER_KEYS}"));
+                for name in [SUBSCRIBER_DATABASE, "subscriber-service-groups.toml", SUBSCRIBER_KEYS] {
                     if !documents.contains_key(name) {
                         return Err(format!("Missing example subscriber-service/{name}").into());
                     }
+                }
+                // With encryption approved, the CCK database holds the generated subscriber service CCK.
+                if let Some(ccks) = &secrets.cck {
+                    documents.remove(SUBSCRIBER_KEYS);
+                    files.insert(SUBSCRIBER_KEYS.into(), owned(crate::aie::subscriber_service_keys(ccks)));
                 }
                 // Records saved with add-ms are kept up to date; without any, the database starts
                 // empty, with the example's format comments, for the operator to fill in.

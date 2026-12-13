@@ -4,6 +4,12 @@ name: Publish API docs
 # publishes it to GitHub Pages: https://midnightbluelabs.github.io/tetra-bluestation/
 #
 # One-time setup: Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+#
+# Manual runs (Actions -> Publish API docs -> Run workflow, or `gh workflow run
+# publish-dev-docs.yml --ref <branch>`) build and publish the branch you select, which replaces
+# the live site until the next run from main. The workflow file must exist on the default branch
+# for the run button to appear. The `github-pages` environment must also allow that branch:
+# Settings -> Environments -> github-pages -> Deployment branches (add the branch, or allow all).
 
 on:
   push:

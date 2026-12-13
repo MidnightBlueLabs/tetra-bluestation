@@ -154,6 +154,9 @@ pub(crate) struct Secrets {
     /// The operator's approval of air interface encryption for all base stations, also those added later
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aie: Option<crate::aie::AieConsent>,
+    /// The CCKs generated when air interface encryption was approved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cck: Option<crate::aie::Ccks>,
 }
 
 impl Secrets {
@@ -281,6 +284,7 @@ pub fn init(directory: &Path) -> Result<()> {
             tetrapack: None,
             subscribers: Vec::new(),
             aie: None,
+            cck: None,
         }
     };
     if secrets.ca.is_some() {
@@ -507,6 +511,13 @@ pub fn show(directory: &Path) -> Result<()> {
     }
     if secrets.tetrapack.is_some() {
         println!("Brew backend: TetraPack");
+    }
+    if let Some(ccks) = &secrets.cck {
+        println!(
+            "Air interface encryption CCK-ids: {} (base stations), {} (subscriber service)",
+            ccks.base_id,
+            ccks.subscriber_service_id()
+        );
     }
     println!(
         "Certificate Authority: {}",

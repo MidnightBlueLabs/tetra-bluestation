@@ -1116,6 +1116,9 @@ fn aie_approval_is_recorded_written_into_configs_and_revocable() {
     assert!(output.contains("all base stations of this infrastructure (bs01)"), "{output}");
     assert!(output.contains("generate-configs"), "{output}");
     assert!(infra.ok(&["show"], "").contains("bs01  (encryption approved: TEA1, TEA3)"));
+    let (base_id, bs_key, ss_key) = generated_ccks(&infra);
+    assert!(output.contains(&format!("CCK-id {base_id} for the base stations")), "{output}");
+    assert_ne!(bs_key, ss_key);
 
     // A base station added later carries the approval forward without asking again
     let output = infra.ok(&["add", "bs"], "");
@@ -1134,28 +1137,42 @@ fn aie_approval_is_recorded_written_into_configs_and_revocable() {
     assert_eq!(cfg.security.aie_enabled_algs, vec![AieAlg::Tea1, AieAlg::Tea3]);
     assert_eq!(cfg.security.security_class, SecurityClass::Class3);
     assert_eq!(cfg.aie_approval_state(), AieApprovalState::Approved);
+    for id in ["bs01", "bs02"] {
+        assert_eq!(bs_cck(&infra, id), Some((base_id, bs_key.clone())));
+    }
+    assert_eq!(subscriber_service_ccks(&infra), vec![(base_id + 1, ss_key.clone())]);
 
     // Running it again asks for the algorithms again, and updates the configs of all base stations
     infra.ok(&["approve-aie"], &format!("TEA3\n{CONSENT}"));
+    assert_eq!(generated_ccks(&infra), (base_id, bs_key.clone(), ss_key.clone()), "CCKs are kept");
     for id in ["bs01", "bs02"] {
         let cfg = parsing::from_file(infra.0.join(id).join("bs.toml")).unwrap();
         assert_eq!(cfg.security.aie_enabled_algs, vec![AieAlg::Tea3]);
         assert_eq!(cfg.security.security_class, SecurityClass::Class3);
         assert_eq!(cfg.aie_approval_state(), AieApprovalState::Approved);
+        assert_eq!(bs_cck(&infra, id), Some((base_id, bs_key.clone())));
     }
 
-    // Selecting none (the default) revokes the approval everywhere
+    // Selecting none (the default) revokes the approval and removes the CCKs everywhere
     infra.ok(&["approve-aie"], "\n");
     for id in ["bs01", "bs02"] {
         let cfg = parsing::from_file(infra.0.join(id).join("bs.toml")).unwrap();
         assert_eq!(cfg.aie_approval_state(), AieApprovalState::Missing);
         assert_eq!(cfg.security.security_class, SecurityClass::Class1);
         assert!(infra.secrets()["nodes"][id].get("aie").is_none());
+        assert_eq!(bs_cck(&infra, id), None);
     }
     assert!(infra.secrets().get("aie").is_none());
+    assert!(infra.secrets().get("cck").is_none());
+    assert!(subscriber_service_ccks(&infra).is_empty());
     let output = infra.ok(&["add", "bs"], "");
     assert!(output.contains("algorithms enabled for bs03: none"), "{output}");
+
+    // Approving again generates new CCKs and writes them into the existing configs
     infra.ok(&["approve-aie"], &format!("TEA3\n{CONSENT}"));
+    let (base_id, bs_key, ss_key) = generated_ccks(&infra);
+    assert_eq!(bs_cck(&infra, "bs01"), Some((base_id, bs_key)));
+    assert_eq!(subscriber_service_ccks(&infra), vec![(base_id + 1, ss_key)]);
 
     // Changing the network revokes it
     let mut secrets = infra.secrets();
@@ -1169,4 +1186,40 @@ fn aie_approval_is_recorded_written_into_configs_and_revocable() {
     // The revoked approval is not carried forward either
     let output = infra.ok(&["add", "bs"], "");
     assert!(output.contains("algorithms enabled for bs04: none"), "{output}");
+}
+
+/// `[cck]` of secrets.toml: CCK-id for the base stations and the base station and subscriber service keys.
+fn generated_ccks(infra: &Infra) -> (u16, String, String) {
+    let cck = infra.secrets()["cck"].clone();
+    let key = |name: &str| {
+        let key = cck[name].as_str().unwrap().to_string();
+        assert!(key.len() == 20 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key}");
+        key
+    };
+    let base_id = u16::try_from(cck["base_id"].as_integer().unwrap()).unwrap();
+    assert!((1..u16::MAX).contains(&base_id));
+    (base_id, key("base_station_key"), key("subscriber_service_key"))
+}
+
+/// The CCK a base station config sets, as configured for the stack.
+fn bs_cck(infra: &Infra, id: &str) -> Option<(u16, String)> {
+    let cfg = tetra_config::bluestation_bs::parsing::from_file(infra.0.join(id).join("bs.toml")).unwrap();
+    cfg.cell
+        .cck
+        .map(|cck| (cck.cck_id, cck.key.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// The CCKs in the subscriber service's key database.
+fn subscriber_service_ccks(infra: &Infra) -> Vec<(u16, String)> {
+    read_config(infra, "ss01", "subscriber-service-keys.toml")["cck"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cck| {
+            (
+                u16::try_from(cck["cck_id"].as_integer().unwrap()).unwrap(),
+                cck["key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
 }

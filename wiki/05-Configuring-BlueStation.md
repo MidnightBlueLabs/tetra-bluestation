@@ -319,9 +319,10 @@ infra_helper generate-configs
 ```
 
 It shows a notice and asks you to type a confirmation phrase. The approval is tied to the node
-ID, MCC, MNC and algorithms. You also need a Common Cipher Key (set `cck_id` and `cck` in
-`[cell_info]`, or provide it through the subscriber service) and radios programmed with matching
-keys. Details: the [infra_helper README](../bins/infra_helper/README.md).
+ID, MCC, MNC and algorithms. It also sets `security_class = 3` and generates random Common
+Cipher Keys: one for all base stations (`cck_id` and `cck` in `[cell_info]`) and one with the
+next CCK-id for the subscriber service, which hands it out to the base stations. Radios need
+matching keys. Details: the [infra_helper README](../bins/infra_helper/README.md).
 
 ## Without `infra_helper`
 

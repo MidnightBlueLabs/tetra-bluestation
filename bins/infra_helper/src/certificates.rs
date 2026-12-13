@@ -105,7 +105,16 @@ fn openssl(directory: Option<&Path>, args: &[&str]) -> Result<String> {
 }
 
 pub fn random_secret() -> Result<String> {
-    openssl(None, &["rand", "-hex", "16"])
+    random_hex(16)
+}
+
+/// `bytes` random bytes as lowercase hex digits.
+pub fn random_hex(bytes: usize) -> Result<String> {
+    let hex = openssl(None, &["rand", "-hex", &bytes.to_string()])?;
+    if hex.len() != 2 * bytes || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("OpenSSL rand returned unexpected output".into());
+    }
+    Ok(hex)
 }
 
 pub fn generate_ca() -> Result<Ca> {

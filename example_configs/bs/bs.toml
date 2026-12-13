@@ -175,7 +175,8 @@ local_ssi_ranges = [
 ]
 
 # Common Cipher Key (CCK), required for security class 3: an ID and 20 hex digits.
-# A CCK retrieved from the subscriber service replaces it.
+# A CCK retrieved from the subscriber service replaces it. 'infra_helper approve-aie'
+# sets a randomly generated one.
 # cck_id = 1
 # cck = "00112233445566778899"
 
@@ -192,7 +193,8 @@ security_class = 1
 # Air interface encryption (TEA) may only be used by licensed parties, so class 3 requires
 # an explicit approval. Run once:
 #     bluestation-bs --approve-aie bs.toml [--aie-algs TEA1,TEA3]
-# (or 'infra_helper approve-aie <node>'). It shows the notice, asks for confirmation and
+# (or 'infra_helper approve-aie' for all base stations of an infrastructure, which also sets
+# security_class = 3 and a generated CCK). It shows the notice, asks for confirmation and
 # writes node_id, aie_enabled_algs and aie_approval into this file. The approval survives
 # updates and moving this file to another machine, but changing node_id, net_info.mcc,
 # net_info.mnc or aie_enabled_algs revokes it.

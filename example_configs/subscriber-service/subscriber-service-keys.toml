@@ -1,6 +1,8 @@
 # Common Cipher Key database for bluestation-subscriber-service.
 # Referenced by `keys` in the main subscriber-service config.
 # Empty by default: provision CCKs before enabling class 3 air-interface encryption.
+# 'infra_helper approve-aie' generates a random CCK for the subscriber service and then
+# maintains this file itself (see bins/infra_helper/README.md).
 # Each [[cck]] needs cck_id (0..65535) and key (20 hex digits).
 # Optional valid_from = { h = 0, m = 1, f = 1, t = 1 }.
 cck = []

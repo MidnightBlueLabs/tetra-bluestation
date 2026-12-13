@@ -48,7 +48,8 @@ bluestation-bs --approve-aie /path/to/bs.toml [--aie-algs TEA1,TEA3]
 
 This shows the notice, asks for confirmation, and writes `node_id`,
 `security.aie_enabled_algs` and `security.aie_approval` into the file; the base station is
-not started. Then set `security_class = 3` and a CCK. Changing `node_id`, `net_info.mcc`,
+not started. Then set `security_class = 3` and a CCK. (`infra_helper approve-aie` does all
+of this for an infrastructure, with randomly generated CCKs.) Changing `node_id`, `net_info.mcc`,
 `net_info.mnc` or `aie_enabled_algs` revokes the approval. The TEA algorithms are compiled
 in by default (cargo feature `aie-all`; `aie-tea1`, `aie-tea2` and `aie-tea3` select
 individual ones).
