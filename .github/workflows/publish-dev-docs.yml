@@ -1,0 +1,95 @@
+name: Publish API docs
+
+# Builds the source-level documentation of the library crates (`cargo doc-local`) and
+# publishes it to GitHub Pages: https://midnightbluelabs.github.io/tetra-bluestation/
+#
+# One-time setup: Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+#
+# Manual runs (Actions -> Publish API docs -> Run workflow, or `gh workflow run
+# publish-dev-docs.yml --ref <branch>`) build and publish the branch you select, which replaces
+# the live site until the next run from main. The workflow file must exist on the default branch
+# for the run button to appear. The `github-pages` environment must also allow that branch:
+# Settings -> Environments -> github-pages -> Deployment branches (add the branch, or allow all).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - bins/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - .github/workflows/publish-dev-docs.yml
+  workflow_dispatch:
+
+concurrency:
+  group: publish-docs
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Broken intra-doc links and other rustdoc warnings fail the build.
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make g++ cmake pkg-config \
+            libsoapysdr-dev \
+            libasound2-dev \
+            clang llvm-dev libclang-dev
+
+      - name: Build documentation
+        run: cargo doc-local
+
+      - name: Add landing page
+        run: |
+          {
+            echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            echo '<title>BlueStation API documentation</title></head><body>'
+            echo '<h1>BlueStation API documentation</h1>'
+            echo "<p>Built from branch <code>${GITHUB_REF_NAME}</code> with <code>cargo doc-local</code>, commit"
+            echo "<a href=\"https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}\"><code>${GITHUB_SHA::7}</code></a>.</p>"
+            echo '<p></p><ul>'
+            for dir in target/doc/*/; do
+              crate=$(basename "$dir")
+              [ -f "$dir/index.html" ] && echo "<li><a href=\"$crate/index.html\">$crate</a></li>"
+            done
+            echo '</ul>'
+            echo "<p><a href=\"https://github.com/${GITHUB_REPOSITORY}/wiki\">Getting-started documentation</a></p>"
+            echo '</body></html>'
+          } > target/doc/index.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/doc
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5
