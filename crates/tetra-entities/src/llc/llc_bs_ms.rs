@@ -39,8 +39,7 @@ pub struct ExpectedInAck {
     /// Time this message was actually passed down to the Umac. If a previous message on the basic link is already
     /// submitted, the message has to wait until that previous message was sent and acknowledged, or lost.
     pub t_submitted_to_umac: Option<TdmaTime>,
-    /// Time the RxReporter signalled the message was fully transmitted. Also set if the Umac discarded the message
-    /// This helps attempting to retransmit the message after a brief delay.
+    /// Completion time of the current MAC attempt, transmitted or discarded; cleared for each retry.
     pub t_umac_done: Option<TdmaTime>,
     /// TxReporter struct. Used by Umac to signal Tx time to Llc, so llc can do retransmissions if needed.
     /// Also used by Llc to signal Ack to upper layer (if appliccable)
@@ -159,7 +158,7 @@ impl Llc {
         None
     }
 
-    /// Process incoming ACK per ETSI 22.3.2.3(k).
+    /// Process incoming ACK per ETSI 22.3.2.3(j).
     /// Matches by SSI and N(R) so that retransmitted BL-DATA entries are matched correctly.
     fn process_incoming_ack(&mut self, addr: TetraAddress, nr: u8) {
         self.outbound_messages.retain(|message| !message.tx_reporter.is_cancelled());
@@ -169,8 +168,8 @@ impl Llc {
             return;
         };
 
-        // Check it was indeed already transmitted by the Umac
-        if expected_ack.t_umac_done.is_none() {
+        // A queued retry must not hide an earlier successful transmission.
+        if !expected_ack.tx_reporter.has_been_transmitted() {
             // This may be an old retransmission of an ack for the before-last basic link message
             // Let's push the ack back into the head of the queue (not tail)..
             tracing::warn!(
@@ -187,9 +186,10 @@ impl Llc {
             // Successful ACK: N(R) matches N(S)
             tracing::debug!("received ACK for SSI {} N(R) {}", addr.ssi, expected_ack.ns);
             expected_ack.tx_reporter.mark_acknowledged();
+            expected_ack.tx_reporter.cancel();
             return;
         } else {
-            // N(R) mismatch — per ETSI 22.3.2.3(k), not a successful ACK. Maybe a retransmission?
+            // N(R) mismatch — per ETSI 22.3.2.3(j), not a successful ACK. Maybe a retransmission?
             // Let's push it back into the queue head (not the tail) and see if an ack arrives later
             tracing::warn!(
                 "received unexpected ACK for SSI {}: N(R)={}, expected N(S)={}. Ignoring",
@@ -661,6 +661,7 @@ impl Llc {
                     ack.ns
                 );
                 ack.tx_reporter.mark_lost();
+                ack.tx_reporter.cancel();
             }
             // The ack expires here
         }
