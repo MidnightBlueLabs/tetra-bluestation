@@ -25,6 +25,8 @@ pub(super) struct IndivCall {
     pub called: u32,
     /// Release the call if it is not through-connected by then
     pub deadline: Option<Instant>,
+    /// Pin the negotiated format for this call; never change semantics mid-press.
+    pub dtmf_signalling: bool,
 }
 
 impl Core {
@@ -86,6 +88,7 @@ impl Core {
                 calling: call.source,
                 called: call.destination,
                 deadline: Some(now + self.timers.setup_timeout),
+                dtmf_signalling: self.dtmf_signalling.contains(&leg.conn) && self.dtmf_signalling.contains(&dest_conn),
             },
         );
         self.relay(data, called);
@@ -113,6 +116,46 @@ impl Core {
             _ => {}
         }
         self.relay(data, peer);
+    }
+
+    pub(super) fn on_dtmf_signalling(&mut self, leg: Leg, frame: &BrewFrameMessage, data: &[u8]) {
+        if !self.dtmf_signalling.contains(&leg.conn) {
+            warn!("{}: DTMF extension not negotiated", self.name(leg.conn));
+            self.restricted(leg.conn, data);
+            return;
+        }
+        let signal = match codec::parse_dtmf_signalling(frame) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!("{}: {error}", self.name(leg.conn));
+                self.send(leg.conn, codec::build_error(BREW_TYPE_MALFORMED, super::error_context(data)));
+                return;
+            }
+        };
+        let Some(Session::Individual { call, side }) = self.sessions.get(&leg).copied() else {
+            debug!("{}: dropping DTMF without an individual session", self.name(leg.conn));
+            return;
+        };
+        let Some(call) = self.indiv_calls.get(&call) else { return };
+        let peer = call.legs[1 - side];
+        if call.dtmf_signalling {
+            self.relay(data, peer);
+        } else {
+            match signal {
+                DtmfSignal::Start(digits) | DtmfSignal::Legacy(digits) => {
+                    for digit in digits {
+                        self.send(peer.conn, codec::build_dtmf_frame(&peer.uuid, 8, &[digit]));
+                    }
+                }
+                DtmfSignal::End => {}
+                DtmfSignal::NotSupported | DtmfSignal::NotSubscribed => {
+                    warn!(
+                        "individual call to {}: legacy DTMF cannot convey a failure result",
+                        self.name(peer.conn)
+                    );
+                }
+            }
+        }
     }
 
     /// Clear a call towards both sides.
@@ -162,6 +205,78 @@ mod tests {
     use super::super::ConnId;
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn transparent_dtmf_is_bidirectional_and_legacy_calls_do_not_change_format() {
+        let now = Instant::now();
+        let mut core = setup(now);
+        for conn in [A, B] {
+            core.handle(conn, &codec::build_dtmf_capability(), now);
+        }
+        let (a, b) = place_call(&mut core, now);
+        for (from, source, to, target, signal) in [
+            (A, a, B, b, DtmfSignal::Start(b"55#".to_vec())),
+            (A, a, B, b, DtmfSignal::End),
+            (B, b, A, a, DtmfSignal::NotSupported),
+            (B, b, A, a, DtmfSignal::Start(b"12".to_vec())),
+            (B, b, A, a, DtmfSignal::End),
+            (A, a, B, b, DtmfSignal::NotSubscribed),
+        ] {
+            core.handle(from, &codec::build_dtmf_signalling(&source, &signal).unwrap(), now);
+            let output = core.drain();
+            let [(conn, BrewMessage::Frame(frame))] = output.as_slice() else {
+                panic!("{output:?}")
+            };
+            assert_eq!((*conn, frame.identifier), (to, target));
+            assert_eq!(codec::parse_dtmf_signalling(frame).unwrap(), signal);
+        }
+        core.detach(B);
+        core.drain();
+        core.attach(B, crate::config::ClientProfile::unrestricted("B"));
+        core.subscribe(B, 200, &[], now);
+        core.drain();
+        let (a, b) = place_call(&mut core, now);
+        // A late capability acknowledgement cannot change this call halfway through a press.
+        core.handle(B, &codec::build_dtmf_capability(), now);
+        core.handle(
+            A,
+            &codec::build_dtmf_signalling(&a, &DtmfSignal::Start(b"55".to_vec())).unwrap(),
+            now,
+        );
+        let output = core.drain();
+        assert_eq!(output.len(), 2);
+        for (conn, frame) in output {
+            let BrewMessage::Frame(frame) = frame else { panic!() };
+            assert_eq!(
+                (conn, frame.identifier, frame.frame_type, frame.length_bits, frame.data),
+                (B, b, FRAME_TYPE_DTMF_DATA, 8, b"5".to_vec())
+            );
+        }
+        core.handle(A, &codec::build_dtmf_signalling(&a, &DtmfSignal::End).unwrap(), now);
+        assert!(core.drain().is_empty());
+        core.handle(B, &codec::build_dtmf_frame(&b, 8, b"#"), now);
+        let output = core.drain();
+        assert!(
+            matches!(output.as_slice(), [(A, BrewMessage::Frame(frame))] if frame.identifier == a && frame.data == b"#" && frame.frame_type == FRAME_TYPE_DTMF_DATA)
+        );
+    }
+
+    #[test]
+    fn dtmf_extension_requires_negotiation_and_a_live_individual_session() {
+        let now = Instant::now();
+        let mut core = setup(now);
+        let (a, _) = place_call(&mut core, now);
+        let signal = DtmfSignal::Start(b"5".to_vec());
+        core.handle(A, &codec::build_dtmf_signalling(&a, &signal).unwrap(), now);
+        assert!(matches!(core.drain().as_slice(), [(A, BrewMessage::Error(_))]));
+        core.handle(A, &codec::build_dtmf_capability(), now);
+        core.handle(A, &codec::build_dtmf_signalling(&Uuid::new_v4(), &signal).unwrap(), now);
+        assert!(core.drain().is_empty());
+        core.handle(A, &codec::build_call_release(&a, 1), now);
+        core.drain();
+        core.handle(A, &codec::build_dtmf_signalling(&a, &signal).unwrap(), now);
+        assert!(core.drain().is_empty());
+    }
 
     fn request(source: u32, destination: u32) -> BrewCircularCall {
         BrewCircularCall {
@@ -228,16 +343,16 @@ mod tests {
         assert!(core.drain().is_empty());
 
         core.handle(A, &codec::build_voice_frame(&a, 288, &[1; 36]), now);
-        core.handle(B, &codec::build_dtmf_frame(&b, 8, &[5]), now);
-        let frames: Vec<(ConnId, Uuid)> = core
+        core.handle(B, &codec::build_dtmf_frame(&b, 8, b"5"), now);
+        let frames: Vec<(ConnId, Uuid, u16, Vec<u8>)> = core
             .drain()
             .into_iter()
             .map(|(c, m)| match m {
-                BrewMessage::Frame(f) => (c, f.identifier),
+                BrewMessage::Frame(f) => (c, f.identifier, f.length_bits, f.data),
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(frames, vec![(B, b), (A, a)]);
+        assert_eq!(frames, vec![(B, b, 288, vec![1; 36]), (A, a, 8, b"5".to_vec())]);
 
         core.handle(B, &codec::build_call_release(&b, 1), now);
         assert_eq!(single(&mut core), (A, CALL_STATE_CALL_RELEASE, a));

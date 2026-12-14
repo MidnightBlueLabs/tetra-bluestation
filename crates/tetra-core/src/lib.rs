@@ -14,6 +14,7 @@
 pub mod address;
 pub mod bitbuffer;
 pub mod debug;
+pub mod dtmf;
 pub mod freqs;
 pub mod pdu_parse_error;
 pub mod secret;

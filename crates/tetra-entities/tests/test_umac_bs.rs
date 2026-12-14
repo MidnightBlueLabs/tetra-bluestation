@@ -116,15 +116,335 @@ fn build_stealing_req(sdu_len: usize) -> SapMsg {
 fn test_out_stealing_sdu_sizes() {
     // A MAC-RESOURCE header with an SSI and no optional elements is 43 bits, so SDUs of 78..=81 bits
     // fill the 124 bit STCH half slot exactly or need their length indication rounded past its end.
-    // Larger SDUs do not fit a half slot and fall back to the MCCH.
+    // Larger SDUs use legal frame-18 SACCH fragmentation, never cross-slot STCH.
     debug::setup_logging_verbose();
-    for sdu_len in [0, 77, 78, 79, 80, 81, 82, 200] {
+    for sdu_len in [0, 77, 78, 79, 80, 81, 82, 200, 225, 226] {
         let dltime = TdmaTime::default().add_timeslots(2);
         let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
         test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+        setup_call_on_ts2(&test, None);
         test.submit_message(build_stealing_req(sdu_len));
-        test.run_stack(Some(8));
+        test.run_stack(Some(160));
+        let mut blocks = test.dump_sinks().into_iter().filter_map(|message| {
+            let SapMsgInner::TmvUnitdataReq(slot) = message.msg else {
+                return None;
+            };
+            if slot.ts.t != 2 {
+                return None;
+            }
+            if sdu_len <= 81 {
+                let block = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::Stch)?;
+                assert_ne!(slot.ts.f, 18);
+                Some(block.mac_block)
+            } else if slot.ts.f == 18 {
+                let first = slot.blk1.unwrap();
+                if first.logical_channel == LogicalChannel::Bsch {
+                    Some(slot.blk2.filter(|block| block.logical_channel == LogicalChannel::SchHd)?.mac_block)
+                } else {
+                    assert!(matches!(first.logical_channel, LogicalChannel::SchHd | LogicalChannel::SchF));
+                    Some(first.mac_block)
+                }
+            } else {
+                assert_ne!(slot.blk1.unwrap().logical_channel, LogicalChannel::Stch);
+                None
+            }
+        });
+        let mut first = blocks.next().expect("signalling must stay on the assigned channel");
+        first.seek(0);
+        let resource = tetra_pdus::umac::pdus::mac_resource::MacResource::from_bitbuf(&mut first).unwrap();
+        assert_eq!(resource.length_ind == 0b111111, sdu_len > 225);
+        assert!(
+            !resource.random_access_flag,
+            "unsolicited signalling must not acknowledge random access"
+        );
     }
+}
+
+#[test]
+fn frame_18_random_access_is_acknowledged_during_an_active_over() {
+    use tetra_pdus::cmce::{
+        fields::dtmf::{Dtmf, DtmfField},
+        pdus::u_info::UInfo,
+    };
+    use tetra_pdus::llc::pdus::{bl_ack::BlAck, bl_data::BlData};
+    use tetra_pdus::umac::pdus::{mac_access::MacAccess, mac_resource::MacResource};
+
+    for ack_only in [false, true] {
+        let time = TdmaTime { h: 0, m: 2, f: 18, t: 4 }; // UL frame18, slot2, not CLCH.
+        let mut test = ComponentTest::new(StackMode::Bs, Some(time));
+        test.populate_entities(vec![TetraEntity::Umac, TetraEntity::Llc], vec![TetraEntity::Lmac, TetraEntity::Mle]);
+        setup_call_on_ts2(&test, None);
+        let mut pdu = BitBuffer::new(92);
+        MacAccess {
+            fill_bits: true,
+            encrypted: false,
+            addr: Some(TetraAddress::new(TALKER, SsiType::Issi)),
+            event_label: None,
+            length_ind: None,
+            frag_flag: None,
+            reservation_req: None,
+        }
+        .to_bitbuf(&mut pdu);
+        if ack_only {
+            BlAck { has_fcs: false, nr: 0 }.to_bitbuf(&mut pdu);
+        } else {
+            BlData { has_fcs: false, ns: 0 }.to_bitbuf(&mut pdu);
+            pdu.write_bits(2, 3);
+            UInfo {
+                call_identifier: 1,
+                poll_response: false,
+                modify: None,
+                dtmf: Some(Dtmf::Start(b"5".to_vec()).to_field().unwrap()),
+                facility: None,
+                proprietary: None,
+            }
+            .to_bitbuf(&mut pdu)
+            .unwrap();
+        }
+        pdu.write_bit(1); // Fill-bit delimiter; the rest of the block is zero.
+        pdu.seek(0);
+        test.submit_message(SapMsg {
+            sap: Sap::TmvSap,
+            src: TetraEntity::Lmac,
+            dest: TetraEntity::Umac,
+            msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+                pdu,
+                block_num: PhyBlockNum::Block1,
+                logical_channel: LogicalChannel::SchHu,
+                crc_pass: Some(true),
+                scrambling_code: 0,
+            }),
+        });
+        test.run_stack(Some(12));
+        let acknowledgements = test
+            .dump_sinks()
+            .into_iter()
+            .filter_map(|msg| {
+                let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else { return None };
+                if slot.ts.t != 2 {
+                    return None;
+                }
+                let mut bits = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::Stch)?.mac_block;
+                bits.seek(0);
+                let resource = MacResource::from_bitbuf(&mut bits).unwrap();
+                (resource.random_access_flag && resource.addr.is_some_and(|addr| addr.ssi == TALKER)).then_some(())
+            })
+            .count();
+        assert_eq!(
+            acknowledgements, 1,
+            "MAC-ACCESS needs acknowledgement, including ack_only={ack_only}"
+        );
+    }
+}
+
+#[test]
+fn individual_stch_acknowledges_only_a_matching_pending_random_access() {
+    for (pending, expected) in [(None, false), (Some(1234), true), (Some(5678), false)] {
+        let mut test = ComponentTest::new(StackMode::Bs, None);
+        test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+        setup_call_on_ts2(&test, None);
+        if let Some(issi) = pending {
+            let umac = test
+                .router
+                .get_entity(TetraEntity::Umac)
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<tetra_entities::umac::umac_bs::UmacBs>()
+                .unwrap();
+            umac.channel_scheduler
+                .dl_enqueue_random_access_ack(2, TetraAddress::new(issi, SsiType::Issi));
+        }
+        test.submit_message(build_stealing_req(40));
+        test.deliver_all_messages();
+        test.run_stack(Some(8));
+        let mut block = test
+            .dump_sinks()
+            .into_iter()
+            .find_map(|message| {
+                let SapMsgInner::TmvUnitdataReq(slot) = message.msg else {
+                    return None;
+                };
+                slot.blk1
+                    .filter(|block| block.logical_channel == LogicalChannel::Stch)
+                    .map(|block| block.mac_block)
+            })
+            .unwrap();
+        block.seek(0);
+        let resource = tetra_pdus::umac::pdus::mac_resource::MacResource::from_bitbuf(&mut block).unwrap();
+        assert_eq!(resource.random_access_flag, expected);
+    }
+}
+
+#[test]
+fn channel_allocation_assigns_every_frame18_for_transmitting_parties() {
+    let mut test = ComponentTest::new(StackMode::Bs, None);
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+    let mut request = build_stealing_req(0);
+    if let SapMsgInner::TmaUnitdataReq(req) = &mut request.msg {
+        req.stealing_permission = false;
+        req.chan_alloc.as_mut().unwrap().usage = Some(4);
+    }
+    test.submit_message(request);
+    test.run_stack(Some(8));
+    let allocation = test
+        .dump_sinks()
+        .into_iter()
+        .find_map(|message| {
+            let SapMsgInner::TmvUnitdataReq(slot) = message.msg else {
+                return None;
+            };
+            let mut block = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::SchF)?.mac_block;
+            block.seek(0);
+            tetra_pdus::umac::pdus::mac_resource::MacResource::from_bitbuf(&mut block)
+                .ok()?
+                .chan_alloc_element
+        })
+        .unwrap();
+    assert_eq!(allocation.mon_pattern, 3, "ETSI21.5.2: all three patterns cover STCH and frame18");
+    assert_eq!(allocation.frame18_mon_pattern, None);
+}
+
+#[test]
+fn active_over_reservation_request_never_grants_a_speech_slot() {
+    use tetra_entities::umac::umac_bs::UmacBs;
+    use tetra_pdus::umac::enums::{
+        basic_slotgrant_cap_alloc::BasicSlotgrantCapAlloc, basic_slotgrant_granting_delay::BasicSlotgrantGrantingDelay,
+    };
+    use tetra_pdus::umac::{
+        enums::reservation_requirement::ReservationRequirement,
+        pdus::{mac_access::MacAccess, mac_resource::MacResource},
+    };
+
+    let mut test = ComponentTest::new(StackMode::Bs, Some(TdmaTime { h: 0, m: 2, f: 18, t: 4 }));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac, TetraEntity::Llc]);
+    setup_call_on_ts2(&test, None);
+    let mut pdu = BitBuffer::new(92);
+    MacAccess {
+        fill_bits: false,
+        encrypted: false,
+        addr: Some(TetraAddress::new(TALKER + 1, SsiType::Issi)),
+        event_label: None,
+        length_ind: None,
+        frag_flag: Some(true),
+        reservation_req: Some(ReservationRequirement::Req4Slots),
+    }
+    .to_bitbuf(&mut pdu);
+    pdu.seek(0);
+    test.submit_message(SapMsg {
+        sap: Sap::TmvSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+            pdu,
+            block_num: PhyBlockNum::Block1,
+            logical_channel: LogicalChannel::SchHu,
+            crc_pass: Some(true),
+            scrambling_code: 0,
+        }),
+    });
+    test.run_stack(Some(48));
+    let grant = test
+        .dump_sinks()
+        .into_iter()
+        .find_map(|message| {
+            let SapMsgInner::TmvUnitdataReq(slot) = message.msg else {
+                return None;
+            };
+            let mut block = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::Stch)?.mac_block;
+            block.seek(0);
+            MacResource::from_bitbuf(&mut block).ok()?.slot_granting_element
+        })
+        .unwrap();
+    assert_eq!(grant.capacity_allocation, BasicSlotgrantCapAlloc::Grant1Slot);
+    assert_eq!(grant.granting_delay, BasicSlotgrantGrantingDelay::AllocStartsAtOpportunityInFr18);
+    let umac = test
+        .router
+        .get_entity(TetraEntity::Umac)
+        .unwrap()
+        .as_any_mut()
+        .downcast_mut::<UmacBs>()
+        .unwrap();
+    for frame in 1..18 {
+        assert_eq!(
+            umac.channel_scheduler.ul_get_slot_owner(
+                TdmaTime {
+                    h: 0,
+                    m: 3,
+                    f: frame,
+                    t: 2
+                },
+                PhyBlockNum::Both
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        umac.channel_scheduler
+            .ul_get_slot_owner(TdmaTime { h: 0, m: 3, f: 18, t: 2 }, PhyBlockNum::Both),
+        Some(TALKER + 1)
+    );
+
+    // Each non-final MAC-FRAG needs another grant; it has no reservation field.
+    // A CLCH frame18 is skipped without losing the partial message.
+    for multiframe in [3, 4] {
+        let received_at = TdmaTime {
+            h: 0,
+            m: multiframe,
+            f: 18,
+            t: 4,
+        };
+        let ticks = received_at.diff(test.state.get_dl_time());
+        test.run_stack(Some(ticks as usize));
+        test.dump_sinks();
+        let mut fragment = BitBuffer::new(268);
+        tetra_pdus::umac::pdus::mac_frag_ul::MacFragUl { fill_bits: false }.to_bitbuf(&mut fragment);
+        fragment.seek(0);
+        test.submit_message(SapMsg {
+            sap: Sap::TmvSap,
+            src: TetraEntity::Lmac,
+            dest: TetraEntity::Umac,
+            msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+                pdu: fragment,
+                block_num: PhyBlockNum::Both,
+                logical_channel: LogicalChannel::SchF,
+                crc_pass: Some(true),
+                scrambling_code: 0,
+            }),
+        });
+        test.run_stack(Some(4));
+        let umac = test
+            .router
+            .get_entity(TetraEntity::Umac)
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<UmacBs>()
+            .unwrap();
+        let target = TdmaTime {
+            h: 0,
+            m: multiframe + 1,
+            f: 18,
+            t: 2,
+        };
+        assert_eq!(
+            umac.channel_scheduler.ul_get_slot_owner(target, PhyBlockNum::Both),
+            (multiframe == 3).then_some(TALKER + 1)
+        );
+    }
+    let after_clch = TdmaTime { h: 0, m: 6, f: 1, t: 4 };
+    let ticks = after_clch.diff(test.state.get_dl_time());
+    test.run_stack(Some(ticks as usize));
+    let umac = test
+        .router
+        .get_entity(TetraEntity::Umac)
+        .unwrap()
+        .as_any_mut()
+        .downcast_mut::<UmacBs>()
+        .unwrap();
+    assert_eq!(
+        umac.channel_scheduler
+            .ul_get_slot_owner(TdmaTime { h: 0, m: 6, f: 18, t: 2 }, PhyBlockNum::Both),
+        Some(TALKER + 1)
+    );
 }
 
 #[test]

@@ -17,6 +17,7 @@ pub struct BsFragger {
     is_fully_transmitted: bool,
     sdu: BitBuffer,
     tx_reporter: Option<TxReporter>,
+    assigned_channel: bool,
 }
 
 /// We won't start fragmentation if less than MIN_SLOT_CAP_FOR_FRAG_START bits are free in the slot
@@ -26,6 +27,14 @@ const MIN_SLOT_CAP_FOR_RES_FRAG_START: usize = 32;
 const MIN_SLOT_CAP_FOR_FRAG: usize = 16;
 
 impl BsFragger {
+    pub fn should_wait_for_full_slot(&self, capacity: usize, full_capacity: usize) -> bool {
+        let length = self.resource.compute_header_len() + self.sdu.get_len();
+        !self.mac_hdr_is_written && length > capacity && length <= full_capacity
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.tx_reporter.as_ref().is_some_and(TxReporter::is_cancelled)
+    }
     pub fn new(resource: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) -> Self {
         assert!(sdu.get_pos() == 0, "SDU must be at the start of the buffer");
         // We set the length field now. If we do fragmentation, we'll set it to -1 later.
@@ -38,14 +47,21 @@ impl BsFragger {
             is_fully_transmitted: false,
             sdu,
             tx_reporter,
+            assigned_channel: false,
         }
+    }
+
+    pub fn new_assigned(resource: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) -> Self {
+        let mut fragger = Self::new(resource, sdu, tx_reporter);
+        fragger.assigned_channel = true;
+        fragger
     }
 
     /// Writes MAC-RESOURCE to dest_buf, starting fragmentation if needed.
     /// Then, writes as many SDU bits as possible.
     /// Returns true if the entire SDU was consumed, false if the PDU is fragmented
     /// and more chunks are needed.
-    fn get_resource_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
+    fn get_resource_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>, kss_offset: usize) -> bool {
         // Some sanity checks
         assert!(self.sdu.get_pos() == 0, "SDU must be at the start of the buffer");
         assert!(!self.mac_hdr_is_written, "MAC header should not be written yet");
@@ -76,7 +92,7 @@ impl BsFragger {
             self.resource.length_ind = total_len_bytes as u8;
             self.resource.fill_bits = num_fill_bits > 0;
 
-            self.write_resource_encrypt_if_needed(mac_block, sdu_len_bits, t, aie);
+            self.write_resource_encrypt_if_needed(mac_block, sdu_len_bits, t, aie, kss_offset);
             fillbits::addition::write(mac_block, Some(num_fill_bits));
 
             tracing::debug!(
@@ -132,7 +148,7 @@ impl BsFragger {
             // No fill bits are allowed.
             self.resource.fill_bits = false;
 
-            self.write_resource_encrypt_if_needed(mac_block, sdu_space_bits, t, aie);
+            self.write_resource_encrypt_if_needed(mac_block, sdu_space_bits, t, aie, kss_offset);
             fillbits::addition::write(mac_block, None);
 
             tracing::debug!(
@@ -149,7 +165,14 @@ impl BsFragger {
     }
 
     /// Writes the MAC-RESOURCE header followed by `sdu_bits` SDU bits, encrypted if possible.
-    fn write_resource_encrypt_if_needed(&mut self, mac_block: &mut BitBuffer, sdu_bits: usize, t: TdmaTime, aie: &Option<UmacAieHelper>) {
+    fn write_resource_encrypt_if_needed(
+        &mut self,
+        mac_block: &mut BitBuffer,
+        sdu_bits: usize,
+        t: TdmaTime,
+        aie: &Option<UmacAieHelper>,
+        kss_offset: usize,
+    ) {
         let Some(aie) = aie else {
             if let Err(e) = self.resource.to_bitbuf(mac_block) {
                 tracing::error!("failed writing {:?}: {:?}", self.resource, e);
@@ -160,14 +183,17 @@ impl BsFragger {
 
         // An assigned channel inherits the encryption state of the PDU carrying the channel
         // allocation (TS 100 392-7 clause 6.7.1.3), which is thus decided by the call on that channel.
-        let chan_alloc_encrypted = self
-            .resource
-            .chan_alloc_element
-            .as_ref()
-            .or(self.chan_alloc.as_ref())
-            .map(|ca| aie.chan_alloc_is_encrypted(ca));
+        let chan_alloc_encrypted = if self.assigned_channel {
+            Some(aie.circuit_is_encrypted(t.t))
+        } else {
+            self.resource
+                .chan_alloc_element
+                .as_ref()
+                .or(self.chan_alloc.as_ref())
+                .map(|ca| aie.chan_alloc_is_encrypted(ca))
+        };
         let encrypt = chan_alloc_encrypted.unwrap_or(true);
-        let encrypted = aie.write_mac_resource(&mut self.resource, &mut self.sdu, sdu_bits, mac_block, t, encrypt);
+        let encrypted = aie.write_mac_resource_at(&mut self.resource, &mut self.sdu, sdu_bits, mac_block, t, encrypt, kss_offset);
         if chan_alloc_encrypted == Some(true) && !encrypted {
             tracing::warn!(
                 "-> keys unavailable for {:?}, channel allocation of encrypted call sent in clear",
@@ -181,7 +207,7 @@ impl BsFragger {
     /// MAC-END.
     /// Returns true when MAC-END (DL) was created and no further fragments are needed,
     /// or when the PDU had to be discarded.
-    fn get_frag_or_end_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
+    fn get_frag_or_end_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>, kss_offset: usize) -> bool {
         // Some sanity checks
         assert!(self.mac_hdr_is_written, "MAC header should be previously written");
 
@@ -238,7 +264,8 @@ impl BsFragger {
             mac_block.copy_bits(&mut self.sdu, sdu_bits);
             if let Some((eck, alg)) = &eck {
                 let chan_alloc_len = pdu.chan_alloc_element.as_ref().map_or(0, |ca| ca.compute_len());
-                aie::crypt::encrypt_dl(mac_block, chan_alloc_len + sdu_bits, eck, *alg, t);
+                mac_block.seek_rel(-((chan_alloc_len + sdu_bits) as isize));
+                aie::crypt::crypt_kss(mac_block, chan_alloc_len + sdu_bits, *alg, eck, t, false, kss_offset);
             }
 
             // Write fill bits (if needed)
@@ -273,7 +300,8 @@ impl BsFragger {
             pdu.to_bitbuf(mac_block);
             mac_block.copy_bits(&mut self.sdu, sdu_bits_in_frag);
             if let Some((eck, alg)) = &eck {
-                aie::crypt::encrypt_dl(mac_block, sdu_bits_in_frag, eck, *alg, t);
+                mac_block.seek_rel(-(sdu_bits_in_frag as isize));
+                aie::crypt::crypt_kss(mac_block, sdu_bits_in_frag, *alg, eck, t, false, kss_offset);
             }
 
             if num_fill_bits > 0 {
@@ -290,6 +318,34 @@ impl BsFragger {
     /// Subsequent chunks are MAC-FRAG or MAC-END.
     /// Returns bool is_fully_transmitted
     pub fn get_next_chunk(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>) -> bool {
+        self.get_next_chunk_at(mac_block, t, aie, 0)
+    }
+
+    pub fn get_next_chunk_at(&mut self, mac_block: &mut BitBuffer, t: TdmaTime, aie: &Option<UmacAieHelper>, kss_offset: usize) -> bool {
+        if self.is_cancelled() {
+            self.is_fully_transmitted = true;
+            if let Some(reporter) = self
+                .tx_reporter
+                .take()
+                .filter(|reporter| reporter.get_state() == tetra_saps::TxState::Pending)
+            {
+                reporter.mark_discarded();
+            }
+            return true;
+        }
+        if self.assigned_channel
+            && self.sdu.get_len() > 0
+            && aie.as_ref().is_some_and(|aie| {
+                aie.circuit_is_encrypted(t.t) && self.resource.addr.is_some_and(|addr| !aie.resource_key_available(&addr))
+            })
+        {
+            tracing::warn!("assigned signalling encryption keys unavailable, discarding");
+            if let Some(reporter) = self.tx_reporter.take() {
+                reporter.mark_discarded();
+            }
+            self.is_fully_transmitted = true;
+            return true;
+        }
         assert!(!self.is_fully_transmitted, "all fragments have already been produced");
         assert!(
             mac_block.get_len_written() % 8 == 0 || mac_block.get_len_remaining() == 0,
@@ -298,10 +354,10 @@ impl BsFragger {
 
         self.is_fully_transmitted = if !self.mac_hdr_is_written {
             // First chunk, write MAC-RESOURCE
-            self.get_resource_chunk(mac_block, t, aie)
+            self.get_resource_chunk(mac_block, t, aie, kss_offset)
         } else {
             // Subsequent chunks, write MAC-FRAG or MAC-END
-            self.get_frag_or_end_chunk(mac_block, t, aie)
+            self.get_frag_or_end_chunk(mac_block, t, aie, kss_offset)
         };
 
         // If we're done now, we'll report the PDUs full transmission.

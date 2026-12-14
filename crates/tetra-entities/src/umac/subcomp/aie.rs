@@ -97,6 +97,10 @@ impl UmacAieHelper {
         (1..=4).contains(&ts) && self.state.with_circuits(|c| c.mac_slot(ts)).is_some_and(|s| s.aie.is_some())
     }
 
+    pub fn resource_key_available(&self, addr: &TetraAddress) -> bool {
+        self.get_cck().is_some() && self.get_eck(addr).is_some()
+    }
+
     /// An assigned channel takes the encryption state of the PDU carrying its channel allocation
     /// (TS 100 392-7 clause 6.7.1.3). Such a PDU is thus encrypted if and only if the call on the
     /// allocated channel is.
@@ -119,6 +123,20 @@ impl UmacAieHelper {
         dest: &mut BitBuffer,
         t: TdmaTime,
         encrypt: bool,
+    ) -> bool {
+        self.write_mac_resource_at(pdu, sdu, sdu_bits, dest, t, encrypt, 0)
+    }
+
+    /// As `write_mac_resource`, using the KSS allocation of this logical half-block.
+    pub fn write_mac_resource_at(
+        &self,
+        pdu: &mut MacResource,
+        sdu: &mut BitBuffer,
+        sdu_bits: usize,
+        dest: &mut BitBuffer,
+        t: TdmaTime,
+        encrypt: bool,
+        kss_offset: usize,
     ) -> bool {
         let chan_alloc_len = pdu.chan_alloc_element.as_ref().map_or(0, |ca| ca.compute_len());
         let keys = pdu.addr.filter(|_| encrypt && chan_alloc_len + sdu_bits > 0).and_then(|addr| {
@@ -150,7 +168,8 @@ impl UmacAieHelper {
 
         // Encrypt everything following the channel allocation flag
         dest.copy_bits(sdu, sdu_bits);
-        aie::crypt::encrypt_dl(dest, chan_alloc_len + sdu_bits, &eck, alg, t);
+        dest.seek_rel(-((chan_alloc_len + sdu_bits) as isize));
+        aie::crypt::crypt_kss(dest, chan_alloc_len + sdu_bits, alg, &eck, t, false, kss_offset);
         true
     }
 

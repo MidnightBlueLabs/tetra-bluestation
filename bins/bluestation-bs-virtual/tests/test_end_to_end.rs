@@ -193,6 +193,7 @@ fn start_endpoint() -> (u16, Endpoint) {
                 tls: None,
                 auth,
                 idle_timeout: Duration::from_secs(30),
+                dtmf_signalling: false,
             },
             move |_| handler.clone(),
         )

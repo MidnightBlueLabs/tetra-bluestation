@@ -17,7 +17,7 @@ pub use components::brew_routable::is_active;
 pub use components::brew_routable::is_brew_gssi_routable;
 pub use components::brew_routable::is_brew_issi_routable;
 #[cfg(feature = "net-transport-websocket")]
-use tetra_netcom::protocols::brew::protocol::BREW_ENDPOINT_PATH;
+use tetra_netcom::protocols::brew::protocol::{BREW_ENDPOINT_PATH, DTMF_SIGNALLING_HEADER};
 
 #[cfg(feature = "net-transport-websocket")]
 use std::time::Duration;
@@ -58,6 +58,7 @@ pub fn websocket_transport_config(cfg: &CfgBrew) -> WebSocketTransportConfig {
         extra_headers: vec![
             ("X-Brew-Version".to_string(), "0".to_string()),
             ("X-Brew-Mode".to_string(), "Basestation".to_string()),
+            (DTMF_SIGNALLING_HEADER.to_string(), "1".to_string()),
         ],
         heartbeat_interval: Duration::from_secs(10),
         heartbeat_timeout: Duration::from_secs(30),

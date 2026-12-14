@@ -432,6 +432,16 @@ impl BrewEntity {
                 WorkerEvent::VoiceFrame { uuid, data, .. } => {
                     self.handle_voice_frame(uuid, data);
                 }
+                WorkerEvent::Dtmf { uuid, digit } => {
+                    if let Some(call_id) = self.resolve_call(uuid, "DTMF") {
+                        Self::signal_cmce(queue, BrewEvent::Dtmf { call_id, digit });
+                    }
+                }
+                WorkerEvent::DtmfSignalling { uuid, signal } => {
+                    if let Some(call_id) = self.resolve_call(uuid, "DTMF signalling") {
+                        Self::signal_cmce(queue, BrewEvent::DtmfSignalling { call_id, signal });
+                    }
+                }
                 WorkerEvent::SdsTransfer {
                     uuid,
                     source,
@@ -798,6 +808,38 @@ impl BrewEntity {
             CmceEvent::Release { cause, .. } => {
                 self.dl_jitter.remove(&uuid);
                 let _ = self.command_sender.send(BrewCommand::SendCallRelease { uuid, cause });
+            }
+            CmceEvent::Dtmf { digit, .. } => {
+                let active = self
+                    .circuit_by_callid(call_id)
+                    .is_some_and(|call| call.is_individual_call() && call.is_over_brew() && !call.is_alerting() && !call.is_releasing());
+                if !self.state_is_connected() || !active {
+                    tracing::warn!("BrewEntity: dropping DTMF for disconnected or inactive call_id={call_id}");
+                    return;
+                }
+                if self
+                    .command_sender
+                    .send(BrewCommand::SendDtmf {
+                        uuid,
+                        length_bits: 8,
+                        data: vec![digit],
+                    })
+                    .is_err()
+                {
+                    tracing::warn!("BrewEntity: DTMF worker closed for call_id={call_id}");
+                }
+            }
+            CmceEvent::DtmfSignalling { signal, .. } => {
+                let active = self
+                    .circuit_by_callid(call_id)
+                    .is_some_and(|call| call.is_individual_call() && call.is_over_brew() && !call.is_alerting() && !call.is_releasing());
+                if !self.state_is_connected() || !active {
+                    tracing::warn!("BrewEntity: dropping DTMF signalling for disconnected or inactive call_id={call_id}");
+                    return;
+                }
+                if self.command_sender.send(BrewCommand::SendDtmfSignalling { uuid, signal }).is_err() {
+                    tracing::warn!("BrewEntity: DTMF worker closed for call_id={call_id}");
+                }
             }
         }
     }
@@ -1227,5 +1269,56 @@ password = "test"
             "worker kept sleeping: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn dtmf_maps_live_session_in_both_directions_and_drops_stale_calls() {
+        use crate::cmce::components::circuit_mgr::{CircuitMgr, CircuitRequest};
+        use tetra_config::bluestation_bs::CircuitState;
+        use tetra_saps::control::enums::communication_type::CommunicationType;
+
+        let (mut brew, events, _) = startup_entity();
+        brew.state.with_global_state(|state| state.network_connected = true);
+        let (commands, received) = unbounded();
+        brew.command_sender = commands;
+        let uuid = Uuid::new_v4();
+        let mut circuits = CircuitMgr::new(brew.state.clone(), None);
+        let call_id = circuits
+            .allocate_circuit(CircuitRequest {
+                caller: 1,
+                callee: 2,
+                comm_type: CommunicationType::P2p,
+                state: CircuitState::new_tx(),
+                is_duplex: true,
+                second_channel: false,
+                over_brew: true,
+                hook_on_off: true,
+                is_local_origin: true,
+                is_mobile_terminated: false,
+                origin_brew_uuid: Some(uuid),
+                floor: None,
+                aie: None,
+                etee: false,
+            })
+            .unwrap();
+        events.send(WorkerEvent::Dtmf { uuid, digit: b'#' }).unwrap();
+        let mut queue = MessageQueue::new();
+        brew.process_events(&mut queue);
+        assert!(matches!(queue.pop_front().unwrap().msg,
+            SapMsgInner::BrewCallEvent(BrewEvent::Dtmf { call_id: id, digit: b'#' }) if id == call_id));
+
+        brew.rx_cmce_event(CmceEvent::Dtmf { call_id, digit: b'*' });
+        assert!(matches!(received.try_recv(), Ok(BrewCommand::SendDtmf { uuid: id, length_bits: 8, data }) if id == uuid && data == b"*"));
+        circuits.begin_release(call_id, vec![]);
+        brew.rx_cmce_event(CmceEvent::Dtmf { call_id, digit: b'1' });
+        assert!(received.try_recv().is_err());
+        events
+            .send(WorkerEvent::Dtmf {
+                uuid: Uuid::new_v4(),
+                digit: b'2',
+            })
+            .unwrap();
+        brew.process_events(&mut queue);
+        assert!(queue.pop_front().is_none());
     }
 }

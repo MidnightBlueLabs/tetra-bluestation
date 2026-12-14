@@ -10,7 +10,6 @@ use tetra_saps::tmv::{TmvUnitdataReq, TmvUnitdataReqSlot, enums::logical_chans::
 use tetra_saps::{PhysicalChannel, Todo};
 
 use crate::umac::subcomp::aie::{KSS_OFFSET_HALF_SLOT_2, TCH_S_FRAME_BITS, UmacAieHelper};
-use crate::umac::subcomp::fillbits;
 use crate::{lmac::components::scrambler, umac::subcomp::bs_frag::BsFragger};
 use tetra_pdus::umac::enums::access_code::AccessCode;
 use tetra_pdus::umac::structs::access_field::AccessField;
@@ -49,13 +48,6 @@ pub const TCH_S_CAP: usize = 274;
 // The default access frame marker used in access fields
 const DEFAULT_ACCESS_FRAME_MARKER: BaseFrameLength = BaseFrameLength::Subslots2;
 
-// Housekeeping only, not an ETSI value. Reclaims a UL reservation if the MS never sends
-// its continuation at all. Normal reservations are released by ul_release_slot as soon as
-// they are actually consumed, so this almost never fires. Matches the reassembly timeout
-// already used in BsDefrag for the same purpose, so both give up on the same message at
-// the same point instead of disagreeing.
-const UL_RESERVATION_ABANDONED_FRAMES: i32 = 10;
-
 #[derive(Debug)]
 pub struct PrecomputedUmacPdus {
     pub mac_sysinfo1: MacSysinfo,
@@ -67,6 +59,8 @@ pub struct PrecomputedUmacPdus {
 
 #[derive(Debug)]
 pub struct TimeslotSchedule {
+    /// Absolute UL time prevents a future frame-18 reservation aliasing an older ring entry.
+    pub time: Option<TdmaTime>,
     pub ul1: Option<u32>,
     pub ul2: Option<u32>,
     // pub dl: Option<TmvUnitdataReq>,
@@ -124,14 +118,17 @@ pub enum DlSchedElem {
     /// A FragBuf containing remaining non-transmitted information after a MAC-RESOURCE start has been transmitted
     FragBuf(BsFragger),
 
-    /// MAC-RESOURCE and TM-SDU to be sent by FACCH/stealing a half-slot from a traffic channel.
-    /// Delivers time-critical signaling (D-TX CEASED, D-TX GRANTED) per EN 300 392-2, clause 23.5.
-    /// The call id prevents a queued message from crossing a timeslot's ownership change.
-    /// The STCH block is built at transmission time, as encryption depends on the frame number.
-    Stealing(CallId, MacResource, BitBuffer, Option<TxReporter>),
+    /// Call-owned signalling: short PDUs use STCH, long messages use frame-18 SACCH.
+    Stealing {
+        call_id: CallId,
+        releasing: bool,
+        sacch: bool,
+        fragments: BsFragger,
+    },
 }
 
 const EMPTY_SCHED_ELEM: TimeslotSchedule = TimeslotSchedule {
+    time: None,
     ul1: None,
     ul2: None,
     // dl: None,
@@ -186,7 +183,10 @@ impl BsChannelScheduler {
         let slot = ts as usize - 1;
         self.dltx_queues
             .get(slot)
-            .map(|q| q.iter().any(|e| matches!(e, DlSchedElem::Stealing(..))))
+            .map(|q| {
+                q.iter()
+                    .any(|e| matches!(e, DlSchedElem::Stealing { sacch: false, fragments, .. } if !fragments.is_cancelled()))
+            })
             .unwrap_or(false)
     }
 
@@ -235,6 +235,25 @@ impl BsChannelScheduler {
     /// Returns (opportunities_to_skip, Vec<timestamps_of_granted_slots>)
     /// Returns None if no suitable opportunity is found in the schedule
     pub fn ul_find_grant_opportunity(&self, t: u8, num_slots: usize, is_halfslot: bool) -> Option<(usize, Vec<TdmaTime>)> {
+        if self.mac_slot(t).is_some_and(|slot| !slot.in_hangtime) {
+            if num_slots != 1 {
+                return None;
+            }
+            let mut grant_time = self.cur_dltime.add_timeslots(MACSCHED_TX_AHEAD as i32).forward_to_timeslot(t);
+            if grant_time.f == 18 {
+                grant_time = grant_time.add_timeslots(4);
+            }
+            let candidate = grant_time.add_timeslots(i32::from(18 - grant_time.f) * 4);
+            if candidate.is_mandatory_clch() {
+                return None;
+            }
+            let reservation = &self.ulsched[t as usize - 1][self.ul_ts_to_sched_index(&candidate)];
+            let expired = reservation.time.is_none_or(|time| time.diff(self.cur_dltime.add_timeslots(-2)) < 0);
+            let free = expired
+                || (reservation.ul1.is_none() && reservation.ul2.is_none())
+                || (reservation.time == Some(candidate) && is_halfslot && (reservation.ul1.is_none() || reservation.ul2.is_none()));
+            return free.then_some((14, vec![candidate]));
+        }
         // The granting delay counts from the DL slot carrying the grant (EN 300 392-2 clause 23.5.2.2.2).
         // No signalling is sent on DL frame 18, so the grant is then sent in the following frame.
         let mut first_opportunity = self.cur_dltime.forward_to_timeslot(t);
@@ -272,7 +291,10 @@ impl BsChannelScheduler {
             let index = self.ul_ts_to_sched_index(&candidate_t);
             let elem = &self.ulsched[t as usize - 1][index];
             // tracing::debug!("ul_find_grant_opportunity: sched[{}] ts {}: {:?}", index, candidate_t, elem);
-            if (elem.ul1.is_none() && elem.ul2.is_none()) || (is_halfslot && (elem.ul1.is_none() || elem.ul2.is_none())) {
+            if elem.time.is_none_or(|time| time.diff(self.cur_dltime.add_timeslots(-2)) < 0)
+                || (elem.ul1.is_none() && elem.ul2.is_none())
+                || (elem.time == Some(candidate_t) && is_halfslot && (elem.ul1.is_none() || elem.ul2.is_none()))
+            {
                 // Free UL slot, add this timeslot to result vec
                 grant_timeslots.push(candidate_t);
             } else {
@@ -306,6 +328,11 @@ impl BsChannelScheduler {
             let index = self.ul_ts_to_sched_index(&ts);
 
             let elem: &mut TimeslotSchedule = &mut self.ulsched[ts.t as usize - 1][index];
+            if elem.time != Some(ts) {
+                elem.ul1 = None;
+                elem.ul2 = None;
+            }
+            elem.time = Some(ts);
             if is_halfslot {
                 if elem.ul1.is_none() {
                     elem.ul1 = Some(ssi);
@@ -331,7 +358,17 @@ impl BsChannelScheduler {
     /// If successful, returns a BasicSlotgrant with the granting delay and capacity allocation.
     pub fn ul_process_cap_req(&mut self, timeslot: u8, addr: TetraAddress, res_req: &ReservationRequirement) -> Option<BasicSlotgrant> {
         let is_halfslot = res_req == &ReservationRequirement::Req1Subslot;
-        let requested_cap = if is_halfslot { 1 } else { res_req.to_req_slotcount() };
+        let traffic = self.mac_slot(timeslot).is_some_and(|slot| !slot.in_hangtime);
+        // A traffic channel has only SACCH for reserved UL access (23.5.2.2.4 note 2).
+        // Grant one opportunity; an unfinished SACCH reassembly gets another later.
+        if traffic
+            && self.dltx_queues[timeslot as usize - 1]
+                .iter()
+                .any(|item| matches!(item, DlSchedElem::Grant(..)))
+        {
+            return None;
+        }
+        let requested_cap = if is_halfslot || traffic { 1 } else { res_req.to_req_slotcount() };
 
         // Find a suitable grant opportunity
         let grant_op = self.ul_find_grant_opportunity(timeslot, requested_cap, is_halfslot);
@@ -363,7 +400,9 @@ impl BsChannelScheduler {
             } else {
                 BasicSlotgrantCapAlloc::from_req_slotcount(requested_cap)
             };
-            let grant_delay = if skips == 0 {
+            let grant_delay = if traffic {
+                BasicSlotgrantGrantingDelay::AllocStartsAtOpportunityInFr18
+            } else if skips == 0 {
                 BasicSlotgrantGrantingDelay::CapAllocAtNextOpportunity
             } else {
                 BasicSlotgrantGrantingDelay::DelayNOpportunities(skips as u8)
@@ -382,11 +421,21 @@ impl BsChannelScheduler {
         }
     }
 
+    pub fn ul_has_pending_grant(&self, timeslot: u8, ssi: u32) -> bool {
+        let now = self.cur_dltime.add_timeslots(-2);
+        self.ulsched[timeslot as usize - 1]
+            .iter()
+            .any(|entry| entry.time.is_some_and(|time| time.diff(now) >= 0) && (entry.ul1 == Some(ssi) || entry.ul2 == Some(ssi)))
+    }
+
     /// Returns schedule info for the given uplink timeslot and full-or-subslot
     /// If Both is requested, schedule is assumed to have matching allocation for two subslots
     /// If not, a warning is issued and None is returned.
     pub fn ul_get_slot_owner(&self, ts: TdmaTime, slot: PhyBlockNum) -> Option<u32> {
         let sched = &self.ulsched[ts.t as usize - 1][self.ul_ts_to_sched_index(&ts)];
+        if sched.time != Some(ts) {
+            return None;
+        }
         match slot {
             PhyBlockNum::Block1 => sched.ul1,
             PhyBlockNum::Block2 => sched.ul2,
@@ -407,6 +456,9 @@ impl BsChannelScheduler {
     // ETSI requires the BS to keep attempting reception.
     pub fn ul_release_slot(&mut self, ts: TdmaTime, slot: PhyBlockNum) {
         let sched = &mut self.ulsched[ts.t as usize - 1][self.ul_ts_to_sched_index(&ts)];
+        if sched.time != Some(ts) {
+            return;
+        }
         match slot {
             PhyBlockNum::Block1 => sched.ul1 = None,
             PhyBlockNum::Block2 => sched.ul2 = None,
@@ -420,6 +472,9 @@ impl BsChannelScheduler {
 
     fn ul_get_usage(&self, ts: TdmaTime) -> AccessAssignUlUsage {
         let ul_sched = &self.ulsched[ts.t as usize - 1][self.ul_ts_to_sched_index(&ts)];
+        if ul_sched.time != Some(ts) {
+            return AccessAssignUlUsage::CommonOnly;
+        }
         match (ul_sched.ul1, ul_sched.ul2) {
             (Some(_), Some(_)) => AccessAssignUlUsage::AssignedOnly,
             (Some(_), None) => AccessAssignUlUsage::CommonAndAssigned,
@@ -443,8 +498,13 @@ impl BsChannelScheduler {
             ts,
             addr
         );
-        let elem = DlSchedElem::RandomAccessAck(addr);
-        self.dltx_queues[ts as usize - 1].push(elem);
+        let queue = &mut self.dltx_queues[ts as usize - 1];
+        if !queue
+            .iter()
+            .any(|item| matches!(item, DlSchedElem::RandomAccessAck(pending) if pending.ssi == addr.ssi))
+        {
+            queue.push(DlSchedElem::RandomAccessAck(addr));
+        }
     }
 
     pub fn dl_enqueue_tma(&mut self, pdu: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) {
@@ -489,69 +549,94 @@ impl BsChannelScheduler {
         let pending = &mut self.pending_ra_acks[ts as usize - 1];
         if let Some(pos) = pending.iter().position(|&s| s == ssi) {
             pending.remove(pos);
-            true
-        } else {
-            false
+            return true;
         }
+        let queue = &mut self.dltx_queues[ts as usize - 1];
+        if let Some(pos) = queue
+            .iter()
+            .position(|item| matches!(item, DlSchedElem::RandomAccessAck(addr) if addr.ssi == ssi))
+        {
+            queue.remove(pos);
+            return true;
+        }
+        false
     }
 
-    /// Enqueue a MAC-RESOURCE for FACCH/stealing on a traffic timeslot. The header and TM-SDU
-    /// must fit an STCH half slot of SCH_HD_CAP type1 bits.
-    pub fn dl_enqueue_stealing(&mut self, ts: u8, pdu: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) {
-        let Some(slot) = self.mac_slot(ts) else {
-            tracing::warn!("dl_enqueue_stealing: no circuit on ts {}, discarding", ts);
-            if let Some(reporter) = tx_reporter {
-                reporter.mark_discarded();
-            }
-            return;
-        };
+    /// STCH cannot fragment across slots (23.4.2.1.7). Use SACCH for anything larger
+    /// than one half-slot, keeping the complete TM-SDU and its LLC acknowledgement intact.
+    pub fn dl_enqueue_stealing(&mut self, ts: u8, pdu: MacResource, mut sdu: BitBuffer, tx_reporter: Option<TxReporter>) {
         tracing::info!(
             "dl_enqueue_stealing: ts {} enqueueing STCH {:?} ({} SDU bits)",
             ts,
             pdu,
             sdu.get_len()
         );
-        self.dltx_queues[ts as usize - 1].push(DlSchedElem::Stealing(slot.call_id, pdu, sdu, tx_reporter));
+        let Some((owner, releasing)) = self
+            .state
+            .with_circuits(|circuits| circuits.get_circuit_by_dl_ts(ts).map(|call| (call.call_id, call.is_releasing())))
+        else {
+            tracing::warn!("discarding STCH signalling on unassigned ts {ts}");
+            if let Some(reporter) = tx_reporter {
+                reporter.mark_discarded();
+            }
+            return;
+        };
+        if releasing {
+            // A long D-INFO must not hold up the call's D-RELEASE.
+            self.dltx_queues[ts as usize - 1]
+                .retain(|item| !matches!(item, DlSchedElem::Stealing { call_id, releasing: false, .. } if *call_id == owner));
+        }
+        let sacch = pdu.compute_header_len() + sdu.get_len() > SCH_HD_CAP;
+        sdu.seek(0);
+        self.dltx_queues[ts as usize - 1].push(DlSchedElem::Stealing {
+            call_id: owner,
+            releasing,
+            sacch,
+            fragments: BsFragger::new_assigned(pdu, sdu, tx_reporter),
+        });
     }
 
-    /// Builds the STCH half slot for a stolen MAC-RESOURCE at its transmission time `t`. When the
-    /// channel is encrypted, all signalling stolen from it is encrypted (TS 100 392-7 clause 6.7.1.3).
-    fn build_stch_block(&self, mut pdu: MacResource, mut sdu: BitBuffer, t: TdmaTime) -> BitBuffer {
-        const NULL_PDU_LEN_BITS: usize = 16;
-
-        // The length indication rounds up to whole octets, but fill bits may only complete
-        // the PDU up to the capacity of the MAC block (clause 23.4.2.2).
-        let sdu_len = sdu.get_len();
-        pdu.update_len_and_fill_ind(sdu_len);
-        let num_fill_bits = fillbits::addition::compute_required(pdu.compute_header_len() + sdu_len, SCH_HD_CAP);
-        pdu.fill_bits = num_fill_bits > 0;
-
-        let mut block = BitBuffer::new(SCH_HD_CAP);
-        sdu.seek(0);
-        match &self.aie {
-            Some(aie) => {
-                let encrypt = aie.circuit_is_encrypted(t.t);
-                if !aie.write_mac_resource(&mut pdu, &mut sdu, sdu_len, &mut block, t, encrypt) && encrypt {
-                    tracing::warn!(
-                        "build_stch_block: keys unavailable for {:?} on encrypted ts {}, sent in clear",
-                        pdu.addr,
-                        t.t
-                    );
-                }
-            }
-            None => {
-                if let Err(e) = pdu.to_bitbuf(&mut block) {
-                    tracing::error!("failed writing {:?}: {:?}", pdu, e);
-                }
-                block.copy_bits(&mut sdu, sdu_len);
-            }
+    fn dl_build_assigned_block(&mut self, t: TdmaTime, sacch: bool, capacity: usize, kss_offset: usize) -> Option<BitBuffer> {
+        let q = &mut self.dltx_queues[t.t as usize - 1];
+        q.retain(|item| !matches!(item, DlSchedElem::Stealing { fragments, .. } if fragments.is_cancelled()));
+        let index = q
+            .iter()
+            .position(|item| matches!(item, DlSchedElem::Stealing { sacch: channel, .. } if *channel == sacch))?;
+        let DlSchedElem::Stealing {
+            call_id,
+            releasing,
+            mut fragments,
+            ..
+        } = q.remove(index)
+        else {
+            unreachable!()
+        };
+        if sacch && fragments.should_wait_for_full_slot(capacity, SCH_F_CAP) {
+            self.dltx_queues[t.t as usize - 1].insert(
+                index,
+                DlSchedElem::Stealing {
+                    call_id,
+                    releasing,
+                    sacch,
+                    fragments,
+                },
+            );
+            return None;
         }
-
-        // ETSI 23.4.3.1 fill bit addition: a '1' immediately after the TM-SDU,
-        // then zeros up to the indicated length. Without the leading '1', a
-        // receiver performing the mandated fill bit deletion (23.4.3.2) strips
-        // backwards past the fill region into the PDU and corrupts its tail.
-        fillbits::addition::write(&mut block, Some(num_fill_bits));
+        let mut block = BitBuffer::new(capacity);
+        let complete = fragments.get_next_chunk_at(&mut block, t, &self.aie, kss_offset);
+        assert!(sacch || complete, "STCH must not fragment across slots");
+        if !complete {
+            self.dltx_queues[t.t as usize - 1].insert(
+                index,
+                DlSchedElem::Stealing {
+                    call_id,
+                    releasing,
+                    sacch,
+                    fragments,
+                },
+            );
+        }
 
         // Complete the remaining half-slot capacity with a Null PDU followed by
         // a '1' and zeros (ETSI 23.4.2.2), instead of leaving raw zeros.
@@ -564,7 +649,7 @@ impl BsChannelScheduler {
             block.write_bit(1);
             // Rest of the buffer is already zeroed.
         }
-        block
+        Some(block)
     }
 
     fn dl_enqueue_tma_frag_next_frame(&mut self, fragger: BsFragger) {
@@ -728,7 +813,7 @@ impl BsChannelScheduler {
         let mut i = 0;
         let mut item_was_discarded = false;
         while i < queue.len() {
-            if matches!(queue[i], DlSchedElem::Stealing(..)) {
+            if matches!(queue[i], DlSchedElem::Stealing { .. }) {
                 i += 1;
             } else {
                 // Found a to-be-discarded element.
@@ -870,15 +955,12 @@ impl BsChannelScheduler {
                             buf_opt = Some(buf);
                         }
 
-                        DlSchedElem::Stealing(_, _, _, tx_reporter) => {
+                        DlSchedElem::Stealing { .. } => {
                             // Stealing items should only appear on traffic timeslots; discard if found here
                             tracing::warn!(
                                 "dl_build_block_from_signalling_schedule: Stealing item found on non-traffic ts {}, discarding",
                                 ts.t
                             );
-                            if let Some(tx_reporter) = tx_reporter {
-                                tx_reporter.mark_discarded();
-                            }
                         }
 
                         _ => panic!("finalize_ts_for_tick: Unexpected DlSchedElem type: {:?}", sched_elem),
@@ -921,27 +1003,38 @@ impl BsChannelScheduler {
             BitBuffer::new(TCH_S_CAP)
         };
 
-        // Check for FACCH/stealing: take a queued Stealing item (highest priority signaling)
-        let (stch_opt, tx_reporter_opt) = {
-            let q = &mut self.dltx_queues[ts.t as usize - 1];
-            if let Some(i) = q.iter().position(|e| matches!(e, DlSchedElem::Stealing(..))) {
-                match q.remove(i) {
-                    DlSchedElem::Stealing(_, pdu, sdu, tx_reporter) => (Some(self.build_stch_block(pdu, sdu, ts)), tx_reporter),
-                    _ => unreachable!(),
-                }
-            } else {
-                (None, None)
+        // A MAC-ACCESS may carry only a BL-ACK: there need not be a CMCE response
+        // into which its random-access acknowledgement could be piggybacked.
+        let replies = self.dl_take_all_grants_and_acks(ts.t);
+        let pending = std::mem::take(&mut self.pending_ra_acks[ts.t as usize - 1]);
+        for reply in replies.into_iter().chain(
+            pending
+                .into_iter()
+                .map(|ssi| DlSchedElem::RandomAccessAck(TetraAddress::new(ssi, tetra_core::SsiType::Issi))),
+        ) {
+            let is_grant = matches!(reply, DlSchedElem::Grant(..));
+            let pdu = match reply {
+                DlSchedElem::RandomAccessAck(addr) => Self::dl_make_minimal_resource(&addr, None, true),
+                DlSchedElem::Grant(addr, grant) => Self::dl_make_minimal_resource(&addr, Some(grant), false),
+                _ => unreachable!(),
+            };
+            self.dl_enqueue_stealing(ts.t, pdu, BitBuffer::new(0), None);
+            if is_grant {
+                // The encoded granting delay is relative to this transmitted slot.
+                let queue = &mut self.dltx_queues[ts.t as usize - 1];
+                let grant = queue.pop().expect("assigned grant was enqueued");
+                queue.insert(0, grant);
             }
-        };
+        }
+        let stch_opt = self.dl_build_assigned_block(ts, false, SCH_HD_CAP, 0);
 
         // Warn about other queued signaling that can't be sent via stealing yet
-        if stch_opt.is_none() && !self.dltx_queues[ts.t as usize - 1].is_empty() {
+        if stch_opt.is_none()
+            && self.dltx_queues[ts.t as usize - 1]
+                .iter()
+                .any(|item| !matches!(item, DlSchedElem::Stealing { sacch: true, .. }))
+        {
             tracing::warn!("dl_build_traffic_block: queued signaling on ts {} but no stealing item", ts.t);
-        }
-
-        // If desired, report transmission
-        if let Some(tx_reporter) = tx_reporter_opt {
-            tx_reporter.mark_transmitted();
         }
 
         let mut tch_buf = tch_buf;
@@ -1033,21 +1126,20 @@ impl BsChannelScheduler {
                     owner
                 );
                 self.clear_tx_data(slot);
-                let queue = &mut self.dltx_queues[idx];
-                let mut i = 0;
-                while i < queue.len() {
-                    if matches!(&queue[i], DlSchedElem::Stealing(call_id, ..) if Some(*call_id) != owner) {
-                        let DlSchedElem::Stealing(call_id, _, _, reporter) = queue.remove(i) else {
-                            unreachable!()
-                        };
-                        tracing::warn!("Discarding stale FACCH for call_id={} on ts {} (owner={:?})", call_id, slot, owner);
-                        if let Some(reporter) = reporter {
-                            reporter.mark_discarded();
+                self.dltx_queues[idx].retain(|item| {
+                    if let DlSchedElem::Stealing { call_id, .. } = item {
+                        if Some(*call_id) != owner {
+                            tracing::warn!(
+                                "Discarding stale assigned signalling for call_id={} on ts {} (owner={:?})",
+                                call_id,
+                                slot,
+                                owner
+                            );
+                            return false;
                         }
-                    } else {
-                        i += 1;
                     }
-                }
+                    true
+                });
                 self.slot_owner[idx] = owner;
             }
 
@@ -1151,7 +1243,9 @@ impl BsChannelScheduler {
         } else {
             // Signalling mode (either no circuit, or hangtime on an allocated timeslot)
             // Integrate all grants and random access acks into resources (either existing or new)
-            self.dl_integrate_sched_elems_for_timeslot(ts);
+            if ts.f != 18 || !self.circuit_is_active(ts.t) {
+                self.dl_integrate_sched_elems_for_timeslot(ts);
+            }
 
             // Fill our signalling block with scheduled items (if any)
             let buf = self.dl_build_block_from_signalling_schedule(ts);
@@ -1195,9 +1289,25 @@ impl BsChannelScheduler {
             }
         };
 
-        // Sanity check: frame 18 should not carry user blocks
-        if elem.blk1.is_some() {
-            assert!(ts.f != 18, "frame 18 shouldn't have blk1 set");
+        // SACCH fragmentation is legal across frame 18s, unlike STCH (23.4.2.1.5).
+        // Retain mandatory BSCH/BNCH, and use the correct half-block KSS allocation.
+        if ts.f == 18 && self.circuit_is_active(ts.t) {
+            let half_slot = ts.is_mandatory_bsch() || ts.is_mandatory_bnch();
+            let capacity = if half_slot { SCH_HD_CAP } else { SCH_F_CAP };
+            let offset = if ts.is_mandatory_bsch() { KSS_OFFSET_HALF_SLOT_2 } else { 0 };
+            if let Some(block) = self.dl_build_assigned_block(ts, true, capacity, offset) {
+                let signalling = TmvUnitdataReq {
+                    logical_channel: if half_slot { LogicalChannel::SchHd } else { LogicalChannel::SchF },
+                    mac_block: block,
+                    scrambling_code: self.scrambling_code,
+                };
+                if ts.is_mandatory_bsch() {
+                    elem.blk1 = Some(self.generate_default_blks(ts));
+                    elem.blk2 = Some(signalling);
+                } else {
+                    elem.blk1 = Some(signalling);
+                }
+            }
         }
 
         // Construct the BBK block to reflect UL/DL usage
@@ -1264,12 +1374,6 @@ impl BsChannelScheduler {
 
         // tracing::warn!("start finalize");
         // self.dump_ul_schedule_full(true);
-
-        // Abandonment backstop. Normal reservations are already gone by now via
-        // ul_release_slot, so this only ever catches a grant the MS never used.
-        let index = self.ul_ts_to_sched_index(&ts.add_timeslots(-4 * UL_RESERVATION_ABANDONED_FRAMES));
-        self.ulsched[ts.t as usize - 1][index].ul1 = None;
-        self.ulsched[ts.t as usize - 1][index].ul2 = None;
 
         // tracing::warn!("end finalize");
         // self.dump_ul_schedule_full(true);

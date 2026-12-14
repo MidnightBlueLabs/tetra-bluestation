@@ -11,7 +11,7 @@ mod indiv_call;
 mod registry;
 mod sds;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -67,6 +67,7 @@ pub struct Core {
     sds_pending: HashMap<Leg, PendingSds>,
     sds_routes: HashMap<Leg, SdsRoute>,
     outbox: Vec<(ConnId, Vec<u8>)>,
+    dtmf_signalling: HashSet<ConnId>,
 }
 
 impl Core {
@@ -82,6 +83,7 @@ impl Core {
             sds_pending: HashMap::new(),
             sds_routes: HashMap::new(),
             outbox: Vec::new(),
+            dtmf_signalling: HashSet::new(),
         }
     }
 
@@ -89,6 +91,7 @@ impl Core {
     pub fn attach(&mut self, conn: ConnId, profile: Arc<ClientProfile>) {
         debug!("{} attached as conn {}", profile.name, conn);
         self.conns.insert(conn, profile);
+        self.dtmf_signalling.remove(&conn);
     }
 
     /// A base station disconnected: forget its subscribers and tear down what it took part in.
@@ -96,6 +99,7 @@ impl Core {
         let Some(profile) = self.conns.remove(&conn) else {
             return;
         };
+        self.dtmf_signalling.remove(&conn);
         let lost_groups = self.registry.purge(conn);
         debug!(
             "{} detached (conn {}), {} subscriber(s) remain registered",
@@ -170,6 +174,7 @@ impl Core {
                     FRAME_TYPE_SDS_TRANSFER => self.on_sds_transfer(leg, frame.length_bits, &frame.data, data, now),
                     FRAME_TYPE_SDS_REPORT => self.on_sds_report(leg, frame.data.first().copied().unwrap_or(0)),
                     FRAME_TYPE_DTMF_DATA => self.relay_individual(leg, data),
+                    FRAME_TYPE_DTMF_SIGNALLING => self.on_dtmf_signalling(leg, &frame, data),
                     other => debug!("{}: ignoring frame type {} uuid={}", self.name(conn), other, frame.identifier),
                 }
             }
@@ -181,14 +186,16 @@ impl Core {
                     err.data.len()
                 )
             }
-            BrewMessage::Service(svc) => {
-                debug!(
-                    "{}: ignoring service message {}: {}",
-                    self.name(conn),
-                    svc.service_type,
-                    svc.json_data
-                )
-            }
+            BrewMessage::Service(svc) => match codec::is_dtmf_capability(&svc) {
+                Ok(true) => {
+                    self.dtmf_signalling.insert(conn);
+                }
+                Ok(false) => debug!("{}: ignoring service message {}", self.name(conn), svc.service_type),
+                Err(error) => {
+                    warn!("{}: {error}", self.name(conn));
+                    self.send(conn, codec::build_error(BREW_TYPE_MALFORMED, error_context(data)));
+                }
+            },
         }
     }
 

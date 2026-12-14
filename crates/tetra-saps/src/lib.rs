@@ -146,4 +146,4 @@ pub use common::phy_types::*;
 pub use common::sap::{Sap, Todo};
 pub use common::sap_fields::*;
 pub use common::sapmsg::{SapMsg, SapMsgInner};
-pub use common::tx_receipt::{TxReporter, TxState};
+pub use common::tx_receipt::{TxLifetime, TxReporter, TxState};

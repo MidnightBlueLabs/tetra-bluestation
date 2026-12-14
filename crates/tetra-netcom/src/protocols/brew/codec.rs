@@ -1,5 +1,6 @@
 //! Parsing and building of binary Brew messages.
 
+use tetra_core::dtmf::{DtmfSignal, MAX_LEGACY_DTMF_DIGITS};
 use uuid::Uuid;
 
 use crate::protocols::brew::protocol::*;
@@ -13,6 +14,8 @@ pub enum BrewParseError {
     UnknownClass(u8),
     InvalidUtf8,
     InvalidUuid,
+    InvalidDtmf,
+    InvalidCapability,
 }
 
 impl std::fmt::Display for BrewParseError {
@@ -22,6 +25,8 @@ impl std::fmt::Display for BrewParseError {
             Self::UnknownClass(c) => write!(f, "unknown message class: 0x{:02x}", c),
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 in service message"),
             Self::InvalidUuid => write!(f, "invalid UUID in call control message"),
+            Self::InvalidDtmf => write!(f, "invalid DTMF signalling payload"),
+            Self::InvalidCapability => write!(f, "invalid DTMF capability message"),
         }
     }
 }
@@ -461,13 +466,81 @@ pub fn build_call_release(session_uuid: &Uuid, cause: u8) -> Vec<u8> {
 
 /// Build a DTMF data frame message.
 pub fn build_dtmf_frame(session_uuid: &Uuid, length_bits: u16, data: &[u8]) -> Vec<u8> {
+    build_frame(session_uuid, FRAME_TYPE_DTMF_DATA, length_bits, data)
+}
+
+fn build_frame(session_uuid: &Uuid, frame_type: u8, length_bits: u16, data: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(20 + data.len());
     buf.push(BREW_CLASS_FRAME);
-    buf.push(FRAME_TYPE_DTMF_DATA);
+    buf.push(frame_type);
     buf.extend_from_slice(session_uuid.as_bytes());
     write_u16_le(&mut buf, length_bits);
     buf.extend_from_slice(data);
     buf
+}
+
+/// Capability offer from the core, echoed once by a supporting base station as acknowledgement.
+pub fn build_dtmf_capability() -> Vec<u8> {
+    let mut data = vec![BREW_CLASS_SERVICE, SERVICE_TYPE_DTMF_SIGNALLING];
+    data.extend_from_slice(b"{\"extension\":\"bluestation.dtmf\",\"version\":1}\0");
+    data
+}
+
+pub fn is_dtmf_capability(service: &BrewServiceMessage) -> Result<bool, BrewParseError> {
+    if service.service_type != SERVICE_TYPE_DTMF_SIGNALLING {
+        return Ok(false);
+    }
+    #[derive(serde::Deserialize)]
+    struct Capability {
+        extension: String,
+        version: u16,
+    }
+    let capability: Capability = serde_json::from_str(&service.json_data).map_err(|_| BrewParseError::InvalidCapability)?;
+    Ok(capability.extension == "bluestation.dtmf" && capability.version == 1)
+}
+
+/// Version-1 payload: indication kind followed by ASCII digits for Start/Legacy only.
+pub fn build_dtmf_signalling(session_uuid: &Uuid, signal: &DtmfSignal) -> Result<Vec<u8>, BrewParseError> {
+    if !signal.is_valid() {
+        return Err(BrewParseError::InvalidDtmf);
+    }
+    let (kind, digits): (u8, &[u8]) = match signal {
+        DtmfSignal::Start(digits) => (0, digits),
+        DtmfSignal::End => (1, &[]),
+        DtmfSignal::NotSupported => (2, &[]),
+        DtmfSignal::NotSubscribed => (3, &[]),
+        DtmfSignal::Legacy(digits) => (4, digits),
+    };
+    let mut payload = Vec::with_capacity(1 + digits.len());
+    payload.push(kind);
+    payload.extend_from_slice(digits);
+    Ok(build_frame(
+        session_uuid,
+        FRAME_TYPE_DTMF_SIGNALLING,
+        (payload.len() * 8) as u16,
+        &payload,
+    ))
+}
+
+pub fn parse_dtmf_signalling(frame: &BrewFrameMessage) -> Result<DtmfSignal, BrewParseError> {
+    if frame.frame_type != FRAME_TYPE_DTMF_SIGNALLING
+        || frame.data.len() > MAX_LEGACY_DTMF_DIGITS + 1
+        || usize::from(frame.length_bits) != frame.data.len() * 8
+    {
+        return Err(BrewParseError::InvalidDtmf);
+    }
+    let signal = match frame.data.as_slice() {
+        [0, digits @ ..] => DtmfSignal::Start(digits.to_vec()),
+        [1] => DtmfSignal::End,
+        [2] => DtmfSignal::NotSupported,
+        [3] => DtmfSignal::NotSubscribed,
+        [4, digits @ ..] => DtmfSignal::Legacy(digits.to_vec()),
+        _ => return Err(BrewParseError::InvalidDtmf),
+    };
+    if !signal.is_valid() {
+        return Err(BrewParseError::InvalidDtmf);
+    }
+    Ok(signal)
 }
 
 /// Build a voice frame message (ACELP traffic channel data)
@@ -581,6 +654,46 @@ pub fn build_query_subscribers(issis: &[u32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tetra_core::dtmf::MAX_DTMF_DIGITS;
+
+    #[test]
+    fn dtmf_signalling_round_trips_all_indications_and_validates_payloads() {
+        let uuid = Uuid::new_v4();
+        for signal in [
+            DtmfSignal::Start(b"11*#ABCD".to_vec()),
+            DtmfSignal::End,
+            DtmfSignal::NotSupported,
+            DtmfSignal::NotSubscribed,
+            DtmfSignal::Legacy(b"09".to_vec()),
+            DtmfSignal::Start(vec![b'5'; MAX_DTMF_DIGITS]),
+            DtmfSignal::Legacy(vec![b'5'; MAX_LEGACY_DTMF_DIGITS]),
+        ] {
+            let BrewMessage::Frame(mut frame) = parse_brew_message(&build_dtmf_signalling(&uuid, &signal).unwrap()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(frame.identifier, uuid);
+            assert_eq!(parse_dtmf_signalling(&frame).unwrap(), signal);
+            frame.length_bits -= 1;
+            assert!(parse_dtmf_signalling(&frame).is_err());
+        }
+        for data in [vec![], vec![0], vec![1, b'1'], vec![5], vec![0, 5], vec![4, b'a']] {
+            let frame = BrewFrameMessage {
+                frame_type: FRAME_TYPE_DTMF_SIGNALLING,
+                identifier: uuid,
+                length_bits: (data.len() * 8) as u16,
+                data,
+            };
+            assert!(parse_dtmf_signalling(&frame).is_err());
+        }
+        let BrewMessage::Service(mut capability) = parse_brew_message(&build_dtmf_capability()).unwrap() else {
+            panic!()
+        };
+        assert!(is_dtmf_capability(&capability).unwrap());
+        capability.json_data = r#"{"extension":"other","version":1}"#.into();
+        assert!(!is_dtmf_capability(&capability).unwrap());
+        capability.json_data = "invalid".into();
+        assert!(is_dtmf_capability(&capability).is_err());
+    }
 
     #[test]
     fn test_parse_group_tx() {

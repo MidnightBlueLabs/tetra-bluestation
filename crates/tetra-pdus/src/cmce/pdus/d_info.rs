@@ -12,7 +12,7 @@ use tetra_core::{BitBuffer, expect_pdu_type, pdu_parse_error::PduParseErr};
 // note 1: If the message is sent connectionless the call identifier shall be the dummy call identifier.
 // note 2: Shall be valid for acknowledged group call only. For other types of calls it shall be set = 0.
 // note 3: Shall be valid for acknowledged group call only.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DInfo {
     /// Type1, 14 bits, See note 1,
     pub call_identifier: u16,

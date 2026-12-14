@@ -5,6 +5,8 @@ use tetra_core::{AieAlg, BitBuffer, SsiType, TdmaTime, TetraAddress, tetra_entit
 use tetra_crypto::components::aie;
 use tetra_netcom::protocols::netcom::telemetry::CallInfo;
 use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
+use tetra_pdus::cmce::fields::dtmf::{Dtmf, DtmfField, is_dtmf_digit};
+use tetra_pdus::cmce::pdus::{d_info::DInfo, u_info::UInfo};
 use tetra_pdus::cmce::{
     enums::{
         call_timeout::CallTimeout, call_timeout_setup_phase::CallTimeoutSetupPhase, cmce_pdu_type_ul::CmcePduTypeUl,
@@ -37,19 +39,150 @@ use crate::net_brew;
 use crate::netcom::telemetry::TelemetrySink;
 use crate::{
     MessageQueue,
-    cmce::components::circuit_mgr::{CircuitMgr, CircuitMgrCmd, CircuitRequest},
+    cmce::components::{
+        circuit_mgr::{CircuitMgr, CircuitMgrCmd, CircuitRequest},
+        dtmf::DtmfState,
+    },
 };
 
 /// Clause 11 Call Control CMCE sub-entity.
 ///
-/// All call state lives in the global `CircuitStore` and `SubscriberStore`, reached through
+/// Call topology and traffic state live in the global `CircuitStore` and `SubscriberStore`, reached through
 /// `state`. `circuits` is the only handle allowed to create, mutate and destroy circuits, and
-/// it also owns the cached D-SETUP PDUs used for late entry and teardown.
+/// it also owns the cached D-SETUP PDUs used for late entry and teardown. DTMF exchange state
+/// is local to call control and is discarded when the call closes.
 pub struct CcBsSubentity {
     config: SharedConfig,
     state: StackState,
     dltime: TdmaTime,
     circuits: CircuitMgr,
+    dtmf: DtmfState,
+}
+
+impl CcBsSubentity {
+    fn send_dtmf(
+        &mut self,
+        queue: &mut MessageQueue,
+        call_id: u16,
+        address: TetraAddress,
+        ts: u8,
+        dtmf: &Dtmf,
+        receipt: Option<TxReporter>,
+    ) {
+        let pdu = DInfo {
+            call_identifier: call_id,
+            dtmf: Some(dtmf.to_field().expect("validated DTMF")),
+            ..Default::default()
+        };
+        let mut sdu = BitBuffer::new_autoexpand(80);
+        pdu.to_bitbuf(&mut sdu).expect("Failed to serialize DInfo");
+        sdu.seek(0);
+        let mut message = Self::build_sapmsg_stealing(sdu, address, ts, None);
+        if let SapMsgInner::LcmcMleUnitdataReq(req) = &mut message.msg {
+            req.tx_reporter = Some(receipt.unwrap_or_else(|| self.dtmf.receipt(call_id)));
+            req.layer2service = Layer2Service::Acknowledged;
+        }
+        queue.push_back(message);
+    }
+
+    fn rx_u_info(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
+        let SapMsgInner::LcmcMleUnitdataInd(prim) = &mut message.msg else {
+            unreachable!()
+        };
+        let pdu = match UInfo::from_bitbuf(&mut prim.sdu) {
+            Ok(pdu) => pdu,
+            Err(error) => {
+                tracing::warn!("Failed parsing U-INFO: {error:?}");
+                return;
+            }
+        };
+        let Some(field) = &pdu.dtmf else {
+            unimplemented_log!("U-INFO without DTMF: {:?}", pdu);
+            return;
+        };
+        let dtmf = match Dtmf::from_field(field) {
+            Ok(dtmf) => dtmf,
+            Err(error) => {
+                tracing::warn!("Invalid U-INFO DTMF call_id={}: {error:?}", pdu.call_identifier);
+                return;
+            }
+        };
+        let sender = prim.received_tetra_address;
+        if sender.ssi_type != SsiType::Issi {
+            tracing::warn!("U-INFO DTMF from non-individual address {sender:?}");
+            return;
+        }
+        let call_id = pdu.call_identifier;
+        let Some(call) = self.circuits.live_circuit(call_id) else {
+            tracing::warn!("U-INFO DTMF for unknown call_id={call_id}");
+            let release = DRelease {
+                call_identifier: call_id,
+                disconnect_cause: DisconnectCause::InvalidCallIdentifier,
+                notification_indicator: None,
+                facility: None,
+                proprietary: None,
+            };
+            let mut sdu = BitBuffer::new_autoexpand(32);
+            release.to_bitbuf(&mut sdu).expect("Failed to serialize DRelease");
+            sdu.seek(0);
+            queue.push_back(Self::build_sapmsg(sdu, None, sender, Layer2Service::Unacknowledged, None));
+            return;
+        };
+        if call.is_alerting() {
+            tracing::warn!("U-INFO DTMF before call_id={call_id} is established");
+            return;
+        }
+        if call.is_group_call() {
+            let member = call.caller == sender.ssi
+                || self.state.with_subscribers(|s| {
+                    s.get_attached_groups(sender.ssi)
+                        .is_some_and(|groups| groups.contains(&call.callee))
+                });
+            if member && matches!(dtmf, Dtmf::Start(_) | Dtmf::Legacy(_)) {
+                // Group DTMF is outside the scope of TS 100 392-2 14.5.2.2.5.
+                self.send_dtmf(queue, call_id, sender, call.dl_ts(), &Dtmf::NotSupported, None);
+            } else if !member {
+                tracing::warn!("U-INFO DTMF from non-member {} on group call_id={call_id}", sender.ssi);
+            }
+            return;
+        }
+        let local = if call.is_over_brew() {
+            sender.ssi == call.local_leg().0.ssi
+        } else {
+            sender.ssi == call.caller || sender.ssi == call.callee
+        };
+        if !local {
+            tracing::warn!("U-INFO DTMF from non-party {} on call_id={call_id}", sender.ssi);
+            return;
+        }
+        if pdu.modify.is_some() || pdu.facility.is_some() || pdu.proprietary.is_some() {
+            unimplemented_log!("U-INFO optional fields other than DTMF");
+        }
+        if !self.dtmf.accept(call_id, sender.ssi, &dtmf) {
+            return;
+        }
+        if call.is_over_brew() {
+            if matches!(dtmf, Dtmf::NotSupported | Dtmf::NotSubscribed) {
+                if !self.dtmf.network_originated(call_id) {
+                    tracing::warn!("Unsolicited DTMF result on call_id={call_id}");
+                    return;
+                }
+                self.dtmf.reject_network(call_id);
+            }
+            Self::signal_brew(queue, CmceEvent::DtmfSignalling { call_id, signal: dtmf });
+        } else {
+            let (peer, ts) = if sender.ssi == call.caller {
+                (call.callee_addr(), call.callee_ts())
+            } else {
+                (call.caller_addr(), call.ul_ts())
+            };
+            if matches!(dtmf, Dtmf::NotSupported | Dtmf::NotSubscribed) && !self.dtmf.originated(call_id, peer.ssi) {
+                tracing::warn!("Unsolicited DTMF result on call_id={call_id}");
+                return;
+            }
+            self.send_dtmf(queue, call_id, peer, ts, &dtmf, None);
+        }
+    }
 }
 
 /// ===== Global circuit view queries =====
@@ -84,6 +217,7 @@ impl CcBsSubentity {
             circuits: CircuitMgr::new(state.clone(), telemetry),
             state,
             dltime: TdmaTime::default(),
+            dtmf: DtmfState::default(),
         }
     }
 
@@ -926,7 +1060,7 @@ impl CcBsSubentity {
         let d_alert = DAlert {
             call_identifier: call.call_id,
             call_time_out_set_up_phase: 0,
-            reserved: false,
+            reserved: true,
             simplex_duplex_selection: call.is_duplex,
             call_queued: false,
             basic_service_information: None,
@@ -1168,6 +1302,13 @@ impl CcBsSubentity {
             tracing::warn!("U-ALERT for unknown individual call_id={}", pdu.call_identifier);
             return;
         };
+        if prim.received_tetra_address.ssi_type != SsiType::Issi
+            || prim.received_tetra_address.ssi != call.callee
+            || (call.is_over_brew() && !call.is_mobile_terminated)
+        {
+            tracing::warn!("U-ALERT from non-called party on call_id={}", call.call_id);
+            return;
+        }
         if !call.is_alerting() || call.has_alerted || !call.hook_on_off {
             tracing::warn!("U-ALERT ignored for call_id={} in state {:?}", call.call_id, call.state);
             return;
@@ -1220,18 +1361,23 @@ impl CcBsSubentity {
                 return;
             }
         };
-        // ETSI 14.5.1.1.1: the called party offers simplex when it cannot do the duplex call.
-        if !pdu.simplex_duplex_selection {
-            self.downgrade_individual_to_simplex(pdu.call_identifier);
-        }
         let Some(call) = self.circuits.live_individual_circuit(pdu.call_identifier) else {
             tracing::warn!("U-CONNECT for unknown individual call_id={}", pdu.call_identifier);
             return;
         };
-        if call.is_tx() {
-            tracing::warn!("U-CONNECT for already-active call_id={}, ignoring", pdu.call_identifier);
+        if prim.received_tetra_address.ssi_type != SsiType::Issi
+            || prim.received_tetra_address.ssi != call.callee
+            || (call.is_over_brew() && !call.is_mobile_terminated)
+            || !call.is_alerting()
+        {
+            tracing::warn!("U-CONNECT from non-called party or outside setup on call_id={}", call.call_id);
             return;
         }
+        // Validate the answering party before allowing its proposed mode to alter the call.
+        if !pdu.simplex_duplex_selection {
+            self.downgrade_individual_to_simplex(pdu.call_identifier);
+        }
+        let call = self.circuits.live_individual_circuit(pdu.call_identifier).expect("validated call");
         self.circuits.set_state(pdu.call_identifier, CircuitState::new_tx());
 
         // Terminated call: through-connect the MS and relay the answer to the backend. The MS
@@ -1420,6 +1566,7 @@ impl CcBsSubentity {
         let Some(call) = self.circuits.live_individual_circuit(call_id) else {
             return;
         };
+        self.dtmf.clear_call(call_id);
         // Once active both parties are on the traffic channel, so steal the D-RELEASE onto
         // it. During setup or alerting they are still on the control channel, so send it
         // there, otherwise a reject or caller cancel never reaches the other party.
@@ -1599,7 +1746,8 @@ impl CcBsSubentity {
             CmcePduTypeUl::UDisconnect => self.rx_u_disconnect(_queue, message),
             CmcePduTypeUl::UAlert => self.rx_u_alert(_queue, message),
             CmcePduTypeUl::UConnect => self.rx_u_connect(_queue, message),
-            CmcePduTypeUl::UInfo | CmcePduTypeUl::UStatus | CmcePduTypeUl::UCallRestore => {
+            CmcePduTypeUl::UInfo => self.rx_u_info(_queue, message),
+            CmcePduTypeUl::UStatus | CmcePduTypeUl::UCallRestore => {
                 unimplemented_log!("{}", pdu_type);
             }
             _ => {
@@ -1614,9 +1762,7 @@ impl CcBsSubentity {
 
         // The circuit manager runs the call timers and the D-SETUP schedule; this only turns
         // its commands into PDUs and signals.
-        let Some(tasks) = self.circuits.tick_start(dltime) else {
-            return;
-        };
+        let tasks = self.circuits.tick_start(dltime).unwrap_or_default();
         for task in tasks {
             match task {
                 CircuitMgrCmd::HangtimeExpired(call_id) => {
@@ -1694,6 +1840,14 @@ impl CcBsSubentity {
                 }
             }
         }
+        let circuits = &self.circuits;
+        self.dtmf.retain_calls(|call_id| circuits.live_circuit(call_id).is_some());
+        for (call_id, dtmf, receipt) in self.dtmf.tick(dltime) {
+            if let Some(call) = self.circuits.live_individual_circuit(call_id) {
+                let (address, ts) = call.local_leg();
+                self.send_dtmf(queue, call_id, address, ts, &dtmf, Some(receipt));
+            }
+        }
     }
 
     /// Release a group call. Moves it to Releasing immediately so it cannot be re-keyed or
@@ -1704,6 +1858,7 @@ impl CcBsSubentity {
         let Some(call) = self.circuits.live_group_circuit(call_id) else {
             return;
         };
+        self.dtmf.clear_call(call_id);
         let ts = call.dl_ts();
 
         match self.circuits.take_setup(call_id) {
@@ -1723,6 +1878,7 @@ impl CcBsSubentity {
 
     /// Tear down a released call: close the circuit(s), free the timeslot(s), notify Brew.
     fn finalize_release(&mut self, queue: &mut MessageQueue, call_id: u16) {
+        self.dtmf.clear_call(call_id);
         let Some(call) = self.circuits.get_circuit_by_callid(call_id) else {
             tracing::warn!("finalize_release for unknown call_id={}", call_id);
             return;
@@ -2143,6 +2299,39 @@ impl CcBsSubentity {
             BrewEvent::SimplexIdle { call_id } => {
                 // Floor free: grant it to the local caller so it can talk.
                 self.brew_simplex_floor(queue, call_id, true);
+            }
+            BrewEvent::Dtmf { call_id, digit } => {
+                let active = self
+                    .circuits
+                    .live_individual_circuit(call_id)
+                    .is_some_and(|call| call.is_over_brew() && !call.is_alerting());
+                if !active || !is_dtmf_digit(digit) {
+                    tracing::warn!("DTMF from Brew for inactive call or invalid digit, call_id={call_id}");
+                    return;
+                }
+                self.dtmf.enqueue(call_id, digit);
+            }
+            BrewEvent::DtmfSignalling { call_id, signal } => {
+                let Some(call) = self
+                    .circuits
+                    .live_individual_circuit(call_id)
+                    .filter(|call| call.is_over_brew() && !call.is_alerting())
+                else {
+                    tracing::warn!("DTMF signalling for inactive network call_id={call_id}");
+                    return;
+                };
+                let (address, ts) = call.local_leg();
+                if !signal.is_valid() {
+                    tracing::warn!("Invalid network DTMF indication on call_id={call_id}");
+                    return;
+                }
+                if matches!(signal, Dtmf::NotSupported | Dtmf::NotSubscribed) && !self.dtmf.originated(call_id, address.ssi) {
+                    tracing::warn!("Unsolicited network DTMF result on call_id={call_id}");
+                    return;
+                }
+                if self.dtmf.accept_network(call_id, &signal) {
+                    self.send_dtmf(queue, call_id, address, ts, &signal, None);
+                }
             }
         }
     }

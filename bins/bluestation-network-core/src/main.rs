@@ -112,6 +112,7 @@ fn main() {
         tls,
         auth,
         idle_timeout: Duration::from_secs(cfg.timers.idle_timeout_secs),
+        dtmf_signalling: true,
     };
     brew_server::run_with_shutdown(server_cfg, sessions, move |peer| {
         BrewHandler::new(switch.clone(), profiles.clone(), peer.to_string(), inbound.clone())

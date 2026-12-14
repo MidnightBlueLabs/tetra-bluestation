@@ -60,6 +60,13 @@ also needs `"CustomRequest"` granted.
 The core has no other links: it does not connect to TetraPack or other Brew servers, and
 needs no subscriber service.
 
+## DTMF
+
+Individual-call DTMF uses the existing Brew connection. Supporting BlueStation
+base stations automatically negotiate a private extension preserving start/end
+indications and failure results; legacy peers continue using ASCII digits.
+No additional service or configuration is required.
+
 ## Configuration
 
 An annotated example is in

@@ -40,12 +40,22 @@ impl UmacBsDefrag {
     /// DEFRAG_TS_BEFORE_TIMEOUT timeslots before `t`. `t` is in the same (uplink) time base as the
     /// fragment timestamps passed to insert_first/insert_next.
     pub fn age_buffers(&mut self, t: TdmaTime) {
-        for map in &mut self.buffers {
+        self.age_buffers_on_channels(t, |_| false);
+    }
+
+    /// T.202 counts signalling opportunities, not traffic frames (23.4.2.1.5 b).
+    pub fn age_buffers_on_channels(&mut self, t: TdmaTime, sacch: impl Fn(u8) -> bool) {
+        for (index, map) in self.buffers.iter_mut().enumerate() {
+            let timeout = if sacch((index + 1) as u8) {
+                (1 + T202_FRAMES) * 18 * 4
+            } else {
+                DEFRAG_TS_BEFORE_TIMEOUT
+            };
             map.retain(|ssi, buffer| {
                 if buffer.state != DefragBufferState::Active {
                     return false;
                 }
-                if t.diff(buffer.t_last) > DEFRAG_TS_BEFORE_TIMEOUT {
+                if t.diff(buffer.t_last) > timeout {
                     tracing::info!(
                         "defrag_buffer for ts {} ssi {} timed out after {} fragments, discarding",
                         buffer.t_last.t,
@@ -174,6 +184,17 @@ impl UmacBsDefrag {
 mod tests {
     use super::*;
     use tetra_core::{address::SsiType, bitbuffer::BitBuffer, debug};
+
+    #[test]
+    fn sacch_timeout_counts_frame18_opportunities_not_speech_frames() {
+        let first = TdmaTime { h: 0, m: 2, f: 18, t: 2 };
+        let mut defragger = UmacBsDefrag::new();
+        start_buffer(&mut defragger, 1234, first);
+        defragger.age_buffers_on_channels(first.add_timeslots(2 * 18 * 4), |slot| slot == 2);
+        assert!(defragger.buffers[1].contains_key(&1234));
+        defragger.age_buffers_on_channels(first.add_timeslots(11 * 18 * 4), |slot| slot == 2);
+        assert!(!defragger.buffers[1].contains_key(&1234));
+    }
 
     #[test]
     fn test_3_chunks() {

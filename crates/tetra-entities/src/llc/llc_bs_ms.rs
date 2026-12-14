@@ -162,6 +162,7 @@ impl Llc {
     /// Process incoming ACK per ETSI 22.3.2.3(k).
     /// Matches by SSI and N(R) so that retransmitted BL-DATA entries are matched correctly.
     fn process_incoming_ack(&mut self, addr: TetraAddress, nr: u8) {
+        self.outbound_messages.retain(|message| !message.tx_reporter.is_cancelled());
         // Get the expected ACK entry
         let Some(expected_ack) = self.take_expected_ack_for_ssi(addr.ssi) else {
             tracing::warn!("received unexpected ACK for SSI {} N(R) {}", addr.ssi, nr);
@@ -287,6 +288,9 @@ impl Llc {
         let SapMsgInner::TlaTlDataReqBl(mut prim) = message.msg else {
             panic!()
         };
+        if prim.tx_reporter.as_ref().is_some_and(TxReporter::is_cancelled) {
+            return;
+        }
 
         if prim.main_address.ssi_type == SsiType::Gssi {
             // Acknowledged service to a group requires a slot grant for the low level presence
@@ -828,6 +832,7 @@ impl TetraEntityTrait for Llc {
     }
 
     fn tick_end(&mut self, queue: &mut MessageQueue) {
+        self.outbound_messages.retain(|message| !message.tx_reporter.is_cancelled());
         let mut _had_activity = false;
 
         // Step 1 / 4: Check if we have any transmitted messages that were not acked within the expected window

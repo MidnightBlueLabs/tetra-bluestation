@@ -29,6 +29,12 @@ use tetra_saps::{
 };
 
 use common::ComponentTest;
+use tetra_entities::umac::subcomp::{fillbits, ms_defrag::MsDefrag};
+use tetra_pdus::cmce::{
+    fields::dtmf::{Dtmf, DtmfField, MAX_DTMF_DIGITS, MAX_LEGACY_DTMF_DIGITS},
+    pdus::d_info::DInfo,
+};
+use tetra_pdus::umac::pdus::{mac_end_dl::MacEndDl, mac_frag_dl::MacFragDl};
 
 fn get_testing_slotter() -> (BsChannelScheduler, StackState) {
     let _guard = setup_logging_default(None);
@@ -178,6 +184,273 @@ fn steal_group_half_slot(sched: &mut BsChannelScheduler, sdu: &str) -> (MacResou
     block.seek(0);
     let pdu = MacResource::from_bitbuf(&mut block).unwrap();
     (pdu, block, ts)
+}
+
+#[test]
+fn dtmf_lists_use_legal_sacch_fragments_and_preserve_broadcasts_and_encryption() {
+    tetra_crypto::require_aie!(Tea2);
+    for (encrypted, individual) in [(false, false), (true, false), (false, true), (true, true)] {
+        for expected in [
+            Dtmf::Start(vec![b'5'; MAX_DTMF_DIGITS]),
+            Dtmf::Legacy(vec![b'#'; MAX_LEGACY_DTMF_DIGITS]),
+        ] {
+            let (mut sched, state) = get_testing_slotter();
+            setup_class3_group(&state, AieAlg::Tea2);
+            open_test_circuit(&state, 2, 4);
+            state.with_subscribers(|s| {
+                s.register(
+                    4321,
+                    Some(tetra_crypto::components::aie::keys::Dck {
+                        issi: 4321,
+                        key: [0x33; 10],
+                    }),
+                    Some(AieAlg::Tea2),
+                )
+            });
+            state.with_circuits(|c| {
+                c.update_circuit_with(1, |call| {
+                    call.aie = encrypted.then_some(AieAlg::Tea2);
+                    if individual {
+                        call.comm_type = CommunicationType::P2p;
+                        call.caller = 4321;
+                        call.callee = 1234;
+                        call.floor = Some(4321);
+                        call.is_duplex = true;
+                    }
+                })
+            });
+            let address = TetraAddress::new(4321, if individual { SsiType::Issi } else { SsiType::Gssi });
+            let config = SharedConfig::from_parts(ComponentTest::get_default_test_config(StackMode::Bs));
+            let (eck, alg) = UmacAieHelper::new(config, state).get_eck(&address).unwrap();
+            let mut sdu = BitBuffer::new_autoexpand(1100);
+            DInfo {
+                call_identifier: 1,
+                dtmf: Some(expected.to_field().unwrap()),
+                ..Default::default()
+            }
+            .to_bitbuf(&mut sdu)
+            .unwrap();
+            sdu.seek(0);
+            let receipt = TxReporter::new_unacked();
+            let mut resource = stch_resource();
+            resource.addr = Some(address);
+            sched.dl_enqueue_stealing(2, resource, sdu, Some(receipt.clone()));
+            let mut receiver = MsDefrag::new();
+            let mut started = false;
+            let mut complete = false;
+            let mut formats = [false; 3];
+            for multiframe in 1..=12 {
+                for frame in 1..=17 {
+                    let slot = finalize_slot(
+                        &mut sched,
+                        TdmaTime {
+                            h: 0,
+                            m: multiframe,
+                            f: frame,
+                            t: 2,
+                        },
+                    );
+                    assert_eq!(
+                        slot.blk1.unwrap().logical_channel,
+                        LogicalChannel::TchS,
+                        "long DTMF must not use STCH"
+                    );
+                    assert_eq!(receipt.get_state(), TxState::Pending);
+                }
+                let time = TdmaTime {
+                    h: 0,
+                    m: multiframe,
+                    f: 18,
+                    t: 2,
+                };
+                let slot = finalize_slot(&mut sched, time);
+                let (mut block, offset) = if time.is_mandatory_bsch() {
+                    formats[0] = true;
+                    assert_eq!(slot.blk1.unwrap().logical_channel, LogicalChannel::Bsch);
+                    let second = slot.blk2.unwrap();
+                    assert_eq!(second.logical_channel, LogicalChannel::SchHd);
+                    (second.mac_block, 216)
+                } else {
+                    let first = slot.blk1.unwrap();
+                    if time.is_mandatory_bnch() {
+                        formats[1] = true;
+                        assert_eq!(first.logical_channel, LogicalChannel::SchHd);
+                        assert_eq!(slot.blk2.unwrap().logical_channel, LogicalChannel::Bnch);
+                    } else {
+                        formats[2] = true;
+                        assert_eq!(first.logical_channel, LogicalChannel::SchF);
+                        assert!(slot.blk2.is_none());
+                    }
+                    (first.mac_block, 0)
+                };
+                block.seek(0);
+                let mut last = false;
+                let fill = if !started {
+                    let resource = MacResource::from_bitbuf(&mut block).unwrap();
+                    assert_eq!(resource.length_ind, 0b111111);
+                    assert_eq!(resource.encryption_mode != 0, encrypted);
+                    started = true;
+                    false
+                } else if block.peek_bits(3) == Some(0b010) {
+                    MacFragDl::from_bitbuf(&mut block).unwrap().fill_bits
+                } else {
+                    let end = MacEndDl::from_bitbuf(&mut block).unwrap();
+                    let end_pos = (usize::from(end.length_ind) * 8).min(block.get_len());
+                    block.set_raw_end(end_pos);
+                    last = true;
+                    end.fill_bits
+                };
+                if fill {
+                    let count = fillbits::removal::get_num_fill_bits(&block, block.get_len(), false);
+                    block.set_raw_end(block.get_raw_end() - count);
+                }
+                if encrypted {
+                    let length = block.get_len_remaining();
+                    aie::crypt::crypt_kss(&mut block, length, alg, &eck, time, false, offset);
+                    block.seek_rel(-(length as isize));
+                }
+                if multiframe == 1 {
+                    receiver.insert_first(&mut block, time, address, encrypted);
+                } else if last {
+                    receiver.insert_last(&mut block, time);
+                    let mut assembled = receiver.take_defragged_buf(time).unwrap().buffer;
+                    let info = DInfo::from_bitbuf(&mut assembled).unwrap();
+                    assert_eq!(Dtmf::from_field(info.dtmf.as_ref().unwrap()).unwrap(), expected);
+                    complete = true;
+                    break;
+                } else {
+                    receiver.insert_next(&mut block, time);
+                }
+            }
+            assert!(complete);
+            assert_eq!(formats, [true; 3]);
+            assert_eq!(receipt.get_state(), TxState::Transmitted);
+        }
+    }
+}
+
+#[test]
+fn release_cancels_pending_dtmf_fragments_without_discarding_other_releases() {
+    let (mut sched, state) = get_testing_slotter();
+    open_test_circuit(&state, 2, 4);
+    let tone = TxReporter::new_unacked();
+    sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr(&"10".repeat(600)), Some(tone.clone()));
+    finalize_slot(&mut sched, TdmaTime { h: 0, m: 1, f: 18, t: 2 });
+    assert_eq!(tone.get_state(), TxState::Pending);
+    state.with_circuits(|c| c.update_circuit_with(1, |call| call.state = CircuitState::Releasing { age: 0 }));
+    let releases = [TxReporter::new_unacked(), TxReporter::new_unacked()];
+    for receipt in &releases {
+        sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr("101"), Some(receipt.clone()));
+    }
+    assert_eq!(tone.get_state(), TxState::Discarded);
+    for frame in [2, 3] {
+        finalize_slot(
+            &mut sched,
+            TdmaTime {
+                h: 0,
+                m: 2,
+                f: frame,
+                t: 2,
+            },
+        );
+    }
+    assert!(releases.iter().all(|receipt| receipt.get_state() == TxState::Transmitted));
+}
+
+#[test]
+fn short_sacch_message_waits_for_a_full_slot_instead_of_fragmenting() {
+    let (mut sched, state) = get_testing_slotter();
+    open_test_circuit(&state, 2, 4);
+    let receipt = TxReporter::new_unacked();
+    let payload = "10".repeat(75);
+    sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr(&payload), Some(receipt.clone()));
+    let half = finalize_slot(&mut sched, TdmaTime { h: 0, m: 1, f: 18, t: 2 });
+    assert_eq!(half.blk1.unwrap().logical_channel, LogicalChannel::Bsch);
+    assert_eq!(half.blk2.unwrap().logical_channel, LogicalChannel::Bnch);
+    assert_eq!(receipt.get_state(), TxState::Pending);
+    let full = finalize_slot(&mut sched, TdmaTime { h: 0, m: 2, f: 18, t: 2 });
+    let mut block = full.blk1.unwrap().mac_block;
+    block.seek(0);
+    let resource = MacResource::from_bitbuf(&mut block).unwrap();
+    assert_ne!(resource.length_ind, 0b111111);
+    let mut decoded = BitBuffer::new(payload.len());
+    decoded.copy_bits(&mut block, payload.len());
+    assert_eq!(decoded.to_bitstr(), payload);
+    assert_eq!(receipt.get_state(), TxState::Transmitted);
+}
+
+#[test]
+fn traffic_reservations_grant_only_one_frame18_and_survive_the_ring_wrap() {
+    let (mut sched, state) = get_testing_slotter();
+    open_test_circuit(&state, 2, 4);
+    let listener = TetraAddress::new(9876, SsiType::Issi);
+    sched.set_dl_time(TdmaTime { h: 0, m: 2, f: 1, t: 4 });
+    let grant = sched.ul_process_cap_req(2, listener, &ReservationRequirement::Req4Slots).unwrap();
+    assert_eq!(grant.capacity_allocation, BasicSlotgrantCapAlloc::Grant1Slot);
+    assert_eq!(grant.granting_delay, BasicSlotgrantGrantingDelay::AllocStartsAtOpportunityInFr18);
+    let target = TdmaTime { h: 0, m: 2, f: 18, t: 2 };
+    for frame in 1..18 {
+        assert!(
+            sched
+                .ul_get_slot_owner(TdmaTime { f: frame, ..target }, PhyBlockNum::Both)
+                .is_none()
+        );
+    }
+    // An expired entry sharing the ring index must not clear the upcoming frame18.
+    for frame in 2..18 {
+        sched.tick_start(sched.cur_dltime.add_timeslots(1));
+        finalize_slot(
+            &mut sched,
+            TdmaTime {
+                h: 0,
+                m: 2,
+                f: frame,
+                t: 2,
+            },
+        );
+        assert_eq!(sched.ul_get_slot_owner(target, PhyBlockNum::Both), Some(listener.ssi));
+    }
+    // Nor may a second reservation silently replace already granted capacity.
+    assert!(sched.ul_process_cap_req(2, listener, &ReservationRequirement::Req1Slot).is_none());
+}
+
+#[test]
+fn sacch_discards_a_fragmented_message_if_its_encryption_key_disappears() {
+    tetra_crypto::require_aie!(Tea2);
+    let (mut sched, state) = get_testing_slotter();
+    setup_class3_group(&state, AieAlg::Tea2);
+    open_test_circuit(&state, 2, 4);
+    state.with_circuits(|c| c.update_circuit_with(1, |call| call.aie = Some(AieAlg::Tea2)));
+    let receipt = TxReporter::new_unacked();
+    sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr(&"10".repeat(600)), Some(receipt.clone()));
+    finalize_slot(&mut sched, TdmaTime { h: 0, m: 1, f: 18, t: 2 });
+    assert_eq!(receipt.get_state(), TxState::Pending);
+    provision_group(&state, 4321, None);
+    let slot = finalize_slot(&mut sched, TdmaTime { h: 0, m: 2, f: 18, t: 2 });
+    let mut block = slot.blk1.unwrap().mac_block;
+    block.seek(0);
+    assert!(
+        MacResource::from_bitbuf(&mut block).unwrap().is_null_pdu(),
+        "no clear fragment may escape"
+    );
+    assert_eq!(receipt.get_state(), TxState::Discarded);
+}
+
+#[test]
+fn incomplete_dtmf_does_not_follow_a_reused_traffic_slot() {
+    let (mut sched, state) = get_testing_slotter();
+    open_test_circuit(&state, 2, 4);
+    sched.tick_start(sched.cur_dltime.add_timeslots(1));
+    let receipt = TxReporter::new_unacked();
+    sched.dl_enqueue_stealing(2, stch_resource(), BitBuffer::from_bitstr(&"10".repeat(600)), Some(receipt.clone()));
+    finalize_slot(&mut sched, TdmaTime { h: 0, m: 1, f: 18, t: 2 });
+    state.with_circuits(|circuits| {
+        let mut replacement = circuits.take_circuit(1).unwrap();
+        replacement.call_id = 2;
+        circuits.put_circuit(replacement);
+    });
+    sched.tick_start(sched.cur_dltime.add_timeslots(1));
+    assert_eq!(receipt.get_state(), TxState::Discarded);
 }
 
 #[test]
