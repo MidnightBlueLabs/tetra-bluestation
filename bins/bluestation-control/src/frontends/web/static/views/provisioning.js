@@ -1,18 +1,22 @@
 // `#/provisioning`: the subscriber provisioning held by the subscriber service and mirrored by
-// this service: talkgroup profiles, MS profiles, MSes and CCKs, and how far each base station
-// applied it. Every change is a dashboard action, checked by the server and sent to the one
-// subscriber service the provisioning is managed at. Keys can be set here but are never shown.
+// this service. Above the tabs, the provisioning status: the subscriber services offering it and
+// how far each base station applied it. The tabs (kept in the URL, `#/provisioning?tab=radios`)
+// show the talkgroup profiles, the MS profiles and MSes, and, once air interface encryption is
+// approved, the enabled algorithms and CCKs. Every change is a dashboard action, checked by the
+// server and sent to the one subscriber service the provisioning is managed at. Keys can be set
+// here but are never shown.
 import { api } from '../api.js';
 import { h, placeholder } from '../components/dom.js';
 import { dateTime, status } from '../components/format.js';
 import { card, count } from '../components/freshness.js';
-import { keyBadge, syncBadge, versionText, versionTitle } from '../components/provisioning.js';
+import { keyBadge, roleBadge, syncBadge, versionText, versionTitle } from '../components/provisioning.js';
 import { table } from '../components/table.js';
 import { nodeHref } from '../router.js';
 import { store } from '../store.js';
 
 const MAX_SSI = 0xFFFFFF;
 const ALGS = [['', 'Clear'], ['tea1', 'TEA1'], ['tea2', 'TEA2'], ['tea3', 'TEA3']];
+const KEY_DIGITS = 32;
 
 function algValue(encryption) {
   return encryption ? encryption.alg.toLowerCase() : '';
@@ -87,7 +91,7 @@ function encryptionFields(p, current) {
     const clear = () => h('div', { class: 'field-fixed' }, 'clear');
     return {
       fields: [
-        field('Encryption', clear(), 'Encryption is disabled at the subscriber service (no algorithm enabled)'),
+        field('AIE', clear(), 'Encryption is disabled at the subscriber service (no algorithm enabled)'),
         field('End-to-end encryption', clear()),
       ],
       read: () => ({ alg: null, etee: false }),
@@ -96,7 +100,7 @@ function encryptionFields(p, current) {
   const alg = algSelect(algValue(current?.encryption), enabled);
   const etee = eteeCheckbox(current?.etee);
   return {
-    fields: [field('Encryption', alg, 'Required air interface encryption of the group\u2019s calls'), eteeField(etee)],
+    fields: [field('AIE', alg, 'Required air interface encryption of the group\u2019s calls'), eteeField(etee)],
     read: () => ({ alg: alg.value || null, etee: etee.checked }),
   };
 }
@@ -114,17 +118,46 @@ function eteeText(etee) {
   return etee ? 'required' : h('span', { class: 'muted' }, 'clear');
 }
 
-// A password field, so a key is not shown on screen; it is dropped with its form.
-function keyInput() {
-  return h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', maxlength: 32, class: 'mono' });
+function enabledText(enabled) {
+  return enabled ? 'yes' : h('span', { class: 'pill pill--disabled' }, 'disabled');
+}
+
+// Disabled talkgroup profiles and MSes are drawn subdued.
+function disabledRow(entry) {
+  return entry.enabled ? null : 'row--disabled';
+}
+
+// How far `text` is from an auth key K: 128 bits, as 32 hexadecimal digits.
+function keyCheck(text) {
+  const k = text.trim();
+  if (k === '') return { state: 'empty', text: '' };
+  if (/[^0-9a-fA-F]/.test(k)) return { state: 'invalid', text: 'Not hexadecimal: use only the digits 0-9 and a-f' };
+  if (k.length !== KEY_DIGITS) {
+    return { state: 'invalid', text: `${k.length} hexadecimal digit${k.length === 1 ? '' : 's'}; a 128-bit key has ${KEY_DIGITS}` };
+  }
+  return { state: 'ok', text: `128-bit key: ${KEY_DIGITS} hexadecimal digits` };
 }
 
 // An auth key as 32 hexadecimal digits, or null if left empty.
 function parseKey(text) {
-  const k = text.trim();
-  if (k === '') return null;
-  if (!/^[0-9a-fA-F]{32}$/.test(k)) throw new Error('The auth key must be 32 hexadecimal digits.');
-  return k;
+  const check = keyCheck(text);
+  if (check.state === 'empty') return null;
+  if (check.state === 'invalid') throw new Error(`The auth key must be 128 bits (${KEY_DIGITS} hexadecimal digits). ${check.text}.`);
+  return text.trim();
+}
+
+// A password field, so a key is not shown on screen; it is dropped with its form. Checks the
+// key while it is typed; there is no length limit, so a pasted key is never silently cut.
+function keyField(hint) {
+  const input = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', class: 'mono' });
+  const check = h('small', { class: 'field-hint key-check', 'aria-live': 'polite' });
+  input.addEventListener('input', () => {
+    const { state, text } = keyCheck(input.value);
+    check.textContent = text;
+    check.dataset.state = state;
+    input.setAttribute('aria-invalid', String(state === 'invalid'));
+  });
+  return { input, field: h('label', { class: 'field' }, h('span', {}, 'Auth key'), input, check, h('small', { class: 'field-hint' }, hint)) };
 }
 
 function field(label, input, hint) {
@@ -224,9 +257,9 @@ export function render(container) {
     const rows = table([
       { title: 'GSSI', value: (t) => String(t.gssi), className: 'mono' },
       { title: 'Label', value: (t) => t.label },
-      { title: 'Encryption', value: (t) => encryptionText(t.encryption) },
+      { title: 'AIE', value: (t) => encryptionText(t.encryption) },
       { title: 'E2EE', value: (t) => eteeText(t.etee) },
-      { title: 'Enabled', value: (t) => (t.enabled ? 'yes' : h('span', { class: 'muted' }, 'no')) },
+      { title: 'Enabled', value: (t) => enabledText(t.enabled) },
       {
         title: '',
         className: 'row-actions',
@@ -236,7 +269,7 @@ export function render(container) {
             `Delete the talkgroup profile of GSSI ${t.gssi}?`), { disabled: locked }),
         ],
       },
-    ], p.tg_profiles, 'No talkgroup profiles.');
+    ], p.tg_profiles, 'No talkgroup profiles.', { rowClass: disabledRow });
     return card(['Talkgroup profiles', count(p.tg_profiles.length)], {
       hint: 'A GSSI without a profile uses the default profile, if one is set',
       footer: editorFor('tg') ?? button('Add talkgroup profile', () => editTg(null, p), { disabled: locked, primary: true }),
@@ -257,7 +290,7 @@ export function render(container) {
     const body = d
       ? h('dl', { class: 'facts facts--inline' },
         h('div', {}, h('dt', {}, 'Label'), h('dd', {}, d.label)),
-        h('div', {}, h('dt', {}, 'Encryption'), h('dd', {}, encryptionText(d.encryption))),
+        h('div', {}, h('dt', {}, 'AIE'), h('dd', {}, encryptionText(d.encryption))),
         h('div', {}, h('dt', {}, 'E2EE'), h('dd', {}, eteeText(d.etee))))
       : h('p', { class: 'empty' }, 'None: a GSSI without a talkgroup profile of its own can\u2019t be used.');
     const actions = editorFor('default') ?? [
@@ -341,12 +374,12 @@ export function render(container) {
       label: `${m.label} (${m.id})`,
     }));
     // A new MS can get its key straight away; an existing one through "Edit auth key".
-    const key = ms ? null : keyInput();
+    const key = ms ? null : keyField('Optional; must match the radio. It can\u2019t be read back.');
     open('ms', ms ? `MS ${ms.issi}` : 'New MS', [
       field('ISSI', issi),
       field('Label', label, 'Optional'),
       field('TEI', tei, 'Optional; decimal or 0x hexadecimal'),
-      key ? field('Auth key', key, 'Optional; 32 hexadecimal digits, must match the radio. It can\u2019t be read back.') : null,
+      key?.field,
       h('label', { class: 'check' }, enabled, h('span', {}, 'Enabled: may use the network')),
       h('fieldset', { class: 'editor-choices' }, h('legend', {}, 'MS profiles (at least one)'),
         profiles.length ? profiles.map((c) => h('label', { class: 'check' }, c.input, h('span', {}, c.label))) : h('p', { class: 'empty' }, 'Add an MS profile first.')),
@@ -354,7 +387,7 @@ export function render(container) {
       const i = parseSsi(issi.value, 'The ISSI');
       const chosen = profiles.filter((c) => c.input.checked).map((c) => c.id);
       if (chosen.length === 0) throw new Error('Choose at least one MS profile.');
-      const k = key ? parseKey(key.value) : null;
+      const k = key ? parseKey(key.input.value) : null;
       await run({ action: 'put_ms', issi: i, label: label.value || null, tei: tei.value || null, enabled: enabled.checked, profiles: chosen, key: k });
       return `MS ${i} saved.`;
     });
@@ -362,12 +395,11 @@ export function render(container) {
 
   // Set, replace or (left empty) remove the authentication key of an MS.
   function editKey(ms) {
-    const key = keyInput();
-    const hint = ms.has_key
-      ? '32 hexadecimal digits to replace the key, or empty to remove it. The current key can\u2019t be read back.'
-      : '32 hexadecimal digits; must match the radio. It can\u2019t be read back. Empty: no key.';
-    open('ms', `Auth key of MS ${ms.issi}`, [field('Auth key', key, hint)], async () => {
-      const k = parseKey(key.value);
+    const key = keyField(ms.has_key
+      ? 'Replaces the key, or empty to remove it. The current key can\u2019t be read back.'
+      : 'Must match the radio. It can\u2019t be read back. Empty: no key.');
+    open('ms', `Auth key of MS ${ms.issi}`, [key.field], async () => {
+      const k = parseKey(key.input.value);
       if (k) {
         await run({ action: 'set_ms_key', issi: ms.issi, key: k });
         return `Auth key of MS ${ms.issi} set.`;
@@ -387,7 +419,7 @@ export function render(container) {
       { title: 'ISSI', value: (m) => String(m.issi), className: 'mono' },
       { title: 'Label', value: (m) => m.label ?? '–' },
       { title: 'TEI', value: (m) => m.tei ?? '–', className: 'mono' },
-      { title: 'Enabled', value: (m) => (m.enabled ? 'yes' : h('span', { class: 'muted' }, 'no')) },
+      { title: 'Enabled', value: (m) => enabledText(m.enabled) },
       { title: 'Auth key', value: (m) => keyBadge(m.has_key) },
       { title: 'MS profiles', value: (m) => m.profiles.map((id) => profileLabels.get(id) ?? String(id)).join(', ') },
       {
@@ -400,14 +432,14 @@ export function render(container) {
             `Delete MS ${m.issi} and its auth key?`), { disabled: locked }),
         ],
       },
-    ], p.mses, 'No MSes.');
+    ], p.mses, 'No MSes.', { rowClass: disabledRow });
     return card(['MSes', count(p.mses.length)], {
       hint: 'A listed, enabled MS is allowed onto the network using these settings',
       footer: editorFor('ms') ?? button('Add MS', () => editMs(null, p), { disabled: locked || (p.ms_profiles.length === 0 && 'Add an MS profile first'), primary: true }),
     }, rows);
   }
 
-  // --- CCKs and base stations ---------------------------------------------------------------
+  // --- Security -----------------------------------------------------------------------------
 
   function ccksCard(p) {
     const ccks = p.ccks ?? [];
@@ -427,13 +459,83 @@ export function render(container) {
     }, body);
   }
 
-  function baseStationsCard(p) {
-    return card(['Base stations', count(p.base_stations.length)], { hint: 'The provisioning version each base station applied' },
+  // Algorithms the subscriber service enables, and the talkgroup profiles requiring each.
+  function cryptoCard(p) {
+    const enabled = enabledAlgs(p);
+    const usedBy = (alg) => {
+      const n = p.tg_profiles.filter((t) => algValue(t.encryption) === alg).length;
+      const parts = n ? [`${n} talkgroup profile${n === 1 ? '' : 's'}`] : [];
+      if (p.default_tg_profile && algValue(p.default_tg_profile.encryption) === alg) parts.push('default profile');
+      return parts.length ? parts.join(', ') : '–';
+    };
+    const rows = ALGS.filter(([value]) => value !== '').map(([value, text]) => ({ value, text, enabled: enabled.includes(value) }));
+    return card('Air interface encryption', { hint: 'Algorithms talkgroups may require, as approved for the subscriber service (approve-aie)' },
       table([
-        { title: 'Base station', value: (b) => h('a', { href: nodeHref(b.key), class: 'status', dataset: { status: status(b.status).dot } }, b.label) },
-        { title: 'Provisioning', value: (b) => syncBadge(b.sync) },
-        { title: 'Applied', value: (b) => h('span', { title: versionTitle(b.sync.applied) }, versionText(b.sync.applied)) },
-      ], p.base_stations, 'No base stations declared.'));
+        { title: 'Algorithm', value: (a) => a.text, className: 'mono' },
+        { title: 'Status', value: (a) => (a.enabled ? h('span', { class: 'pill pill--on' }, 'enabled') : 'not approved') },
+        { title: 'Required by', value: (a) => usedBy(a.value) },
+      ], rows, 'No algorithms.', { rowClass: disabledRow }));
+  }
+
+  // --- Provisioning status ------------------------------------------------------------------
+
+  function statusCard(p) {
+    const isService = (n) => n.type === 'subscriber_service';
+    const version = (n) => (isService(n) ? n.version : n.sync.applied);
+    return card(['Provisioning status', count(p.nodes.length)], {
+      hint: 'The subscriber services offering the provisioning, and the version each base station applied',
+    }, table([
+      { title: 'Node', value: (n) => h('a', { href: nodeHref(n.key), class: 'status', dataset: { status: status(n.status).dot } }, n.label) },
+      { title: 'Type', value: (n) => (isService(n) ? 'Subscriber service' : 'Base station') },
+      { title: 'Provisioning', value: (n) => (isService(n) ? roleBadge(n.role) : syncBadge(n.sync)) },
+      { title: 'Version', value: (n) => h('span', { title: versionTitle(version(n)) }, versionText(version(n))) },
+    ], p.nodes, 'No subscriber services or base stations declared.'));
+  }
+
+  // --- Tabs ---------------------------------------------------------------------------------
+
+  const TABS = [
+    { id: 'talkgroups', title: 'Talkgroups', count: (p) => p.tg_profiles.length, cards: (p, locked) => [defaultTgCard(p, locked), tgCard(p, locked)] },
+    { id: 'radios', title: 'Radios', count: (p) => p.mses.length, cards: (p, locked) => [msProfilesCard(p, locked), msesCard(p, locked)] },
+    // Only once air interface encryption is approved for the subscriber service
+    { id: 'security', title: 'Security', visible: (p) => enabledAlgs(p).length > 0, cards: (p) => [cryptoCard(p), ccksCard(p)] },
+  ];
+  let selected = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('tab');
+
+  // Switch tabs without a navigation, which would rebuild the page and drop an open editor.
+  function select(id) {
+    selected = id;
+    window.history.replaceState(null, '', id === TABS[0].id ? '#/provisioning' : `#/provisioning?tab=${id}`);
+    draw(true);
+    container.querySelector(`[role="tab"][data-tab="${id}"]`)?.focus();
+  }
+
+  function tabbed(p, locked) {
+    const tabs = TABS.filter((t) => !t.visible || t.visible(p));
+    const current = tabs.find((t) => t.id === selected) ?? tabs[0];
+    const onkeydown = (event) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      const i = tabs.indexOf(current);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : step ? (i + step + tabs.length) % tabs.length : null;
+      if (next === null) return;
+      event.preventDefault();
+      select(tabs[next].id);
+    };
+    const list = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Subscriber provisioning' }, tabs.map((t) => h('button', {
+      type: 'button',
+      role: 'tab',
+      id: `provisioning-tab-${t.id}`,
+      class: t === current ? 'tab active' : 'tab',
+      dataset: { tab: t.id },
+      'aria-selected': String(t === current),
+      'aria-controls': 'provisioning-panel',
+      tabindex: t === current ? '0' : '-1',
+      onclick: () => select(t.id),
+      onkeydown,
+    }, t.title, t.count ? count(t.count(p)) : null)));
+    const panel = h('div', { class: 'tab-panel', role: 'tabpanel', id: 'provisioning-panel', 'aria-labelledby': `provisioning-tab-${current.id}` },
+      current.cards(p, locked));
+    return [list, panel];
   }
 
   function draw(force = false) {
@@ -454,11 +556,11 @@ export function render(container) {
     const active = editor?.form.contains(document.activeElement) ? document.activeElement : null;
     const caret = active && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
     const locked = p.edit_error ?? false;
-    const warning = p.edit_error && !p.error ? h('p', { class: 'notice', dataset: { tone: 'warn' } }, `Read only: ${p.edit_error}`) : null;
-    const sections = p.error
-      ? [h('p', { class: 'notice', dataset: { tone: 'warn' } }, p.error), baseStationsCard(p)]
-      : [tgCard(p, locked), defaultTgCard(p, locked), msProfilesCard(p, locked), msesCard(p, locked), ccksCard(p), baseStationsCard(p)];
-    container.replaceChildren(...[head, notice, warning, ...sections].filter(Boolean));
+    const warning = p.error
+      ? h('p', { class: 'notice', dataset: { tone: 'warn' } }, p.error)
+      : p.edit_error && h('p', { class: 'notice', dataset: { tone: 'warn' } }, `Read only: ${p.edit_error}`);
+    const sections = p.error ? [] : tabbed(p, locked);
+    container.replaceChildren(...[head, notice, warning, statusCard(p), ...sections].filter(Boolean));
     if (active) {
       active.focus();
       if (caret) {

@@ -230,8 +230,16 @@ the network, built from the call and MS state the base stations report.
 ## Subscribers and groups
 
 The dashboard's **Subscribers and groups** page (`#/provisioning`, `GET /api/v1/provisioning`)
-shows and edits what the subscriber service holds: talkgroup profiles, the default talkgroup
-profile, MS profiles with the profile of unknown ISSIs, MSes, and CCKs.
+shows and edits what the subscriber service holds. Above the tabs, the provisioning status is
+always shown; the tabs (kept in the URL, e.g. `#/provisioning?tab=radios`) are:
+
+| Tab | Shows |
+|---|---|
+| Talkgroups | The default talkgroup profile, then the talkgroup profiles |
+| Radios | The MS profiles with the profile of unknown ISSIs, then the MSes |
+| Security | The air interface encryption algorithms and the CCKs; only shown once encryption is approved for the subscriber service (its `aie_enabled_algs` is not empty, see `infra_helper approve-aie`) |
+
+Disabled talkgroup profiles and MSes are drawn subdued.
 
 - **Mirror:** the control service keeps a copy of the provisioning in memory only, retrieved when
   the subscriber service connects and kept current through its `SubscriberProvisioning`
@@ -240,27 +248,33 @@ profile, MS profiles with the profile of unknown ISSIs, MSes, and CCKs.
 - **Single authority:** the provisioning is managed at exactly one subscriber service. With
   none connected, or with more than one connected that allows editing, the page shows why and
   every edit and CCK generation is refused (and logged as refused).
-- **Talkgroup profiles:** GSSI, label, encryption (clear or one of the algorithms the
-  subscriber service enables), whether calls must be end-to-end encrypted (E2EE), and whether
-  the profile is enabled; a disabled talkgroup can't be used, not even through the default
-  profile. The default talkgroup profile (label, encryption and E2EE) applies to every GSSI
+- **Talkgroup profiles:** GSSI, label, air interface encryption (AIE: clear or one of the
+  algorithms the subscriber service enables), whether calls must be end-to-end encrypted (E2EE),
+  and whether the profile is enabled; a disabled talkgroup can't be used, not even through the
+  default profile. The default talkgroup profile (label, AIE and E2EE) applies to every GSSI
   without a profile of its own; without one, such GSSIs can't be used. While the subscriber
-  service enables no algorithm (its `aie_enabled_algs` is empty), the editors show encryption
-  and E2EE as a fixed "clear", and the subscriber service refuses anything else.
+  service enables no algorithm (its `aie_enabled_algs` is empty), the editors show AIE and E2EE
+  as a fixed "clear", and the subscriber service refuses anything else.
 - **MS profiles:** a label and the groups, `all` or GSSIs and ranges (`100, 200-210`). The
   unknown-ISSI selector lets ISSIs without an MS record register with one MS profile, or refuses
   them. A profile still in use can't be deleted.
 - **MSes:** ISSI, optional label and TEI, enabled, at least one MS profile and, when adding
   the MS, optionally its authentication key K, stored together with it in one change. The
-  "Auth key" column shows whether a key is set. "Edit auth key" sets or replaces it (32
-  hexadecimal digits), or removes it when saved empty. Keys are never shown, nor logged.
-- **CCKs:** identifiers and generation times; the key column always says "hidden". "Generate new
-  CCK" asks the subscriber service for a new one; base stations take the newest CCK when they
-  start.
-- **Base stations:** each base station reports the provisioning version it applied in its
-  `SystemState`. Its badge (here, and on the base station's page) reads *in sync*, *behind*,
-  *not provisioned* (it uses no subscriber service) or *unknown* (no live `SystemState`, or
-  nothing to compare with).
+  "Auth key" column shows whether a key is set. "Edit auth key" sets or replaces it, or removes
+  it when saved empty. A key is 128 bits, entered as 32 hexadecimal digits; the field checks it
+  while it is typed and refuses anything else. Keys are never shown, nor logged.
+- **Air interface encryption** (Security tab): which of TEA1, TEA2 and TEA3 the subscriber
+  service enables, and the talkgroup profiles requiring each.
+- **CCKs** (Security tab): identifiers and generation times; the key column always says
+  "hidden". "Generate new CCK" asks the subscriber service for a new one; base stations take
+  the newest CCK when they start.
+- **Provisioning status:** every subscriber service, with its role and the version mirrored from
+  it: *source* (the provisioning shown comes from it), *conflict* (one of several connected
+  services offering the provisioning, so none is shown) or *unavailable* (not connected, or not
+  offering it to this control service). Then every base station, which reports the provisioning
+  version it applied in its `SystemState`. Its badge (here, and on the base station's page)
+  reads *in sync*, *behind*, *not provisioned* (it uses no subscriber service) or *unknown* (no
+  live `SystemState`, or nothing to compare with).
 
 Edits are sent with `POST /api/v1/provisioning/actions`, as dashboard actions (see below), to
 the authoritative subscriber service, which checks and applies them; the page follows the

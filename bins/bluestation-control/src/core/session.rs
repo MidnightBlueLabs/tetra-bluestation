@@ -268,7 +268,7 @@ mod tests {
     use crate::core::action::{Action, Origin};
     use crate::core::error::ControlError;
     use crate::core::event::{BusItem, CommandStatus, EventKind};
-    use crate::core::provisioning::SyncState;
+    use crate::core::provisioning::{ProvisioningNodeKind, ServiceRole, SyncState};
     use crate::core::registry::{Freshness, NodeStatus, SessionPhase};
     use crate::core::store::testing::RecordingStore;
     use crate::core::store::{StoredNode, WriteOp};
@@ -378,6 +378,11 @@ mod tests {
 
     fn sync(core: &ControlCore, key: &str) -> SyncState {
         core.node(key).unwrap().summary.provisioning.unwrap().state
+    }
+
+    /// The provisioning status rows: node key and type-specific part, in the order shown.
+    fn status_rows(core: &ControlCore) -> Vec<(String, ProvisioningNodeKind)> {
+        core.provisioning().nodes.into_iter().map(|n| (n.key.to_string(), n.kind)).collect()
     }
 
     /// Waits for the request the session sends for an action executed on another thread.
@@ -904,7 +909,14 @@ mod tests {
         assert_eq!(sync(&core, "bs1"), SyncState::InSync);
         bs.send(NetcomMessage::Telemetry(system_state_applying(Some(v(2)))));
         assert_eq!(sync(&core, "bs1"), SyncState::Behind);
-        assert_eq!(core.provisioning().base_stations[0].sync.applied, Some(v(2)));
+        let rows = status_rows(&core);
+        assert!(
+            matches!(&rows[..], [
+                (sub, ProvisioningNodeKind::SubscriberService { role: ServiceRole::Source, version: Some(held) }),
+                (bs, ProvisioningNodeKind::BaseStation { sync }),
+            ] if sub == "sub" && *held == v(4) && bs == "bs1" && sync.applied == Some(v(2))),
+            "{rows:?}"
+        );
         bs.send(NetcomMessage::Telemetry(system_state_applying(None)));
         assert_eq!(sync(&core, "bs1"), SyncState::NotProvisioned);
         bs.send(NetcomMessage::Telemetry(system_state_applying(Some(v(4)))));
@@ -914,6 +926,13 @@ mod tests {
         let view = core.provisioning();
         assert!(view.version.is_none() && view.ccks.is_none() && view.error.is_some());
         assert_eq!(sync(&core, "bs1"), SyncState::Unknown, "nothing to compare with");
+        assert!(matches!(
+            status_rows(&core)[0].1,
+            ProvisioningNodeKind::SubscriberService {
+                role: ServiceRole::Unavailable,
+                version: None
+            }
+        ));
     }
 
     #[test]
@@ -988,6 +1007,16 @@ mod tests {
         let view = core.provisioning();
         assert!(view.edit_error.is_some() && view.error.is_some() && view.version.is_none());
         assert!(!view.can_generate_cck);
+        let conflict = |(_, kind): &(String, ProvisioningNodeKind)| {
+            matches!(
+                kind,
+                ProvisioningNodeKind::SubscriberService {
+                    role: ServiceRole::Conflict,
+                    ..
+                }
+            )
+        };
+        assert!(status_rows(&core).iter().all(conflict), "both contenders are shown as such");
         let refusals: Vec<(String, String)> = store
             .ops
             .lock()

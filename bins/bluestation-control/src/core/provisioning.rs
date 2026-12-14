@@ -153,15 +153,44 @@ pub struct MsView {
     pub profiles: Vec<u32>,
 }
 
+/// What a subscriber service is to the provisioning shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRole {
+    /// The provisioning shown is mirrored from it
+    Source,
+    /// One of several connected subscriber services offering the provisioning, so none is shown
+    Conflict,
+    /// Not connected, or does not offer the provisioning to this control service
+    Unavailable,
+}
+
+/// A node holding or applying the provisioning, by type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BaseStationSync {
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProvisioningNodeKind {
+    SubscriberService {
+        role: ServiceRole,
+        /// Version of the provisioning mirrored from it
+        #[serde(serialize_with = "serialize_version")]
+        version: Option<SubscriberProvisioningVersion>,
+    },
+    BaseStation {
+        sync: ProvisioningSync,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProvisioningNode {
     pub key: NodeKey,
     pub label: String,
     pub status: NodeStatus,
-    pub sync: ProvisioningSync,
+    #[serde(flatten)]
+    pub kind: ProvisioningNodeKind,
 }
 
-/// The subscriber provisioning, its CCKs and how far the base stations applied it.
+/// The subscriber provisioning, its CCKs, the subscriber services holding it and how far the
+/// base stations applied it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProvisioningView {
     pub seq: u64,
@@ -184,7 +213,8 @@ pub struct ProvisioningView {
     /// CCK identifiers, oldest first, without keys; None if not listed
     pub ccks: Option<Vec<CckInfo>>,
     pub can_generate_cck: bool,
-    pub base_stations: Vec<BaseStationSync>,
+    /// Subscriber services, then base stations
+    pub nodes: Vec<ProvisioningNode>,
 }
 
 pub fn view(net: &Network, now_ms: u64) -> ProvisioningView {
@@ -229,18 +259,47 @@ pub fn view(net: &Network, now_ms: u64) -> ProvisioningView {
             .ok()
             .and_then(|n| n.state.capabilities.as_ref())
             .is_some_and(|c| c.allowed_requests.contains(&NetcomRequestType::GenerateCck)),
-        base_stations: net
-            .nodes
-            .values()
-            .filter(|n| n.node_type() == Some(NodeType::BaseStation))
-            .map(|n| BaseStationSync {
+        nodes: provisioning_nodes(net, source.as_ref().ok().map(|n| &n.key), mirrored, now_ms),
+    }
+}
+
+fn provisioning_nodes(
+    net: &Network,
+    source: Option<&NodeKey>,
+    mirrored: Option<SubscriberProvisioningVersion>,
+    now_ms: u64,
+) -> Vec<ProvisioningNode> {
+    let offering = candidates(net, NetcomRequestType::GetSubscriberProvisioning);
+    let role = |n: &NodeRecord| match source == Some(&n.key) {
+        true => ServiceRole::Source,
+        false if offering.len() > 1 && offering.iter().any(|o| o.key == n.key) => ServiceRole::Conflict,
+        false => ServiceRole::Unavailable,
+    };
+    let mut nodes: Vec<_> = net
+        .nodes
+        .values()
+        .filter_map(|n| {
+            let kind = match n.node_type()? {
+                NodeType::SubscriberService => ProvisioningNodeKind::SubscriberService {
+                    role: role(n),
+                    version: n.state.subscriber_service().and_then(|s| s.provisioning.version()),
+                },
+                NodeType::BaseStation => ProvisioningNodeKind::BaseStation {
+                    sync: sync_of(n, mirrored, now_ms),
+                },
+                _ => return None,
+            };
+            Some(ProvisioningNode {
                 key: n.key.clone(),
                 label: n.label.clone(),
                 status: n.status(),
-                sync: sync_of(n, mirrored, now_ms),
+                kind,
             })
-            .collect(),
-    }
+        })
+        .collect();
+    // Subscriber services first; the stable sort keeps each type in key order
+    nodes.sort_by_key(|n| matches!(n.kind, ProvisioningNodeKind::BaseStation { .. }));
+    nodes
 }
 
 #[cfg(test)]

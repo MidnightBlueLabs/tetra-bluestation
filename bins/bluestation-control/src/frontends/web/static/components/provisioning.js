@@ -1,5 +1,6 @@
 // Subscriber provisioning pieces shared by the views: versions, a base station's sync badge,
-// and an MS's key badge. Versions come as { generation: '<16 hex digits>', revision }.
+// a subscriber service's role badge, and an MS's key badge. Versions come as
+// { generation: '<16 hex digits>', revision }.
 import { h } from './dom.js';
 
 const SYNC = {
@@ -24,6 +25,19 @@ export function syncBadge(sync) {
   const title = [`Subscriber provisioning ${text}: ${note}`, sync?.applied ? `Applied ${versionTitle(sync.applied)}` : null]
     .filter(Boolean).join('\n');
   return h('span', { class: 'sync-badge', dataset: { sync: state }, title }, text);
+}
+
+// `role` of a subscriber service: source | conflict | unavailable.
+const ROLE = {
+  source: { text: 'source', note: 'the provisioning shown is mirrored from, and edited at, this subscriber service' },
+  conflict: { text: 'conflict', note: 'one of several connected subscriber services offering the provisioning: it must be managed at exactly one, so none is shown' },
+  unavailable: { text: 'unavailable', note: 'not connected, or does not offer the subscriber provisioning to this control service' },
+};
+
+export function roleBadge(role) {
+  const state = ROLE[role] ? role : 'unavailable';
+  const { text, note } = ROLE[state];
+  return h('span', { class: 'sync-badge', dataset: { sync: state }, title: `Subscriber service ${text}: ${note}` }, text);
 }
 
 // Whether an MS has an authentication key K; the key itself never reaches the dashboard.

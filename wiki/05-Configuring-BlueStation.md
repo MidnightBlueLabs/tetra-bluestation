@@ -193,17 +193,21 @@ certificate for 825 days, renewed by `generate-configs`).
 ## Step 5: add your radios (optional)
 
 With a subscriber service, the radios that may use the network are managed in the **control
-service dashboard**, on its *Subscriber provisioning* page. On its first start the subscriber
+service dashboard**, on its *Subscribers and groups* page. On its first start the subscriber
 service creates its database, `ss01/subscriber-service.sqlite`, from the answers you gave to
 `init` (the `[bootstrap]` section of `subscriber-service.toml`, ignored once the database
-exists). From then on, change everything in the dashboard:
+exists). From then on, change everything in the dashboard. The page always shows the
+**provisioning status** at the top (the subscriber service it is managed at, and the version each
+base station applied); below it, the items are grouped in tabs:
 
-| Item | What it holds |
-| --- | --- |
-| **Talkgroup profiles** | One per GSSI: a label, its encryption (clear or an approved algorithm), whether its calls are end-to-end encrypted, and whether it is enabled. Until encryption is approved (`approve-aie`), encryption shows as "clear" and can't be set. The optional **default talkgroup profile** applies to every GSSI without a profile of its own. |
-| **MS profiles** | A label and a set of groups: `all`, or GSSIs and ranges such as `100, 200-210`. One of them can be the profile of unknown radios (radios without an MS record); without it, those are refused. |
-| **MSes** | One per radio: the ISSI, an optional label and TEI, whether it is enabled, at least one MS profile, and optionally the authentication key K (32 hex digits, must equal the key programmed in the radio). Keys can be set or wiped, never read back. |
-| **CCKs** | The Common Cipher Keys for encryption, by ID only. *Generate new CCK* makes a new one; base stations use the newest when they start. |
+| Tab | Item | What it holds |
+| --- | --- | --- |
+| Talkgroups | **Default talkgroup profile** | Optional; applies to every GSSI without a profile of its own. |
+| Talkgroups | **Talkgroup profiles** | One per GSSI: a label, its air interface encryption (AIE: clear or an approved algorithm), whether its calls are end-to-end encrypted, and whether it is enabled. Until encryption is approved (`approve-aie`), AIE shows as "clear" and can't be set. |
+| Radios | **MS profiles** | A label and a set of groups: `all`, or GSSIs and ranges such as `100, 200-210`. One of them can be the profile of unknown radios (radios without an MS record); without it, those are refused. |
+| Radios | **MSes** | One per radio: the ISSI, an optional label and TEI, whether it is enabled, at least one MS profile, and optionally the authentication key K (128 bits: 32 hex digits, must equal the key programmed in the radio). Keys can be set or wiped, never read back. |
+| Security | **Air interface encryption** | The approved algorithms (TEA1, TEA2, TEA3). The Security tab only appears once encryption is approved (`approve-aie`). |
+| Security | **CCKs** | The Common Cipher Keys for encryption, by ID only. *Generate new CCK* makes a new one; base stations use the newest when they start. |
 
 A radio may use a group if the GSSI is in one of its MS profiles **and** has a talkgroup
 profile (its own or the default one). Changes reach the base stations right away and apply from

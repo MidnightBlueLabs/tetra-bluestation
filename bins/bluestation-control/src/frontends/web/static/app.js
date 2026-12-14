@@ -111,7 +111,7 @@ async function main() {
   route(/^\/nodes\/([^/]+)$/, node.render);
   route(/^\/history(?:\?.*)?$/, history.render);
   route(/^\/calls(?:\?.*)?$/, calls.render);
-  route(/^\/provisioning$/, provisioning.render);
+  route(/^\/provisioning(?:\?.*)?$/, provisioning.render);
   start(document.getElementById('view'), { api, store });
 }
 

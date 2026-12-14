@@ -654,7 +654,13 @@ mod tests {
         let view: serde_json::Value =
             serde_json::from_str(&body_text(send(&h.app, get("/api/v1/provisioning", Some(&cookie))).await).await).unwrap();
         assert!(view["error"].is_string() && view["edit_error"].is_string());
-        assert_eq!(view["base_stations"][0]["sync"]["state"], "unknown");
+        let base_station = view["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["type"] == "base_station")
+            .unwrap();
+        assert_eq!(base_station["sync"]["state"], "unknown");
 
         let set_key = format!(r#"{{"action":"set_ms_key","issi":1001,"key":"{key}"}}"#);
         let no_authority = send(&h.app, post(&set_key)).await;

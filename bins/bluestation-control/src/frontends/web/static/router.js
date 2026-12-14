@@ -1,5 +1,5 @@
 // Hash router: `#/` is the overview, `#/nodes/<key>` a node view, `#/calls` the call overview,
-// `#/provisioning` the subscriber provisioning.
+// `#/provisioning` the subscriber provisioning (`?tab=` selects its tab).
 
 const routes = [];
 

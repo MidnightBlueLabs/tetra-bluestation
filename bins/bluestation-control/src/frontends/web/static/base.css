@@ -523,8 +523,37 @@ td.row-actions .button + .button { margin-left: 0.35rem; }
 .sync-badge[data-sync="in_sync"]::before { background: var(--online); }
 .sync-badge[data-sync="behind"] { background: var(--stale-soft); color: var(--stale-ink); }
 .sync-badge[data-sync="behind"]::before { background: var(--stale); }
+.sync-badge[data-sync="source"] { background: var(--accent-soft); color: var(--accent); }
+.sync-badge[data-sync="source"]::before { background: var(--accent); }
+.sync-badge[data-sync="conflict"] { background: var(--error-soft); color: var(--error-ink); }
+.sync-badge[data-sync="conflict"]::before { background: var(--error); }
 .key-badge[data-key="set"] { background: var(--accent-soft); color: var(--accent); }
 .plain-link { text-decoration: none; }
+.pill--on { background: var(--online-soft); border-color: transparent; color: var(--online-ink); }
+.pill--disabled { background: var(--surface-sunken); border-style: dashed; }
+/* Disabled entries: subdued, but still readable and editable */
+table.data tr.row--disabled td { background: var(--surface-sunken); }
+table.data tr.row--disabled td:not(.row-actions) { color: var(--text-muted); }
+table.data tr.row--disabled .key-badge { opacity: 0.7; }
+.key-check:empty { display: none; }
+.key-check[data-state="ok"] { color: var(--online-ink); }
+.key-check[data-state="invalid"] { color: var(--error-ink); }
+.field input[aria-invalid="true"] { border-color: var(--error); }
+.field input[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px var(--error-soft); }
+.tabs {
+  display: flex; gap: 0.25rem; flex-wrap: wrap; margin: 0 0 1rem;
+  border-bottom: 1px solid var(--border-strong);
+}
+.tab {
+  display: inline-flex; align-items: center; gap: 0.45rem; margin-bottom: -1px; padding: 0.55rem 1rem;
+  border: 1px solid transparent; border-radius: var(--radius-sm) var(--radius-sm) 0 0; background: transparent;
+  color: var(--text-muted); font-weight: 500;
+}
+.tab:hover { color: var(--text); background: var(--surface-sunken); }
+.tab.active {
+  color: var(--accent); background: var(--surface); font-weight: 600;
+  border-color: var(--border-strong); border-bottom-color: var(--surface);
+}
 
 /* ---------- Sign-in page ---------- */
 
