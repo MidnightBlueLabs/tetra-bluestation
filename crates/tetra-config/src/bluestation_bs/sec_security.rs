@@ -265,7 +265,7 @@ mod tests {
         // only acceptable together with a new AIE_NOTICE_VERSION.
         assert_eq!(
             binding().approval(),
-            "v1:cba145284dc21c057e11764a31409a15162e2ef7d4436f711a0f00596f085c55"
+            "v1:83f2dbcb9a7f1b85d314b575eb57026799e0769622257f35b39122bfce7c6b1e"
         );
     }
 

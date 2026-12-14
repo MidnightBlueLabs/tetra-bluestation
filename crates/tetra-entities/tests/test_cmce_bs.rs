@@ -601,6 +601,24 @@ fn test_group_call_rejected_for_a_group_the_caller_may_not_use() {
     assert_eq!(releases[0].disconnect_cause, DisconnectCause::NotAllowedTrafficCase);
 }
 
+/// A caller that is not attached to the group, for instance because its attachment was rejected,
+/// still gets an answer to its setup (EN 300 392-2 clause 14.5.2.1.2), so it doesn't wait for T303.
+#[test]
+fn test_group_call_without_listeners_is_rejected() {
+    for (provisioned_gssi, cause) in [
+        (TEST_GSSI + 1, DisconnectCause::NotAllowedTrafficCase),
+        (TEST_GSSI, DisconnectCause::CalledPartyNotReachable),
+    ] {
+        let mut test = new_cmce_test();
+        provision_group(&test.state, provisioned_gssi, None);
+        test.state.with_subscribers(|s| s.register(TEST_ISSI, None, None));
+        let (aie, releases) = start_group_call(&mut test, TEST_ISSI);
+        assert_eq!(aie, None);
+        assert_eq!(releases.len(), 1, "caller should get a D-RELEASE");
+        assert_eq!(releases[0].disconnect_cause, cause);
+    }
+}
+
 /// Starts an end-to-end encrypted (`etee`) or clear group call from TEST_ISSI to TEST_GSSI.
 /// Returns whether a call was set up and, if so, whether it and its group D-SETUP are end-to-end
 /// encrypted, and the D-RELEASE PDUs sent to the caller.

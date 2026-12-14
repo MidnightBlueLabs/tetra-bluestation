@@ -572,15 +572,6 @@ impl CcBsSubentity {
         let dest_gssi = dest_gssi as u32;
         let dest_addr = TetraAddress::new(dest_gssi, SsiType::Gssi);
 
-        if !self.group_has_listener(dest_gssi) {
-            tracing::info!(
-                "CMCE: rejecting U-SETUP from issi={} to gssi={} (no listeners)",
-                calling_party.ssi,
-                dest_gssi
-            );
-            return;
-        }
-
         if !self
             .state
             .with_subscriber_provisioning(|p| p.may_attach(calling_party.ssi, dest_gssi))
@@ -591,6 +582,16 @@ impl CcBsSubentity {
                 dest_gssi
             );
             self.reject_setup(queue, &message, DisconnectCause::NotAllowedTrafficCase);
+            return;
+        }
+
+        if !self.group_has_listener(dest_gssi) {
+            tracing::info!(
+                "CMCE: rejecting U-SETUP from issi={} to gssi={} (no listeners)",
+                calling_party.ssi,
+                dest_gssi
+            );
+            self.reject_setup(queue, &message, DisconnectCause::CalledPartyNotReachable);
             return;
         }
 
@@ -1755,7 +1756,7 @@ impl CcBsSubentity {
             unimplemented_log!("Area selection not supported: {}", pdu.area_selection);
             supported = false;
         };
-        if pdu.hook_method_selection == true {
+        if pdu.hook_method_selection {
             unimplemented_log!("Hook method selection not fully supported: {}", pdu.hook_method_selection);
             //     supported = false;
         };

@@ -73,6 +73,33 @@ pub struct MmBs {
 /// Delay before retrying to retrieve the provisioning after a failed attempt
 const RESYNC_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Group identity detachment downlink reasons (EN 300 392-2 table 16.52)
+const DETACHMENT_UNKNOWN_GROUP: u8 = 0b00;
+const DETACHMENT_PERMANENT: u8 = 0b11;
+
+/// Response to the group attachments/detachments an MS requested
+#[derive(Default)]
+struct GroupResponse {
+    /// Accepted requests, to apply and to list in the acknowledgement
+    accepted: Vec<GroupIdentityDownlink>,
+    /// Rejected requests, explicitly rejected in the acknowledgement
+    rejected: Vec<GroupIdentityDownlink>,
+}
+
+impl GroupResponse {
+    fn any_rejected(&self) -> bool {
+        !self.rejected.is_empty()
+    }
+
+    /// Group identity downlink element of the acknowledgement. Every rejected group must be
+    /// listed (EN 300 392-2 annex G.1, rule 7), and the element is left out when empty.
+    fn into_downlink(self) -> Option<Vec<GroupIdentityDownlink>> {
+        let mut groups = self.accepted;
+        groups.extend(self.rejected);
+        (!groups.is_empty()).then_some(groups)
+    }
+}
+
 impl MmBs {
     pub fn new(config: SharedConfig, state: StackState, control: Option<NetcomEntityLink>) -> Self {
         let uses_subscriber_service = control.is_some() && config.config().uses_subscriber_service();
@@ -342,16 +369,14 @@ impl MmBs {
             });
         }
         if let Some(gild) = &demand.group_identity_location_demand {
-            let (accepted, any_rejected) = match &gild.group_identity_uplink {
-                Some(giu) => {
-                    let (accepted, any_rejected) = self.accept_groups(issi, giu);
-                    (Some(accepted), any_rejected)
-                }
-                None => (None, false),
-            };
+            let response = gild
+                .group_identity_uplink
+                .as_ref()
+                .map(|giu| self.accept_groups(issi, giu))
+                .unwrap_or_default();
             pdu.group_identity_location_accept = Some(GroupIdentityLocationAccept {
-                group_identity_accept_reject: any_rejected as u8,
-                group_identity_downlink: accepted,
+                group_identity_accept_reject: response.any_rejected() as u8,
+                group_identity_downlink: response.into_downlink(),
             });
         }
         pdu.authentication_downlink = self.build_authentication_downlink(&demand, dck.as_ref());
@@ -596,9 +621,9 @@ impl MmBs {
             return;
         }
 
-        // If group_identity_attach_detach_mode == 1, we first detach all groups. MLE only passes
+        // If group_identity_attach_detach_mode == true, we first detach all groups. MLE only passes
         // this PDU on from registered MSes.
-        if pdu.group_identity_attach_detach_mode == true {
+        if pdu.group_identity_attach_detach_mode {
             self.detach_all_groups(queue, issi);
         } else {
             tracing::warn!("unimplemented attach/detach mode");
@@ -606,14 +631,14 @@ impl MmBs {
 
         // Try to attach to requested groups, and retrieve list of accepted GroupIdentityDownlink elements
         // We can unwrap since we did compat check earlier
-        let (accepted_gid, any_rejected) = self.try_attach_detach_groups(queue, issi, &pdu.group_identity_uplink.unwrap());
+        let response = self.try_attach_detach_groups(queue, issi, &pdu.group_identity_uplink.unwrap());
 
-        // Build reply PDU. Rejected attachments are left out of the list (table 16.44).
+        // Build reply PDU
         let pdu_response = DAttachDetachGroupIdentityAcknowledgement {
-            group_identity_accept_reject: any_rejected as u8,
+            group_identity_accept_reject: response.any_rejected() as u8,
             reserved: false, // TODO FIXME Guessed proper value of reserved field
             proprietary: None,
-            group_identity_downlink: Some(accepted_gid),
+            group_identity_downlink: response.into_downlink(),
             group_identity_security_related_information: None,
         };
 
@@ -687,20 +712,28 @@ impl MmBs {
     }
 
     /// Decide the group response without changing subscriber state before acceptance: detachments
-    /// are accepted, attachments only to groups the subscriber provisioning allows the MS. Also
-    /// returns whether any request was rejected.
-    fn accept_groups(&self, issi: u32, giu_vec: &[GroupIdentityUplink]) -> (Vec<GroupIdentityDownlink>, bool) {
-        let mut accepted_groups = Vec::new();
-        let mut any_rejected = false;
+    /// are accepted, attachments only to groups the subscriber provisioning allows the MS.
+    fn accept_groups(&self, issi: u32, giu_vec: &[GroupIdentityUplink]) -> GroupResponse {
+        let mut response = GroupResponse::default();
         for giu in giu_vec.iter() {
+            let is_detach = giu.group_identity_detachment_uplink.is_some();
+
             if giu.gssi.is_none() || giu.vgssi.is_some() || giu.address_extension.is_some() {
                 unimplemented_log!("Only support GroupIdentityUplink with address_type 0");
-                any_rejected = true;
+                // Such a group is never attached, so its detachment is implicitly accepted
+                if !is_detach {
+                    response.rejected.push(GroupIdentityDownlink {
+                        group_identity_attachment: None,
+                        group_identity_detachment_uplink: Some(DETACHMENT_UNKNOWN_GROUP),
+                        gssi: giu.gssi,
+                        address_extension: giu.address_extension,
+                        vgssi: giu.vgssi,
+                    });
+                }
                 continue;
             }
 
             let gssi = giu.gssi.unwrap(); // can't fail
-            let is_detach = giu.group_identity_detachment_uplink.is_some();
 
             if is_detach {
                 let gid = GroupIdentityDownlink {
@@ -710,10 +743,18 @@ impl MmBs {
                     address_extension: None,
                     vgssi: None,
                 };
-                accepted_groups.push(gid);
+                response.accepted.push(gid);
             } else if !self.state.with_subscriber_provisioning(|p| p.may_attach(issi, gssi)) {
                 tracing::info!("MS {} may not attach to group {}", issi, gssi);
-                any_rejected = true;
+                // An attachment is rejected by answering it with a detachment (annex G.1, rule 8b)
+                let usable = self.state.with_subscriber_provisioning(|p| p.is_usable_group(gssi));
+                response.rejected.push(GroupIdentityDownlink {
+                    group_identity_attachment: None,
+                    group_identity_detachment_uplink: Some(if usable { DETACHMENT_PERMANENT } else { DETACHMENT_UNKNOWN_GROUP }),
+                    gssi: Some(gssi),
+                    address_extension: None,
+                    vgssi: None,
+                });
             } else {
                 let gid = GroupIdentityDownlink {
                     group_identity_attachment: Some(GroupIdentityAttachment {
@@ -725,23 +766,18 @@ impl MmBs {
                     address_extension: None,
                     vgssi: None,
                 };
-                accepted_groups.push(gid);
+                response.accepted.push(gid);
             }
         }
 
-        (accepted_groups, any_rejected)
+        response
     }
 
-    fn try_attach_detach_groups(
-        &mut self,
-        queue: &mut MessageQueue,
-        issi: u32,
-        giu_vec: &Vec<GroupIdentityUplink>,
-    ) -> (Vec<GroupIdentityDownlink>, bool) {
-        let (accepted_groups, any_rejected) = self.accept_groups(issi, giu_vec);
+    fn try_attach_detach_groups(&mut self, queue: &mut MessageQueue, issi: u32, giu_vec: &Vec<GroupIdentityUplink>) -> GroupResponse {
+        let response = self.accept_groups(issi, giu_vec);
         let mut aff_groups = Vec::new();
         let mut deaff_groups = Vec::new();
-        for group in &accepted_groups {
+        for group in &response.accepted {
             let gssi = group.gssi.unwrap();
             if group.group_identity_detachment_uplink.is_some() {
                 self.clients.group_detach(issi, gssi);
@@ -765,7 +801,7 @@ impl MmBs {
             );
         }
 
-        (accepted_groups, any_rejected)
+        response
     }
 
     /// Sends a D-LOCATION UPDATE COMMAND to force the radio to re-register
@@ -863,11 +899,11 @@ impl MmBs {
             unimplemented_log!("Unsupported {}", pdu.location_update_type);
             supported = false;
         }
-        if pdu.request_to_append_la == true {
+        if pdu.request_to_append_la {
             unimplemented_log!("Unsupported request_to_append_la == true");
             supported = false;
         }
-        // if pdu.cipher_control == true {
+        // if pdu.cipher_control {
         //     unimplemented_log!("Unsupported cipher_control == true");
         //     supported = false;
         // }
@@ -901,7 +937,7 @@ impl MmBs {
     /// Returns false if a critical feature is missing
     fn feature_check_u_attach_detach_group_identity(pdu: &UAttachDetachGroupIdentity) -> bool {
         let mut supported = true;
-        if pdu.group_identity_report == true {
+        if pdu.group_identity_report {
             unimplemented_log!("Unsupported group_identity_report == true");
         }
         if pdu.group_identity_uplink.is_none() {
@@ -1160,20 +1196,24 @@ usage = ["SubscriberService"]
         };
         // 91 allowed; 92 has a talkgroup profile but is outside the MS profile; 90 is in it but
         // has no talkgroup profile; detaching is always accepted
-        let (accepted, any_rejected) = h.mm.accept_groups(
+        let response = h.mm.accept_groups(
             1001,
             &[request(91, false), request(92, false), request(90, false), request(92, true)],
         );
-        let gssis: Vec<_> = accepted
-            .iter()
-            .map(|g| (g.gssi.unwrap(), g.group_identity_detachment_uplink.is_some()))
-            .collect();
-        assert_eq!(gssis, vec![(91, false), (92, true)]);
-        assert!(any_rejected);
+        let groups = |list: &[GroupIdentityDownlink]| -> Vec<_> {
+            list.iter().map(|g| (g.gssi.unwrap(), g.group_identity_detachment_uplink)).collect()
+        };
+        assert_eq!(groups(&response.accepted), vec![(91, None), (92, Some(0))]);
+        // Rejected attachments are listed as detachments with their reason (annex G.1, rules 7 and 8b)
+        assert_eq!(
+            groups(&response.rejected),
+            vec![(92, Some(DETACHMENT_PERMANENT)), (90, Some(DETACHMENT_UNKNOWN_GROUP))]
+        );
+        assert_eq!(response.into_downlink().unwrap().len(), 4);
 
-        let (_, any_rejected) = h.mm.accept_groups(1001, &[request(91, false)]);
-        assert!(!any_rejected);
-        let (accepted, _) = h.mm.accept_groups(4242, &[request(91, false)]);
-        assert!(accepted.is_empty(), "unknown MS");
+        assert!(!h.mm.accept_groups(1001, &[request(91, false)]).any_rejected());
+        let response = h.mm.accept_groups(4242, &[request(91, false)]);
+        assert!(response.accepted.is_empty(), "unknown MS");
+        assert_eq!(groups(&response.rejected), vec![(91, Some(DETACHMENT_PERMANENT))]);
     }
 }
