@@ -258,13 +258,20 @@ Disabled talkgroup profiles and MSes are drawn subdued.
 - **MS profiles:** a label and the groups, `all` or GSSIs and ranges (`100, 200-210`). The
   unknown-ISSI selector lets ISSIs without an MS record register with one MS profile, or refuses
   them. A profile still in use can't be deleted.
-- **MSes:** ISSI, optional label and TEI, enabled, at least one MS profile and, when adding
-  the MS, optionally its authentication key K, stored together with it in one change. The
+- **MSes:** ISSI, optional label and TEI, enabled, the AIE algorithm the radio supports
+  (clear, or one enabled algorithm: a radio supports at most one; a fixed "clear" while the
+  subscriber service enables none), at least one MS profile and, when adding the MS,
+  optionally its authentication key K, stored together with it in one change. The editor
+  shows the AIE of the groups each MS profile can use (the enabled talkgroup profiles in its
+  groups, and the default talkgroup profile if its groups include GSSIs without a profile),
+  and refuses a profile with groups of another algorithm: a clear MS only takes profiles with
+  clear groups, a TEA2 MS profiles with clear and TEA2 groups. The MS profiles table shows the
+  same AIE per profile. The
   "Auth key" column shows whether a key is set. "Edit auth key" sets or replaces it, or removes
   it when saved empty. A key is 128 bits, entered as 32 hexadecimal digits; the field checks it
   while it is typed and refuses anything else. Keys are never shown, nor logged.
 - **Air interface encryption** (Security tab): which of TEA1, TEA2 and TEA3 the subscriber
-  service enables, and the talkgroup profiles requiring each.
+  service enables, the talkgroup profiles requiring each and the MSes supporting each.
 - **CCKs** (Security tab): identifiers and generation times; the key column always says
   "hidden". "Generate new CCK" asks the subscriber service for a new one; base stations take
   the newest CCK when they start.

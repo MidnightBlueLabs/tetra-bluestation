@@ -20,7 +20,7 @@ use tetra_netcom::protocols::netcom::tetra::AieAlg as WireAieAlg;
 use crate::config::Bootstrap;
 
 /// Version of the schema below, stored as the database's `user_version`
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE settings (
@@ -56,6 +56,7 @@ CREATE TABLE ms (
     label TEXT,
     tei INTEGER,
     enabled INTEGER NOT NULL,
+    aie_alg TEXT,
     key_k BLOB
 );
 CREATE TABLE ms_ms_profile (
@@ -261,7 +262,7 @@ impl Db {
 
         let mut mses: Vec<Ms> = Vec::new();
         let mut keys = Vec::new();
-        let mut stmt = self.conn.prepare("SELECT issi, label, tei, enabled, key_k FROM ms ORDER BY issi")?;
+        let mut stmt = self.conn.prepare("SELECT issi, label, tei, enabled, key_k, aie_alg FROM ms ORDER BY issi")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let issi: u32 = row.get(0)?;
@@ -279,6 +280,10 @@ impl Db {
                 enabled: row.get(3)?,
                 has_key: keys.last().is_some_and(|(k, _)| *k == issi),
                 profiles: Vec::new(),
+                aie_alg: row
+                    .get::<_, Option<String>>(5)?
+                    .map(|name| alg_from_name(&name).ok_or_else(|| DbError::Invalid(format!("MS {issi}: unknown algorithm {name}"))))
+                    .transpose()?,
             });
         }
         let mut stmt = self
@@ -348,9 +353,10 @@ impl Db {
             }
             SubscriberProvisioningChange::PutMs(ms) => {
                 tx.execute(
-                    "INSERT INTO ms (issi, label, tei, enabled) VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(issi) DO UPDATE SET label = excluded.label, tei = excluded.tei, enabled = excluded.enabled",
-                    params![ms.issi, ms.label, ms.tei.map(|tei| tei as i64), ms.enabled],
+                    "INSERT INTO ms (issi, label, tei, enabled, aie_alg) VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(issi) DO UPDATE SET label = excluded.label, tei = excluded.tei, enabled = excluded.enabled, \
+                     aie_alg = excluded.aie_alg",
+                    params![ms.issi, ms.label, ms.tei.map(|tei| tei as i64), ms.enabled, ms.aie_alg.map(alg_name)],
                 )?;
                 tx.execute("DELETE FROM ms_ms_profile WHERE issi = ?1", params![ms.issi])?;
                 for profile in &ms.profiles {
@@ -561,6 +567,7 @@ pub(crate) mod tests {
                     enabled: true,
                     has_key: true,
                     profiles: vec![3],
+                    aie_alg: Some(WireAieAlg::Tea2),
                 }),
                 KeyChange::Set([7; 16]),
             ),

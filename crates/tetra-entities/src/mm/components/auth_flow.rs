@@ -1044,6 +1044,7 @@ mod tests {
                 enabled,
                 has_key,
                 profiles: vec![1],
+                aie_alg: None,
             };
             p.apply(SubscriberProvisioningChange::PutMs(ms)).unwrap();
             self.state.with_subscriber_provisioning_mut(|s| s.replace(p));

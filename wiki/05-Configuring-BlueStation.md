@@ -205,8 +205,8 @@ base station applied); below it, the items are grouped in tabs:
 | Talkgroups | **Default talkgroup profile** | Optional; applies to every GSSI without a profile of its own. |
 | Talkgroups | **Talkgroup profiles** | One per GSSI: a label, its air interface encryption (AIE: clear or an approved algorithm), whether its calls are end-to-end encrypted, and whether it is enabled. Until encryption is approved (`approve-aie`), AIE shows as "clear" and can't be set. |
 | Radios | **MS profiles** | A label and a set of groups: `all`, or GSSIs and ranges such as `100, 200-210`. One of them can be the profile of unknown radios (radios without an MS record); without it, those are refused. |
-| Radios | **MSes** | One per radio: the ISSI, an optional label and TEI, whether it is enabled, at least one MS profile, and optionally the authentication key K (128 bits: 32 hex digits, must equal the key programmed in the radio). Keys can be set or wiped, never read back. |
-| Security | **Air interface encryption** | The approved algorithms (TEA1, TEA2, TEA3). The Security tab only appears once encryption is approved (`approve-aie`). |
+| Radios | **MSes** | One per radio: the ISSI, an optional label and TEI, whether it is enabled, the AIE algorithm the radio supports (clear, or the one algorithm it has; "clear" until encryption is approved), at least one MS profile (only profiles whose groups are clear or use the radio's algorithm), and optionally the authentication key K (128 bits: 32 hex digits, must equal the key programmed in the radio). Keys can be set or wiped, never read back. |
+| Security | **Air interface encryption** | The approved algorithms (TEA1, TEA2, TEA3), with the talkgroups requiring and the radios supporting each. The Security tab only appears once encryption is approved (`approve-aie`). |
 | Security | **CCKs** | The Common Cipher Keys for encryption, by ID only. *Generate new CCK* makes a new one; base stations use the newest when they start. |
 
 A radio may use a group if the GSSI is in one of its MS profiles **and** has a talkgroup

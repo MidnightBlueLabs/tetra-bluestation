@@ -258,6 +258,7 @@ pub(crate) mod tests {
             tei: Some(0xABC),
             enabled,
             profiles: vec![1],
+            aie_alg: None,
             key: None,
         }
     }
@@ -317,6 +318,7 @@ pub(crate) mod tests {
             tei: Some(0xABC),
             enabled: true,
             profiles: vec![1],
+            aie_alg: None,
             key: Some([1; 16]),
         };
         let before = reg.provisioning.version().revision;
@@ -456,7 +458,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_talkgroup_encryption_needs_an_enabled_algorithm() {
+    fn test_encryption_needs_an_enabled_algorithm() {
         use tetra_netcom::protocols::netcom::subscriber_provisioning::{DefaultTgProfile, TgEncryption, TgProfile};
         use tetra_netcom::protocols::netcom::tetra::AieAlg as WireAieAlg;
         let tg = |alg: Option<WireAieAlg>, etee| {
@@ -475,7 +477,24 @@ pub(crate) mod tests {
                 etee,
             }),
         };
+        let ms = |aie_alg: Option<WireAieAlg>| SubscriberProvisioningEdit::PutMs {
+            issi: 1,
+            label: None,
+            tei: None,
+            enabled: true,
+            profiles: vec![1],
+            aie_alg,
+            key: None,
+        };
         let accepted = |reg: &Register, e| matches!(edit(reg, e), NetcomResponse::SubscriberProvisioningEdited { .. });
+        let with_ms_profile = |reg: &Register| {
+            let profile = SubscriberProvisioningEdit::PutMsProfile {
+                id: None,
+                label: "All".into(),
+                groups: vec![(0, tetra_core::ssiset::MAX_SSI)],
+            };
+            assert!(accepted(reg, profile));
+        };
 
         let (disabled, _tmp) = register_with(Bootstrap::default());
         let NetcomResponse::SubscriberProvisioning { aie_algs, .. } =
@@ -484,13 +503,16 @@ pub(crate) mod tests {
             panic!("expected the provisioning");
         };
         assert!(aie_algs.is_empty());
+        with_ms_profile(&disabled);
         assert!(accepted(&disabled, tg(None, false)));
         assert!(accepted(&disabled, default(None, false)));
+        assert!(accepted(&disabled, ms(None)));
         for refused in [
             tg(Some(WireAieAlg::Tea1), false),
             tg(None, true),
             default(Some(WireAieAlg::Tea1), false),
             default(None, true),
+            ms(Some(WireAieAlg::Tea1)),
         ] {
             assert!(!accepted(&disabled, refused), "encryption disabled");
         }
@@ -499,5 +521,10 @@ pub(crate) mod tests {
         assert!(accepted(&enabled, tg(Some(WireAieAlg::Tea1), true)));
         assert!(accepted(&enabled, default(None, true)));
         assert!(!accepted(&enabled, tg(Some(WireAieAlg::Tea2), false)), "TEA2 not enabled");
+        with_ms_profile(&enabled);
+        assert!(accepted(&enabled, ms(Some(WireAieAlg::Tea1))));
+        assert!(!accepted(&enabled, ms(Some(WireAieAlg::Tea2))), "TEA2 not enabled");
+        let stored = enabled.provisioning.snapshot(None, &all()).unwrap().mses[0].aie_alg;
+        assert_eq!(stored, Some(WireAieAlg::Tea1));
     }
 }

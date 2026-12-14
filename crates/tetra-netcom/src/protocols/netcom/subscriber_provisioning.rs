@@ -392,6 +392,7 @@ mod tests {
             enabled,
             has_key: false,
             profiles: profiles.to_vec(),
+            aie_alg: None,
         })
     }
 

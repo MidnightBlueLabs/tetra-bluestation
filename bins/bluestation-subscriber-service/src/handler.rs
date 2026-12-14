@@ -286,6 +286,7 @@ mod tests {
             tei: Some(1),
             enabled: true,
             profiles: vec![1],
+            aie_alg: None,
             key: None,
         };
         register.provisioning().edit(edit).unwrap();

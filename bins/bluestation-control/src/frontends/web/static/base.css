@@ -509,6 +509,10 @@ td.row-actions .button + .button { margin-left: 0.35rem; }
 .editor-choices { grid-column: 1 / -1; margin: 0 0 0.75rem; padding: 0.4rem 0.5rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .editor-choices legend { padding: 0 0.3rem; font-size: 0.88rem; font-weight: 500; }
 .editor-choices .check { display: inline-flex; margin-right: 0.75rem; }
+.choice-note { margin-left: 0.4rem; color: var(--text-muted); font-size: 0.8rem; }
+/* An MS profile with groups the MS's algorithm can't use */
+.editor-choices .check[data-incompatible="true"] > span,
+.editor-choices .check[data-incompatible="true"] .choice-note { color: var(--error-ink); }
 .editor .check { align-self: center; }
 .editor-actions { display: flex; gap: 0.5rem; }
 .inline-field { display: inline-flex; align-items: center; gap: 0.6rem; margin-bottom: 0.75rem; font-weight: 500; }

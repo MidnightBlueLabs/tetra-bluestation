@@ -77,6 +77,9 @@ pub enum WebAction {
         tei: Option<String>,
         enabled: bool,
         profiles: Vec<u32>,
+        /// Air interface encryption algorithm the MS supports; omitted or null: clear only
+        #[serde(default)]
+        alg: Option<WebAlg>,
         /// Authentication key K to set; omitted or null keeps the current one
         #[serde(default)]
         key: Option<WebKey>,
@@ -106,7 +109,7 @@ pub enum WebAction {
     GenerateCck {},
 }
 
-/// Air interface encryption algorithms a talkgroup can be set to.
+/// Air interface encryption algorithms a talkgroup or MS can be set to.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebAlg {
@@ -156,13 +159,19 @@ impl WebKey {
 }
 
 impl WebAlg {
-    fn encryption(alg: Option<WebAlg>) -> Option<TgEncryption> {
-        let alg = match alg? {
+    fn aie_alg(alg: Option<WebAlg>) -> Option<AieAlg> {
+        Some(match alg? {
             WebAlg::Tea1 => AieAlg::Tea1,
             WebAlg::Tea2 => AieAlg::Tea2,
             WebAlg::Tea3 => AieAlg::Tea3,
-        };
-        Some(TgEncryption { alg, gck_n: None })
+        })
+    }
+
+    fn encryption(alg: Option<WebAlg>) -> Option<TgEncryption> {
+        Some(TgEncryption {
+            alg: Self::aie_alg(alg)?,
+            gck_n: None,
+        })
     }
 }
 
@@ -265,6 +274,7 @@ impl WebAction {
                 tei: t,
                 enabled,
                 mut profiles,
+                alg,
                 key,
             } => {
                 profiles.sort_unstable();
@@ -278,6 +288,7 @@ impl WebAction {
                     tei: tei(t)?,
                     enabled,
                     profiles,
+                    aie_alg: WebAlg::aie_alg(alg),
                     key: key.map(|k| k.parse()).transpose()?,
                 })
             }
@@ -601,9 +612,17 @@ mod tests {
                 tei: Some(16),
                 enabled: true,
                 profiles: vec![1, 2],
+                aie_alg: None,
                 key: None,
             }
         );
+        assert!(matches!(
+            edit(r#"{"action":"put_ms","issi":1001,"enabled":true,"profiles":[1],"alg":"tea2"}"#),
+            Edit::PutMs {
+                aie_alg: Some(AieAlg::Tea2),
+                ..
+            }
+        ));
         let key = "00112233445566778899AaBbCcDdEeFf";
         let mut expected = [0u8; 16];
         for (i, b) in expected.iter_mut().enumerate() {

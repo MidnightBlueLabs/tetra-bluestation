@@ -773,6 +773,7 @@ mod tests {
                 enabled: true,
                 has_key: false,
                 profiles: vec![1],
+                aie_alg: None,
             })),
         };
         let tei_sent = |authorization| {

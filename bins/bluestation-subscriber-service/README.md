@@ -62,7 +62,9 @@ The provisioning consists of:
 - **MS profiles**: a label and a set of GSSIs, given as single GSSIs and ranges, or all
   GSSIs.
 - **MSes**, one per ISSI: an optional label and TEI, whether the MS is enabled, its MS
-  profiles (at least one) and, optionally, its authentication key K.
+  profiles (at least one), the air interface encryption algorithm the radio supports (none
+  for a clear-only radio, or one of `aie_enabled_algs`; a radio supports at most one) and,
+  optionally, its authentication key K.
 - **An optional unknown-MS profile**: the MS profile of radios without an MS record.
 
 The rules a base station applies:
@@ -178,7 +180,7 @@ config file, absolute paths are kept.
 | `authorized_clients_file` | required, unless `allow_anonymous` | Peers that may connect (see below). |
 | `allow_anonymous` | `false` | Development only: accept any peer without credentials, with every authorization. Excludes `authorized_clients_file`. |
 | `never_send_keys` | `false` | Never send session keys to base stations; authenticate in secure mode instead. |
-| `aie_enabled_algs` | `[]` | Air interface encryption algorithms talkgroups may require: `"TEA1"`, `"TEA2"`, `"TEA3"`. Empty disables encryption: no talkgroup may require air interface or end-to-end encryption, and the control dashboard shows both as "clear". Existing profiles that require more are kept, but base stations reject their calls where they can't provide the encryption. `infra_helper generate-configs` sets it to the algorithms approved with `approve-aie`. |
+| `aie_enabled_algs` | `[]` | Air interface encryption algorithms talkgroups may require and MSes may support: `"TEA1"`, `"TEA2"`, `"TEA3"`. Empty disables encryption: no talkgroup may require air interface or end-to-end encryption, no MS may have an algorithm, and the control dashboard shows them as "clear". Existing profiles that require more are kept, but base stations reject their calls where they can't provide the encryption. `infra_helper generate-configs` sets it to the algorithms approved with `approve-aie`. |
 | `remote_servers_file` | none | Separate file with further `[[netcom]]` sections, appended to those in the main config. Must not contain `[brew]`. `infra_helper` keeps its generated links here. |
 | `cert`, `key` | none | PEM server certificate chain and private key. Both or neither; setting them serves TLS (`wss`). Base stations set `use_tls = true` and, for a private CA, `ca_cert`. |
 | `[bootstrap]` | none | Initial settings of a new database (see below). |

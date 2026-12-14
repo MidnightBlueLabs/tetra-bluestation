@@ -5,3 +5,4 @@
 # only talk to the exact same version and hash (see NETCOM_SUBPROTOCOL).
 "0.6" = "96aef715bfbe0403b79089df3c9a31c2671affd0fbcae58a33beb207cdd53894"
 "0.7" = "51137f2b5330aa75676ee7af3cf5fe3b65408d7a383fab038a8cf0826557729e"
+"0.8" = "844d6252f716cd0310efeae09323e2adf065030ccfa5f1c8453670c47e5c3d7a"

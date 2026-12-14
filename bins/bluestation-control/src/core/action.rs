@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer};
 use tetra_netcom::protocols::netcom::request::{NetcomRequest, NetcomRequestType};
 use tetra_netcom::protocols::netcom::response::NetcomResponse;
 use tetra_netcom::protocols::netcom::subscriber_provisioning::SubscriberProvisioningEdit;
+use tetra_netcom::protocols::netcom::tetra::AieAlg;
 
 use crate::core::event::CommandStatus;
 
@@ -41,6 +42,7 @@ fn serialize_edit<S: Serializer>(edit: &SubscriberProvisioningEdit, s: S) -> Res
             tei: Option<u64>,
             enabled: bool,
             profiles: &'a [u32],
+            aie_alg: Option<AieAlg>,
             key_set: bool,
         },
     }
@@ -56,6 +58,7 @@ fn serialize_edit<S: Serializer>(edit: &SubscriberProvisioningEdit, s: S) -> Res
             tei,
             enabled,
             profiles,
+            aie_alg,
             key,
         } => Logged::PutMs {
             issi: *issi,
@@ -63,6 +66,7 @@ fn serialize_edit<S: Serializer>(edit: &SubscriberProvisioningEdit, s: S) -> Res
             tei: *tei,
             enabled: *enabled,
             profiles,
+            aie_alg: *aie_alg,
             key_set: key.is_some(),
         }
         .serialize(s),
@@ -169,6 +173,7 @@ mod tests {
                 tei: None,
                 enabled: true,
                 profiles: vec![1],
+                aie_alg: None,
                 key: Some(key),
             },
         };

@@ -151,6 +151,8 @@ pub struct MsView {
     pub enabled: bool,
     pub has_key: bool,
     pub profiles: Vec<u32>,
+    /// Air interface encryption algorithm the MS supports, None for a clear-only MS
+    pub aie_alg: Option<AieAlg>,
 }
 
 /// What a subscriber service is to the provisioning shown.
@@ -249,6 +251,7 @@ pub fn view(net: &Network, now_ms: u64) -> ProvisioningView {
                         enabled: ms.enabled,
                         has_key: ms.has_key,
                         profiles: ms.profiles.clone(),
+                        aie_alg: ms.aie_alg,
                     })
                     .collect()
             })

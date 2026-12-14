@@ -26,6 +26,37 @@ function encryptionText(encryption) {
   return encryption ? encryption.alg.toUpperCase() : 'clear';
 }
 
+// Algorithm of an MS, as in ALGS: '' for a clear-only MS.
+function msAlgValue(ms) {
+  return ms?.aie_alg ? ms.aie_alg.toLowerCase() : '';
+}
+
+function algText(value) {
+  return value ? value.toUpperCase() : 'clear';
+}
+
+function algsText(algs) {
+  return algs.length ? algs.map(algText).join(', ') : 'none';
+}
+
+// Algorithms ('' for clear) of the groups MS profile `profile` can use: those of the enabled
+// talkgroup profiles in its groups, and the default talkgroup profile's if its groups hold a
+// GSSI without a profile of its own. Sorted, clear first.
+function profileAlgs(p, profile) {
+  const inGroups = (gssi) => profile.groups.some(([start, end]) => gssi >= start && gssi <= end);
+  const own = p.tg_profiles.filter((t) => inGroups(t.gssi));
+  const algs = new Set(own.filter((t) => t.enabled).map((t) => algValue(t.encryption)));
+  const size = profile.groups.reduce((n, [start, end]) => n + end - start + 1, 0);
+  if (p.default_tg_profile && size > own.length) algs.add(algValue(p.default_tg_profile.encryption));
+  return [...algs].sort();
+}
+
+// The algorithms of `algs` that an MS with algorithm `msAlg` can't use: it only uses clear
+// groups and groups of its own algorithm.
+function unsupportedAlgs(algs, msAlg) {
+  return algs.filter((alg) => alg !== '' && alg !== msAlg);
+}
+
 function groupsText(ranges) {
   if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === MAX_SSI) return 'all';
   if (ranges.length === 0) return 'none';
@@ -105,21 +136,40 @@ function encryptionFields(p, current) {
   };
 }
 
+// The AIE field of an MS editor: the algorithm the radio supports, or a fixed "clear" while
+// encryption is disabled. `read()` gives the value, '' for clear.
+function msAlgField(p, ms) {
+  const enabled = enabledAlgs(p);
+  if (enabled.length === 0) {
+    return {
+      field: field('AIE', h('div', { class: 'field-fixed' }, 'clear'), 'Encryption is disabled at the subscriber service (no algorithm enabled)'),
+      input: null,
+      read: () => '',
+    };
+  }
+  const input = algSelect(msAlgValue(ms), enabled);
+  return {
+    field: field('AIE', input, 'Air interface encryption algorithm the radio supports'),
+    input,
+    read: () => input.value,
+  };
+}
+
 function eteeCheckbox(checked) {
   return h('input', { type: 'checkbox', checked: checked ? 'checked' : null });
 }
 
 function eteeField(input) {
   return h('label', { class: 'check' }, input,
-    h('span', {}, 'End-to-end encrypted: calls must be end-to-end encrypted; otherwise they must be clear end-to-end'));
+    h('span', {}, 'Calls must use end-to-end encryption'));
 }
 
 function eteeText(etee) {
-  return etee ? 'required' : h('span', { class: 'muted' }, 'clear');
+  return etee ? 'required' : 'clear';
 }
 
 function enabledText(enabled) {
-  return enabled ? 'yes' : h('span', { class: 'pill pill--disabled' }, 'disabled');
+  return enabled ? 'yes' : 'disabled';
 }
 
 // Disabled talkgroup profiles and MSes are drawn subdued.
@@ -292,11 +342,11 @@ export function render(container) {
         h('div', {}, h('dt', {}, 'Label'), h('dd', {}, d.label)),
         h('div', {}, h('dt', {}, 'AIE'), h('dd', {}, encryptionText(d.encryption))),
         h('div', {}, h('dt', {}, 'E2EE'), h('dd', {}, eteeText(d.etee))))
-      : h('p', { class: 'empty' }, 'None: a GSSI without a talkgroup profile of its own can\u2019t be used.');
+      : h('p', { class: 'empty' }, 'None: a GSSI without explicitly defined talkgroup profile can\u2019t be used.');
     const actions = editorFor('default') ?? [
       button(d ? 'Edit' : 'Set default profile', () => editDefaultTg(d, p), { disabled: locked, primary: !d }),
       d ? button('Clear', () => act({ action: 'clear_default_tg_profile' }, 'Default talkgroup profile cleared.',
-        'Clear the default talkgroup profile? GSSIs without a profile of their own can\u2019t be used then.'), { disabled: locked }) : null,
+        'Clear the default talkgroup profile? GSSIs without associated profile will become unusable'), { disabled: locked }) : null,
     ];
     return card('Default talkgroup profile', { hint: 'Used for calls on undefined GSSIs (without associated profile)', footer: actions }, body);
   }
@@ -344,6 +394,7 @@ export function render(container) {
       { title: 'ID', value: (m) => String(m.id), className: 'mono' },
       { title: 'Label', value: (m) => m.label },
       { title: 'Groups', value: (m) => h('span', { class: 'mono' }, groupsText(m.groups)) },
+      { title: 'AIE', value: (m) => algsText(profileAlgs(p, m)) },
       { title: 'Used by', value: (m) => usedBy(m.id) },
       {
         title: '',
@@ -368,27 +419,57 @@ export function render(container) {
     const label = textInput(ms?.label, { maxlength: 64 });
     const tei = textInput(ms?.tei, { inputmode: 'numeric' });
     const enabled = h('input', { type: 'checkbox', checked: ms ? (ms.enabled ? 'checked' : null) : 'checked' });
-    const profiles = p.ms_profiles.map((m) => ({
-      id: m.id,
-      input: h('input', { type: 'checkbox', checked: ms?.profiles.includes(m.id) ? 'checked' : null }),
-      label: `${m.label} (${m.id})`,
-    }));
+    const aie = msAlgField(p, ms);
+    const profiles = p.ms_profiles.map((m) => {
+      const algs = profileAlgs(p, m);
+      const input = h('input', { type: 'checkbox', checked: ms?.profiles.includes(m.id) ? 'checked' : null });
+      const label = `${m.label} (${m.id})`;
+      const choice = h('label', { class: 'check' }, input, h('span', {}, label, h('small', { class: 'choice-note' }, algsText(algs))));
+      return { id: m.id, input, label, algs, choice };
+    });
+    // An MS only uses clear groups and groups of its own algorithm.
+    const markIncompatible = () => {
+      const msAlg = aie.read();
+      for (const c of profiles) {
+        const missing = unsupportedAlgs(c.algs, msAlg);
+        c.choice.dataset.incompatible = String(missing.length > 0);
+        c.choice.title = missing.length ? `Uses ${algsText(missing)}, which a ${algText(msAlg)} MS doesn\u2019t support` : '';
+      }
+    };
+    aie.input?.addEventListener('change', markIncompatible);
+    markIncompatible();
     // A new MS can get its key straight away; an existing one through "Edit auth key".
     const key = ms ? null : keyField('Optional; must match the radio. It can\u2019t be read back.');
     open('ms', ms ? `MS ${ms.issi}` : 'New MS', [
       field('ISSI', issi),
       field('Label', label, 'Optional'),
       field('TEI', tei, 'Optional; decimal or 0x hexadecimal'),
+      aie.field,
       key?.field,
       h('label', { class: 'check' }, enabled, h('span', {}, 'Enabled: may use the network')),
-      h('fieldset', { class: 'editor-choices' }, h('legend', {}, 'MS profiles (at least one)'),
-        profiles.length ? profiles.map((c) => h('label', { class: 'check' }, c.input, h('span', {}, c.label))) : h('p', { class: 'empty' }, 'Add an MS profile first.')),
+      h('fieldset', { class: 'editor-choices' }, h('legend', {}, 'MS profiles (at least one), with the AIE of their groups'),
+        profiles.length ? profiles.map((c) => c.choice) : h('p', { class: 'empty' }, 'Add an MS profile first.')),
     ], async () => {
       const i = parseSsi(issi.value, 'The ISSI');
-      const chosen = profiles.filter((c) => c.input.checked).map((c) => c.id);
+      const chosen = profiles.filter((c) => c.input.checked);
       if (chosen.length === 0) throw new Error('Choose at least one MS profile.');
+      const msAlg = aie.read();
+      const incompatible = chosen.filter((c) => unsupportedAlgs(c.algs, msAlg).length > 0);
+      if (incompatible.length) {
+        const which = incompatible.map((c) => `${c.label} (uses ${algsText(unsupportedAlgs(c.algs, msAlg))})`).join(', ');
+        throw new Error(`A ${algText(msAlg)} MS can only use clear groups${msAlg ? ` and ${algText(msAlg)} groups` : ''}: ${which}.`);
+      }
       const k = key ? parseKey(key.input.value) : null;
-      await run({ action: 'put_ms', issi: i, label: label.value || null, tei: tei.value || null, enabled: enabled.checked, profiles: chosen, key: k });
+      await run({
+        action: 'put_ms',
+        issi: i,
+        label: label.value || null,
+        tei: tei.value || null,
+        enabled: enabled.checked,
+        profiles: chosen.map((c) => c.id),
+        alg: msAlg || null,
+        key: k,
+      });
       return `MS ${i} saved.`;
     });
   }
@@ -405,7 +486,7 @@ export function render(container) {
         return `Auth key of MS ${ms.issi} set.`;
       }
       if (!ms.has_key) return `MS ${ms.issi} has no auth key.`;
-      if (!window.confirm(`Remove the auth key of MS ${ms.issi}? It then registers without authentication.`)) {
+      if (!window.confirm(`Remove the auth key of MS ${ms.issi}? It is then allowed to register without authentication.`)) {
         throw new Error('The auth key was kept.');
       }
       await run({ action: 'wipe_ms_key', issi: ms.issi });
@@ -420,6 +501,7 @@ export function render(container) {
       { title: 'Label', value: (m) => m.label ?? '–' },
       { title: 'TEI', value: (m) => m.tei ?? '–', className: 'mono' },
       { title: 'Enabled', value: (m) => enabledText(m.enabled) },
+      { title: 'AIE', value: (m) => algText(msAlgValue(m)) },
       { title: 'Auth key', value: (m) => keyBadge(m.has_key) },
       { title: 'MS profiles', value: (m) => m.profiles.map((id) => profileLabels.get(id) ?? String(id)).join(', ') },
       {
@@ -459,7 +541,8 @@ export function render(container) {
     }, body);
   }
 
-  // Algorithms the subscriber service enables, and the talkgroup profiles requiring each.
+  // Algorithms the subscriber service enables, the talkgroup profiles requiring each and the
+  // MSes supporting each.
   function cryptoCard(p) {
     const enabled = enabledAlgs(p);
     const usedBy = (alg) => {
@@ -469,11 +552,16 @@ export function render(container) {
       return parts.length ? parts.join(', ') : '–';
     };
     const rows = ALGS.filter(([value]) => value !== '').map(([value, text]) => ({ value, text, enabled: enabled.includes(value) }));
-    return card('Air interface encryption', { hint: 'Algorithms talkgroups may require, as approved for the subscriber service (approve-aie)' },
+    const radios = (alg) => {
+      const n = p.mses.filter((m) => msAlgValue(m) === alg).length;
+      return n ? `${n} ${n === 1 ? 'MS' : 'MSes'}` : '–';
+    };
+    return card('Air interface encryption', { hint: 'Algorithms talkgroups and MSes may use, as approved for the subscriber service (approve-aie)' },
       table([
         { title: 'Algorithm', value: (a) => a.text, className: 'mono' },
         { title: 'Status', value: (a) => (a.enabled ? h('span', { class: 'pill pill--on' }, 'enabled') : 'not approved') },
         { title: 'Required by', value: (a) => usedBy(a.value) },
+        { title: 'Supported by', value: (a) => radios(a.value) },
       ], rows, 'No algorithms.', { rowClass: disabledRow }));
   }
 

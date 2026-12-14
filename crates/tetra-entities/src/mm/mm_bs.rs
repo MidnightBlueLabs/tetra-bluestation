@@ -1110,6 +1110,7 @@ usage = ["SubscriberService"]
             enabled: true,
             has_key: false,
             profiles: vec![1],
+            aie_alg: None,
         }
     }
 

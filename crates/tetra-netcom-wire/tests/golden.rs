@@ -190,6 +190,7 @@ fn samples() -> Vec<(&'static str, NetcomMessage)> {
                         enabled: true,
                         has_key: true,
                         profiles: vec![1],
+                        aie_alg: Some(AieAlg::Tea3),
                     }],
                 }),
                 aie_algs: vec![AieAlg::Tea1, AieAlg::Tea3],

@@ -84,6 +84,8 @@ pub struct Ms {
     pub has_key: bool,
     /// Identifiers of the MS profiles whose groups the MS may attach to; at least one
     pub profiles: Vec<u32>,
+    /// Air interface encryption algorithm the MS supports, None for a clear-only MS
+    pub aie_alg: Option<AieAlg>,
 }
 
 /// All provisioning data at one version.
@@ -140,14 +142,16 @@ pub enum SubscriberProvisioningEdit {
     },
     /// Remove the MS profile `id`; refused while an MS or the unknown-MS setting refers to it
     DeleteMsProfile { id: u32 },
-    /// Add or replace the MS with ISSI `issi`, setting its 128-bit authentication key K to `key`,
-    /// or keeping the current one (if any) when `key` is None
+    /// Add or replace the MS with ISSI `issi`, supporting the air interface encryption algorithm
+    /// `aie_alg` (None: clear only), setting its 128-bit authentication key K to `key`, or keeping
+    /// the current one (if any) when `key` is None
     PutMs {
         issi: u32,
         label: Option<String>,
         tei: Option<u64>,
         enabled: bool,
         profiles: Vec<u32>,
+        aie_alg: Option<AieAlg>,
         key: Option<[u8; 16]>,
     },
     /// Remove the MS with ISSI `issi`, with its key K

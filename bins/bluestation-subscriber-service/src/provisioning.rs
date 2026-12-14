@@ -272,6 +272,16 @@ fn check_encryption(aie_algs: &[AieAlg], encryption: Option<&TgEncryption>, etee
     }
 }
 
+/// An MS may only support an enabled algorithm.
+fn check_ms_alg(aie_algs: &[AieAlg], alg: Option<AieAlg>) -> Result<(), NetErrorType> {
+    match alg {
+        Some(alg) if !aie_algs.contains(&alg) => Err(invalid(format!(
+            "air interface encryption algorithm {alg:?} is not enabled in aie_enabled_algs"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Normalized GSSI ranges
 fn groups(ranges: Vec<(u32, u32)>) -> Result<Vec<(u32, u32)>, NetErrorType> {
     SsiSet::try_from_ranges(ranges)
@@ -311,8 +321,10 @@ fn to_change(
             tei,
             enabled,
             profiles,
+            aie_alg,
             key,
         } => {
+            check_ms_alg(aie_algs, aie_alg)?;
             let change = SubscriberProvisioningChange::PutMs(Ms {
                 issi,
                 label,
@@ -320,6 +332,7 @@ fn to_change(
                 enabled,
                 has_key: key.is_some() || inner.keys.contains_key(&issi),
                 profiles,
+                aie_alg,
             });
             return Ok((change, key.map_or(KeyChange::Keep, KeyChange::Set)));
         }

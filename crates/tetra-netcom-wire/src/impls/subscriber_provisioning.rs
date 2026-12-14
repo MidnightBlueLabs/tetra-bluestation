@@ -38,6 +38,7 @@ impl std::fmt::Debug for SubscriberProvisioningEdit {
                 tei,
                 enabled,
                 profiles,
+                aie_alg,
                 key,
             } => f
                 .debug_struct("PutMs")
@@ -46,6 +47,7 @@ impl std::fmt::Debug for SubscriberProvisioningEdit {
                 .field("tei", tei)
                 .field("enabled", enabled)
                 .field("profiles", profiles)
+                .field("aie_alg", aie_alg)
                 .field("key", &key.as_ref().map(|_| Redacted))
                 .finish(),
             SubscriberProvisioningEdit::DeleteMs { issi } => f.debug_struct("DeleteMs").field("issi", issi).finish(),

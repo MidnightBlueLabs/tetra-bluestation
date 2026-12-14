@@ -251,8 +251,11 @@ impl SdrSettings {
             rx_ant: Some("RX".to_string()),
             tx_ant: Some("TX".to_string()),
 
-            rx_gain: vec![("LNA".to_string(), 42.0), ("PGA".to_string(), 16.0)],
+            // rx_gain: vec![("LNA".to_string(), 42.0), ("PGA".to_string(), 16.0)],
+            // tx_gain: vec![("DAC".to_string(), 9.0), ("MIXER".to_string(), 30.0)],
+            rx_gain: vec![("LNA".to_string(), 24.0), ("PGA".to_string(), 6.0)],
             tx_gain: vec![("DAC".to_string(), 9.0), ("MIXER".to_string(), 30.0)],
+
 
             rx_args: vec![("period".to_string(), block_size(fs).to_string())],
             tx_args: vec![("period".to_string(), block_size(fs).to_string())],
