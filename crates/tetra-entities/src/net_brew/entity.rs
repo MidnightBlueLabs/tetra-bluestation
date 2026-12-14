@@ -809,26 +809,6 @@ impl BrewEntity {
                 self.dl_jitter.remove(&uuid);
                 let _ = self.command_sender.send(BrewCommand::SendCallRelease { uuid, cause });
             }
-            CmceEvent::Dtmf { digit, .. } => {
-                let active = self
-                    .circuit_by_callid(call_id)
-                    .is_some_and(|call| call.is_individual_call() && call.is_over_brew() && !call.is_alerting() && !call.is_releasing());
-                if !self.state_is_connected() || !active {
-                    tracing::warn!("BrewEntity: dropping DTMF for disconnected or inactive call_id={call_id}");
-                    return;
-                }
-                if self
-                    .command_sender
-                    .send(BrewCommand::SendDtmf {
-                        uuid,
-                        length_bits: 8,
-                        data: vec![digit],
-                    })
-                    .is_err()
-                {
-                    tracing::warn!("BrewEntity: DTMF worker closed for call_id={call_id}");
-                }
-            }
             CmceEvent::DtmfSignalling { signal, .. } => {
                 let active = self
                     .circuit_by_callid(call_id)
@@ -1275,6 +1255,7 @@ password = "test"
     fn dtmf_maps_live_session_in_both_directions_and_drops_stale_calls() {
         use crate::cmce::components::circuit_mgr::{CircuitMgr, CircuitRequest};
         use tetra_config::bluestation_bs::CircuitState;
+        use tetra_core::dtmf::DtmfSignal;
         use tetra_saps::control::enums::communication_type::CommunicationType;
 
         let (mut brew, events, _) = startup_entity();
@@ -1307,10 +1288,19 @@ password = "test"
         assert!(matches!(queue.pop_front().unwrap().msg,
             SapMsgInner::BrewCallEvent(BrewEvent::Dtmf { call_id: id, digit: b'#' }) if id == call_id));
 
-        brew.rx_cmce_event(CmceEvent::Dtmf { call_id, digit: b'*' });
-        assert!(matches!(received.try_recv(), Ok(BrewCommand::SendDtmf { uuid: id, length_bits: 8, data }) if id == uuid && data == b"*"));
+        let signal = DtmfSignal::Start(b"*".to_vec());
+        brew.rx_cmce_event(CmceEvent::DtmfSignalling {
+            call_id,
+            signal: signal.clone(),
+        });
+        assert!(
+            matches!(received.try_recv(), Ok(BrewCommand::SendDtmfSignalling { uuid: id, signal: value }) if id == uuid && value == signal)
+        );
         circuits.begin_release(call_id, vec![]);
-        brew.rx_cmce_event(CmceEvent::Dtmf { call_id, digit: b'1' });
+        brew.rx_cmce_event(CmceEvent::DtmfSignalling {
+            call_id,
+            signal: DtmfSignal::End,
+        });
         assert!(received.try_recv().is_err());
         events
             .send(WorkerEvent::Dtmf {

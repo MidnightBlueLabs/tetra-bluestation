@@ -156,13 +156,13 @@ mod tests {
             for dtmf in [Dtmf::Start(digits.clone()), Dtmf::Legacy(digits)] {
                 assert_eq!(Dtmf::from_field(&dtmf.to_field().unwrap()), Ok(dtmf));
             }
-            let legacy = Dtmf::Legacy(vec![b'5'; MAX_LEGACY_DTMF_DIGITS]);
-            let field = legacy.to_field().unwrap();
-            assert_eq!(field.len, 1020);
-            assert_eq!(Dtmf::from_field(&field), Ok(legacy));
-            assert!(Dtmf::Legacy(vec![b'5'; MAX_LEGACY_DTMF_DIGITS + 1]).to_field().is_err());
-            assert!(Dtmf::Start(vec![b'5'; MAX_LEGACY_DTMF_DIGITS]).to_field().is_err());
         }
+        let legacy = Dtmf::Legacy(vec![b'5'; MAX_LEGACY_DTMF_DIGITS]);
+        let field = legacy.to_field().unwrap();
+        assert_eq!(field.len, 1020);
+        assert_eq!(Dtmf::from_field(&field), Ok(legacy));
+        assert!(Dtmf::Legacy(vec![b'5'; MAX_LEGACY_DTMF_DIGITS + 1]).to_field().is_err());
+        assert!(Dtmf::Start(vec![b'5'; MAX_LEGACY_DTMF_DIGITS]).to_field().is_err());
     }
 
     #[test]

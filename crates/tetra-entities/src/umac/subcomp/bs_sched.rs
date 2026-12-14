@@ -602,40 +602,17 @@ impl BsChannelScheduler {
         let index = q
             .iter()
             .position(|item| matches!(item, DlSchedElem::Stealing { sacch: channel, .. } if *channel == sacch))?;
-        let DlSchedElem::Stealing {
-            call_id,
-            releasing,
-            mut fragments,
-            ..
-        } = q.remove(index)
-        else {
+        let DlSchedElem::Stealing { fragments, .. } = &mut q[index] else {
             unreachable!()
         };
         if sacch && fragments.should_wait_for_full_slot(capacity, SCH_F_CAP) {
-            self.dltx_queues[t.t as usize - 1].insert(
-                index,
-                DlSchedElem::Stealing {
-                    call_id,
-                    releasing,
-                    sacch,
-                    fragments,
-                },
-            );
             return None;
         }
         let mut block = BitBuffer::new(capacity);
         let complete = fragments.get_next_chunk_at(&mut block, t, &self.aie, kss_offset);
         assert!(sacch || complete, "STCH must not fragment across slots");
-        if !complete {
-            self.dltx_queues[t.t as usize - 1].insert(
-                index,
-                DlSchedElem::Stealing {
-                    call_id,
-                    releasing,
-                    sacch,
-                    fragments,
-                },
-            );
+        if complete {
+            q.remove(index);
         }
 
         // Complete the remaining half-slot capacity with a Null PDU followed by

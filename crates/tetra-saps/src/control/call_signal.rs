@@ -173,13 +173,6 @@ pub enum CmceEvent {
         /// Disconnect cause (clause 14.8.18).
         cause: u8,
     },
-    /// One ASCII DTMF digit for the Brew peer.
-    Dtmf {
-        /// Established circuit.
-        call_id: u16,
-        /// One of 0-9, *, #, A-D in ASCII.
-        digit: u8,
-    },
     /// Full DTMF indication for the network adapter, which handles legacy fallback.
     DtmfSignalling {
         /// Established circuit.
@@ -200,7 +193,6 @@ impl CmceEvent {
             | CmceEvent::Alert { call_id }
             | CmceEvent::ConnectRequest { call_id }
             | CmceEvent::ConnectConfirm { call_id }
-            | CmceEvent::Dtmf { call_id, .. }
             | CmceEvent::DtmfSignalling { call_id, .. }
             | CmceEvent::Release { call_id, .. } => Some(call_id),
             CmceEvent::SetupReject { .. } => None,

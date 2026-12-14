@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tetra_core::dtmf::DtmfSignal;
+use tetra_core::dtmf::{DtmfSignal, is_dtmf_digit};
 
 use crossbeam_channel::{Receiver, Sender};
 use tetra_config::bluestation_bs::CfgBrew;
@@ -834,7 +834,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     tracing::warn!("BrewWorker: DTMF uuid={} must contain one ASCII digit", frame.identifier);
                     return;
                 };
-                if frame.length_bits != 8 || !tetra_pdus::cmce::fields::dtmf::is_dtmf_digit(*digit) {
+                if frame.length_bits != 8 || !is_dtmf_digit(*digit) {
                     tracing::warn!(
                         "BrewWorker: invalid DTMF uuid={} length_bits={}",
                         frame.identifier,
@@ -915,9 +915,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
             }
         }
     }
-}
 
-impl<T: NetworkTransport> BrewWorker<T> {
     fn send_dtmf_signalling(&mut self, uuid: Uuid, signal: DtmfSignal) {
         if !signal.is_valid() {
             tracing::warn!("BrewWorker: invalid outbound DTMF indication");
