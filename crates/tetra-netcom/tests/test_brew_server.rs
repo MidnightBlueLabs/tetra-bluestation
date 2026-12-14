@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tetra_netcom::brew_server::{self, BrewFrame, BrewServerCfg};
 use tetra_netcom::hash_password;
-use tetra_netcom::protocols::brew::protocol::{BREW_ENDPOINT_PATH, BREW_SUBPROTOCOL};
+use tetra_netcom::protocols::brew::protocol::{BREW_ENDPOINT_PATH, BREW_SUBPROTOCOL, DTMF_SIGNALLING_HEADER};
 use tetra_netcom::transports::NetworkTransport;
 use tetra_netcom::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
 use tetra_netcom::ws_server::ConnectionHandler;
@@ -28,6 +28,10 @@ impl ConnectionHandler<BrewFrame> for EchoHandler {
 }
 
 fn start_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+    start_server_with_dtmf(true)
+}
+
+fn start_server_with_dtmf(dtmf_signalling: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let identities = Arc::new(Mutex::new(Vec::new()));
     let auth = Arc::new([("1234567".to_string(), hash_password("hunter2"))].into());
@@ -39,6 +43,7 @@ fn start_server() -> (u16, Arc<Mutex<Vec<String>>>) {
                 tls: None,
                 auth,
                 idle_timeout: Duration::from_secs(30),
+                dtmf_signalling,
             },
             move |_peer| EchoHandler { identities: ids.clone() },
         )
@@ -53,12 +58,23 @@ fn start_server() -> (u16, Arc<Mutex<Vec<String>>>) {
 
 /// Same settings as the base station's `net_brew::websocket_transport_config`.
 fn brew_client(port: u16, credentials: Option<(&str, &str)>, use_digest_auth: bool) -> WebSocketTransport {
+    brew_client_with_dtmf(port, credentials, use_digest_auth, false)
+}
+
+fn brew_client_with_dtmf(port: u16, credentials: Option<(&str, &str)>, use_digest_auth: bool, dtmf_signalling: bool) -> WebSocketTransport {
     let credentials = credentials.map(|(u, p)| (u.to_string(), p.to_string().into()));
     let (digest_auth_credentials, basic_auth_credentials) = if use_digest_auth {
         (credentials, None)
     } else {
         (None, credentials)
     };
+    let mut extra_headers = vec![
+        ("X-Brew-Version".to_string(), "0".to_string()),
+        ("X-Brew-Mode".to_string(), "Basestation".to_string()),
+    ];
+    if dtmf_signalling {
+        extra_headers.push((DTMF_SIGNALLING_HEADER.to_string(), "1".to_string()));
+    }
     WebSocketTransport::new(WebSocketTransportConfig {
         host: "127.0.0.1".to_string(),
         port,
@@ -67,15 +83,44 @@ fn brew_client(port: u16, credentials: Option<(&str, &str)>, use_digest_auth: bo
         endpoint_path: BREW_ENDPOINT_PATH.to_string(),
         subprotocol: Some(BREW_SUBPROTOCOL.to_string()),
         user_agent: "integration-test".to_string(),
-        extra_headers: vec![
-            ("X-Brew-Version".to_string(), "0".to_string()),
-            ("X-Brew-Mode".to_string(), "Basestation".to_string()),
-        ],
+        extra_headers,
         heartbeat_interval: Duration::from_secs(10),
         heartbeat_timeout: Duration::from_secs(30),
         custom_root_certs: None,
         basic_auth_credentials,
     })
+}
+
+#[test]
+fn dtmf_offer_requires_client_opt_in_and_server_support() {
+    use tetra_netcom::protocols::brew::{codec, protocol::BrewMessage};
+
+    for (server_support, client_opt_in) in [(true, true), (true, false), (false, true)] {
+        let (port, _) = start_server_with_dtmf(server_support);
+        let mut client = brew_client_with_dtmf(port, Some(("1234567", "hunter2")), false, client_opt_in);
+        client.connect().unwrap();
+        let marker = vec![0xf2, 0x00, 1, 2, 3];
+        client.send(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut offered = false;
+        let mut echoed = false;
+        while !echoed {
+            for frame in client.receive() {
+                if frame == marker {
+                    echoed = true;
+                } else {
+                    let BrewMessage::Service(service) = codec::parse_brew_message(&frame).unwrap() else {
+                        panic!()
+                    };
+                    assert!(codec::is_dtmf_capability(&service).unwrap());
+                    offered = true;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(offered, server_support && client_opt_in);
+    }
 }
 
 #[test]

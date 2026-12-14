@@ -62,7 +62,14 @@ fn start_core() -> (Core, u16) {
 }
 
 /// A base station's Brew link, configured like `net_brew::websocket_transport_config`.
-fn connect(port: u16, user: &str, password: &str) -> Bs {
+fn connect(port: u16, user: &str, password: &str, transparent_dtmf: bool) -> Bs {
+    let mut extra_headers = vec![
+        ("X-Brew-Version".to_string(), "0".to_string()),
+        ("X-Brew-Mode".to_string(), "Basestation".to_string()),
+    ];
+    if transparent_dtmf {
+        extra_headers.push((DTMF_SIGNALLING_HEADER.to_string(), "1".to_string()));
+    }
     let mut t = WebSocketTransport::new(WebSocketTransportConfig {
         host: "127.0.0.1".to_string(),
         port,
@@ -71,20 +78,25 @@ fn connect(port: u16, user: &str, password: &str) -> Bs {
         endpoint_path: BREW_ENDPOINT_PATH.to_string(),
         subprotocol: Some(BREW_SUBPROTOCOL.to_string()),
         user_agent: "e2e".to_string(),
-        extra_headers: vec![
-            ("X-Brew-Version".to_string(), "0".to_string()),
-            ("X-Brew-Mode".to_string(), "Basestation".to_string()),
-        ],
+        extra_headers,
         heartbeat_interval: Duration::from_secs(10),
         heartbeat_timeout: Duration::from_secs(30),
         custom_root_certs: None,
         basic_auth_credentials: Some((user.to_string(), password.to_string().into())),
     });
     t.connect().expect("Brew connect");
-    Bs {
+    let mut bs = Bs {
         link: t,
         queue: Default::default(),
+    };
+    if transparent_dtmf {
+        let BrewMessage::Service(capability) = bs.recv() else {
+            panic!("expected core capability offer")
+        };
+        assert!(codec::is_dtmf_capability(&capability).unwrap());
+        bs.send(&codec::build_dtmf_capability());
     }
+    bs
 }
 
 /// A connected base station with a queue for messages received in one batch.
@@ -125,9 +137,15 @@ impl Bs {
 
 #[test]
 fn test_two_base_stations_through_the_core() {
+    for transparent_dtmf in [false, true] {
+        exercise_two_base_stations(transparent_dtmf);
+    }
+}
+
+fn exercise_two_base_stations(transparent_dtmf: bool) {
     let (_core, port) = start_core();
-    let mut a = connect(port, "1000001", "pw-a");
-    let mut b = connect(port, "1000002", "pw-b");
+    let mut a = connect(port, "1000001", "pw-a", transparent_dtmf);
+    let mut b = connect(port, "1000002", "pw-b", transparent_dtmf);
 
     a.send(&codec::build_subscriber_register(2001, &[]));
     a.send(&codec::build_subscriber_affiliate(2001, &[91]));
@@ -194,6 +212,43 @@ fn test_two_base_stations_through_the_core() {
     assert_eq!(offered.call_state, CALL_STATE_SETUP_REQUEST);
     a.send(&codec::build_call_alert(&offered.identifier));
     assert_eq!(b.call_control().call_state, CALL_STATE_CALL_ALERT);
+    a.send(&codec::build_connect_request(&offered.identifier, &request));
+    assert_eq!(b.call_control().call_state, CALL_STATE_CONNECT_REQUEST);
+    b.send(&codec::build_connect_confirm(&call, 0, 0));
+    assert_eq!(a.call_control().call_state, CALL_STATE_CONNECT_CONFIRM);
+
+    b.send(&codec::build_dtmf_frame(&call, 8, b"5"));
+    let digit = a.frame();
+    assert_eq!(
+        (digit.identifier, digit.frame_type, digit.length_bits, digit.data),
+        (offered.identifier, FRAME_TYPE_DTMF_DATA, 8, b"5".to_vec())
+    );
+    a.send(&codec::build_dtmf_frame(&offered.identifier, 8, b"#"));
+    let digit = b.frame();
+    assert_eq!(
+        (digit.identifier, digit.frame_type, digit.length_bits, digit.data),
+        (call, FRAME_TYPE_DTMF_DATA, 8, b"#".to_vec())
+    );
+    if transparent_dtmf {
+        for (from_a, signal) in [
+            (false, DtmfSignal::Start(b"55#".to_vec())),
+            (false, DtmfSignal::End),
+            (true, DtmfSignal::NotSupported),
+            (true, DtmfSignal::Start(b"12".to_vec())),
+            (true, DtmfSignal::End),
+            (false, DtmfSignal::NotSubscribed),
+        ] {
+            let (frame, expected_session) = if from_a {
+                a.send(&codec::build_dtmf_signalling(&offered.identifier, &signal).unwrap());
+                (b.frame(), call)
+            } else {
+                b.send(&codec::build_dtmf_signalling(&call, &signal).unwrap());
+                (a.frame(), offered.identifier)
+            };
+            assert_eq!(frame.identifier, expected_session);
+            assert_eq!(codec::parse_dtmf_signalling(&frame).unwrap(), signal);
+        }
+    }
 
     a.link.disconnect();
     let released = b.call_control();

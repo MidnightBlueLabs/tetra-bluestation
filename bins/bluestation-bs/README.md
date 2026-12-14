@@ -15,6 +15,14 @@ placeholder. **It transmits RF signals, check your license and local legal aspec
 the frequencies, MCC and MNC of the example before running it, and stay within the limits 
 of your licence and jurisdiction.
 
+## DTMF signalling
+
+Individual calls support DTMF signalling locally and over Brew; group DTMF is
+not supported. Supporting BlueStation peers preserve start/end indications and
+failure results automatically. Legacy Brew peers carry digits only, so held-key
+timing and failure results are lost. Long digit lists may take several seconds
+to deliver.
+
 ## Basic usage
 
 Start it with one TOML configuration file:

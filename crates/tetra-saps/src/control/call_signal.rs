@@ -1,6 +1,7 @@
 //! Call signalling between CMCE and the network bridge (Brew).
 //!
-//! A signal names a call and what happened to it, nothing more. Everything else lives in the
+//! A signal names a call and what happened to it. DTMF additionally carries its indication;
+//! legacy Brew peers carry ASCII digits instead. Call parameters live in the
 //! global circuit view, which both sides read: [`BrewEvent`] carries what the backend did to a
 //! call, [`CmceEvent`] what the cell did. Call parameters that exist before a circuit does are
 //! deposited in the network call request store, keyed by the Brew session uuid.
@@ -9,7 +10,7 @@
 //! can exist yet: a call the backend announces, and the rejection that may answer it.
 
 /// Brew to CMCE: what the backend did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrewEvent {
     /// A network speaker took the floor, under a fresh session. This starts a group call or
     /// changes its speaker, so there may be no circuit yet; the speaker and group are in the
@@ -73,6 +74,20 @@ pub enum BrewEvent {
         /// Disconnect cause (clause 14.8.18).
         cause: u8,
     },
+    /// One ASCII DTMF digit from a Brew peer; Brew does not carry tone duration.
+    Dtmf {
+        /// Established circuit.
+        call_id: u16,
+        /// One of 0-9, *, #, A-D in ASCII.
+        digit: u8,
+    },
+    /// Full DTMF indication from a peer supporting transparent signalling.
+    DtmfSignalling {
+        /// Established circuit.
+        call_id: u16,
+        /// Digits, delimiter or failure result.
+        signal: tetra_core::dtmf::DtmfSignal,
+    },
 }
 
 impl BrewEvent {
@@ -87,6 +102,8 @@ impl BrewEvent {
             | BrewEvent::ConnectConfirm { call_id }
             | BrewEvent::SimplexGranted { call_id }
             | BrewEvent::SimplexIdle { call_id }
+            | BrewEvent::Dtmf { call_id, .. }
+            | BrewEvent::DtmfSignalling { call_id, .. }
             | BrewEvent::Release { call_id, .. } => Some(call_id),
             BrewEvent::TxStart { .. } | BrewEvent::SetupRequest { .. } => None,
         }
@@ -102,7 +119,7 @@ impl BrewEvent {
 }
 
 /// CMCE to Brew: what the cell did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CmceEvent {
     /// A local party took the floor: open, or reuse, an upstream session to carry it.
     TxStart {
@@ -156,6 +173,13 @@ pub enum CmceEvent {
         /// Disconnect cause (clause 14.8.18).
         cause: u8,
     },
+    /// Full DTMF indication for the network adapter, which handles legacy fallback.
+    DtmfSignalling {
+        /// Established circuit.
+        call_id: u16,
+        /// Digits, delimiter or failure result.
+        signal: tetra_core::dtmf::DtmfSignal,
+    },
 }
 
 impl CmceEvent {
@@ -169,6 +193,7 @@ impl CmceEvent {
             | CmceEvent::Alert { call_id }
             | CmceEvent::ConnectRequest { call_id }
             | CmceEvent::ConnectConfirm { call_id }
+            | CmceEvent::DtmfSignalling { call_id, .. }
             | CmceEvent::Release { call_id, .. } => Some(call_id),
             CmceEvent::SetupReject { .. } => None,
         }

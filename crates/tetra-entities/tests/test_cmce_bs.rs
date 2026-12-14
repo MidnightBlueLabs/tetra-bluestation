@@ -10,20 +10,23 @@ use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
 use tetra_pdus::cmce::enums::party_type_identifier::PartyTypeIdentifier;
 use tetra_pdus::cmce::enums::transmission_grant::TransmissionGrant;
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
+use tetra_pdus::cmce::fields::dtmf::{Dtmf, DtmfField, MAX_DTMF_DIGITS};
 use tetra_pdus::cmce::pdus::d_release::DRelease;
 use tetra_pdus::cmce::pdus::d_setup::DSetup;
 use tetra_pdus::cmce::pdus::d_tx_granted::DTxGranted;
 use tetra_pdus::cmce::pdus::u_disconnect::UDisconnect;
 use tetra_pdus::cmce::pdus::u_setup::USetup;
 use tetra_pdus::cmce::pdus::u_tx_demand::UTxDemand;
+use tetra_pdus::cmce::pdus::{d_info::DInfo, u_info::UInfo};
 use tetra_pdus::llc::enums::llc_pdu_type::LlcPduType;
 use tetra_pdus::llc::pdus::{bl_data::BlData, bl_udata::BlUdata};
 use tetra_pdus::umac::pdus::mac_resource::MacResource;
 use tetra_saps::TxState;
+use tetra_saps::control::call_signal::{BrewEvent, CmceEvent};
 use tetra_saps::control::enums::circuit_mode_type::CircuitModeType;
 use tetra_saps::control::enums::communication_type::CommunicationType;
 use tetra_saps::control::subscriber::MmSubscriberEvent;
-use tetra_saps::lcmc::LcmcMleUnitdataInd;
+use tetra_saps::lcmc::{LcmcMleUnitdataInd, LcmcMleUnitdataReq};
 use tetra_saps::tma::TmaUnitdataInd;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::{Sap, SapMsg, SapMsgInner};
@@ -756,4 +759,598 @@ fn test_network_group_call_signals_end_to_end_encryption() {
         });
         assert_eq!(circuit_etee, Some(etee));
     }
+}
+
+#[test]
+fn dtmf_llc_retry_is_cancelled_before_the_traffic_slot_is_reused() {
+    use tetra_pdus::llc::pdus::bl_data::BlData;
+    use tetra_pdus::umac::pdus::mac_resource::MacResource;
+    use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
+
+    fn transmitted_info_ids(messages: Vec<SapMsg>) -> Vec<u16> {
+        messages
+            .into_iter()
+            .filter_map(|message| {
+                let SapMsgInner::TmvUnitdataReq(slot) = message.msg else {
+                    return None;
+                };
+                let mut bits = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::Stch)?.mac_block;
+                bits.seek(0);
+                MacResource::from_bitbuf(&mut bits).ok()?;
+                BlData::from_bitbuf(&mut bits).ok()?;
+                if bits.read_bits(3) != Some(2) {
+                    return None;
+                }
+                DInfo::from_bitbuf(&mut bits).ok().map(|info| info.call_identifier)
+            })
+            .collect()
+    }
+
+    let mut test = ComponentTest::new(StackMode::Bs, None);
+    test.populate_entities(
+        vec![TetraEntity::Cmce, TetraEntity::Mle, TetraEntity::Llc, TetraEntity::Umac],
+        vec![TetraEntity::Lmac, TetraEntity::Brew],
+    );
+    test.state.with_subscribers(|s| {
+        s.register(TEST_ISSI, None, None);
+        s.register(CALLED, None, None);
+    });
+    let request = || CircuitRequest {
+        caller: TEST_ISSI,
+        callee: CALLED,
+        comm_type: CommunicationType::P2p,
+        state: tetra_config::bluestation_bs::CircuitState::new_tx(),
+        is_duplex: true,
+        second_channel: true,
+        over_brew: false,
+        hook_on_off: true,
+        is_local_origin: true,
+        is_mobile_terminated: false,
+        origin_brew_uuid: None,
+        floor: None,
+        aie: None,
+        etee: false,
+    };
+    let mut circuits = CircuitMgr::new(test.state.clone(), None);
+    let old_call = circuits.allocate_circuit(request()).unwrap();
+    uplink_info(&mut test, TEST_ISSI, old_call, Dtmf::Start(b"1".to_vec()));
+    test.run_stack(Some(4));
+    assert_eq!(transmitted_info_ids(test.dump_sinks()), vec![old_call]);
+
+    // Do not ACK the D-INFO. Release finishes before LLC's retransmission timer.
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::BrewCallEvent(BrewEvent::Release {
+            call_id: old_call,
+            cause: DisconnectCause::UserRequestedDisconnection.into_raw() as u8,
+        }),
+    });
+    test.run_stack(Some(10));
+    test.dump_sinks();
+    assert!(circuits.get_circuit_by_callid(old_call).is_none());
+    let new_call = circuits.allocate_circuit(request()).unwrap();
+    assert_ne!(old_call, new_call);
+    test.run_stack(Some(80));
+    assert!(
+        transmitted_info_ids(test.dump_sinks()).is_empty(),
+        "released D-INFO retried into the replacement call"
+    );
+
+    uplink_info(&mut test, TEST_ISSI, new_call, Dtmf::Start(b"2".to_vec()));
+    test.run_stack(Some(8));
+    assert_eq!(transmitted_info_ids(test.dump_sinks()), vec![new_call]);
+}
+
+#[test]
+fn transparent_network_dtmf_preserves_held_keys_delimiters_and_failure_results() {
+    fn incoming(test: &mut ComponentTest, call_id: u16, signal: Dtmf) -> Vec<SapMsg> {
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::BrewCallEvent(BrewEvent::DtmfSignalling { call_id, signal }),
+        });
+        test.deliver_all_messages();
+        test.dump_sinks()
+    }
+    for terminated in [false, true] {
+        let (mut test, call_id) = dtmf_call(true, true, terminated);
+        let local = if terminated { CALLED } else { TEST_ISSI };
+        assert!(incoming(&mut test, call_id, Dtmf::NotSupported).is_empty());
+        let start = Dtmf::Start(b"55#".to_vec());
+        let output = downlink_dtmf(incoming(&mut test, call_id, start.clone()));
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].0.main_address.ssi, local);
+        assert_eq!(output[0].1, start);
+        assert!(incoming(&mut test, call_id, start.clone()).is_empty());
+        test.run_stack(Some(100));
+        assert!(
+            downlink_dtmf(test.dump_sinks()).is_empty(),
+            "transparent start must not acquire a synthetic end"
+        );
+        assert_eq!(downlink_dtmf(incoming(&mut test, call_id, Dtmf::End))[0].1, Dtmf::End);
+        assert!(incoming(&mut test, call_id, Dtmf::End).is_empty());
+
+        let result = uplink_info(&mut test, local, call_id, Dtmf::NotSubscribed);
+        assert!(matches!(
+            result.as_slice(),
+            [SapMsg {
+                msg: SapMsgInner::CmceCallEvent(CmceEvent::DtmfSignalling {
+                    signal: Dtmf::NotSubscribed,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        uplink_info(&mut test, local, call_id, Dtmf::Start(b"1".to_vec()));
+        let result = downlink_dtmf(incoming(&mut test, call_id, Dtmf::NotSupported));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0.main_address.ssi, local);
+        assert_eq!(result[0].1, Dtmf::NotSupported);
+    }
+}
+
+const CALLED: u32 = TEST_ISSI + 1;
+
+fn dtmf_call(duplex: bool, over_brew: bool, terminated: bool) -> (ComponentTest, u16) {
+    let test = new_cmce_test();
+    test.state.with_subscribers(|s| {
+        s.register(TEST_ISSI, None, None);
+        s.register(CALLED, None, None);
+    });
+    let mut circuits = CircuitMgr::new(test.state.clone(), None);
+    let call_id = circuits
+        .allocate_circuit(CircuitRequest {
+            caller: TEST_ISSI,
+            callee: CALLED,
+            comm_type: CommunicationType::P2p,
+            state: tetra_config::bluestation_bs::CircuitState::new_tx(),
+            is_duplex: duplex,
+            second_channel: duplex && !over_brew,
+            over_brew,
+            hook_on_off: true,
+            is_local_origin: !terminated,
+            is_mobile_terminated: terminated,
+            origin_brew_uuid: over_brew.then(uuid::Uuid::new_v4),
+            floor: None,
+            aie: None,
+            etee: false,
+        })
+        .unwrap();
+    (test, call_id)
+}
+
+fn uplink_info(test: &mut ComponentTest, sender: u32, call_id: u16, dtmf: Dtmf) -> Vec<SapMsg> {
+    let mut sdu = BitBuffer::new_autoexpand(128);
+    UInfo {
+        call_identifier: call_id,
+        poll_response: false,
+        modify: None,
+        dtmf: Some(dtmf.to_field().unwrap()),
+        facility: None,
+        proprietary: None,
+    }
+    .to_bitbuf(&mut sdu)
+    .unwrap();
+    uplink_cmce(test, sender, sdu)
+}
+
+fn uplink_cmce(test: &mut ComponentTest, sender: u32, mut sdu: BitBuffer) -> Vec<SapMsg> {
+    sdu.seek(0);
+    test.submit_message(SapMsg {
+        sap: Sap::LcmcSap,
+        src: TetraEntity::Mle,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::LcmcMleUnitdataInd(LcmcMleUnitdataInd {
+            aie_encryption: false,
+            sdu,
+            handle: 1,
+            endpoint_id: 1,
+            link_id: 0,
+            received_tetra_address: TetraAddress::new(sender, SsiType::Issi),
+            chan_change_resp_req: false,
+            chan_change_handle: None,
+        }),
+    });
+    test.deliver_all_messages();
+    test.dump_sinks()
+}
+
+fn downlink_dtmf(messages: Vec<SapMsg>) -> Vec<(LcmcMleUnitdataReq, Dtmf)> {
+    messages
+        .into_iter()
+        .filter_map(|msg| {
+            let SapMsgInner::LcmcMleUnitdataReq(mut req) = msg.msg else {
+                return None;
+            };
+            req.sdu.seek(0);
+            let pdu = DInfo::from_bitbuf(&mut req.sdu).ok()?;
+            Some((req, Dtmf::from_field(&pdu.dtmf.unwrap()).unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn dtmf_local_relay_preserves_digits_delimiters_results_and_target_slot() {
+    for duplex in [false, true] {
+        let (mut test, call_id) = dtmf_call(duplex, false, false);
+        let slots = test.state.with_circuits(|c| {
+            let call = c.get_circuit_by_callid(call_id).unwrap();
+            (call.ul_ts(), call.callee_ts())
+        });
+        for (sender, recipient, ts) in [(TEST_ISSI, CALLED, slots.1), (CALLED, TEST_ISSI, slots.0)] {
+            let start = Dtmf::Start(b"0123456789*#ABCD".to_vec());
+            for signal in [start.clone(), Dtmf::End, start.clone(), Dtmf::End] {
+                let output = downlink_dtmf(uplink_info(&mut test, sender, call_id, signal.clone()));
+                assert_eq!(output.len(), 1);
+                assert_eq!(output[0].1, signal);
+                assert_eq!(output[0].0.main_address.ssi, recipient);
+                assert!(output[0].0.stealing_permission);
+                assert!(output[0].0.chan_alloc.as_ref().unwrap().timeslots[usize::from(ts - 1)]);
+            }
+        }
+        for result in [Dtmf::NotSupported, Dtmf::NotSubscribed] {
+            let output = downlink_dtmf(uplink_info(&mut test, CALLED, call_id, result.clone()));
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].1, result);
+            assert_eq!(output[0].0.main_address.ssi, TEST_ISSI);
+        }
+        let long = Dtmf::Start(vec![b'#'; MAX_DTMF_DIGITS]);
+        let output = downlink_dtmf(uplink_info(&mut test, TEST_ISSI, call_id, long.clone()));
+        assert_eq!(output[0].1, long);
+    }
+}
+
+#[test]
+fn dtmf_filters_duplicates_without_eating_different_or_repeated_key_presses() {
+    let (mut test, call_id) = dtmf_call(false, false, false);
+    for (signal, expected) in [
+        (Dtmf::NotSupported, 0),
+        (Dtmf::End, 0),
+        (Dtmf::Start(b"1".to_vec()), 1),
+        (Dtmf::Start(b"1".to_vec()), 0),
+        (Dtmf::Start(b"2".to_vec()), 1),
+        (Dtmf::End, 1),
+        (Dtmf::End, 0),
+        (Dtmf::Start(b"1".to_vec()), 1),
+        (Dtmf::End, 1),
+        (Dtmf::Legacy(b"11#".to_vec()), 1),
+        (Dtmf::Legacy(b"11#".to_vec()), 1),
+    ] {
+        assert_eq!(
+            downlink_dtmf(uplink_info(&mut test, TEST_ISSI, call_id, signal.clone())).len(),
+            expected,
+            "{signal:?}"
+        );
+    }
+}
+
+#[test]
+fn dtmf_rejects_non_participants_setup_calls_and_released_calls() {
+    for over_brew in [false, true] {
+        let (mut test, call_id) = dtmf_call(true, over_brew, false);
+        let start = Dtmf::Start(b"1".to_vec());
+        assert!(uplink_info(&mut test, TEST_ISSI + 2, call_id, start.clone()).is_empty());
+        if over_brew {
+            assert!(uplink_info(&mut test, CALLED, call_id, start.clone()).is_empty());
+        }
+        test.state.with_circuits(|c| {
+            c.update_circuit_with(call_id, |call| {
+                call.state = tetra_config::bluestation_bs::CircuitState::Alerting { age: 0 };
+            })
+        });
+        assert!(uplink_info(&mut test, TEST_ISSI, call_id, start.clone()).is_empty());
+        test.state.with_circuits(|c| {
+            c.update_circuit_with(call_id, |call| {
+                call.state = tetra_config::bluestation_bs::CircuitState::Releasing { age: 0 };
+            })
+        });
+        assert!(downlink_dtmf(uplink_info(&mut test, TEST_ISSI, call_id, start)).is_empty());
+    }
+}
+
+#[test]
+fn dtmf_network_uplink_preserves_indications_in_both_call_directions() {
+    for terminated in [false, true] {
+        let (mut test, call_id) = dtmf_call(true, true, terminated);
+        let sender = if terminated { CALLED } else { TEST_ISSI };
+        for (signal, expected) in [
+            (Dtmf::Start(b"11*#ABCD".to_vec()), Some(Dtmf::Start(b"11*#ABCD".to_vec()))),
+            (Dtmf::Start(b"11*#ABCD".to_vec()), None),
+            (Dtmf::End, Some(Dtmf::End)),
+            (Dtmf::Legacy(b"09".to_vec()), Some(Dtmf::Legacy(b"09".to_vec()))),
+        ] {
+            let messages = uplink_info(&mut test, sender, call_id, signal);
+            let signals: Vec<_> = messages
+                .into_iter()
+                .map(|msg| {
+                    let SapMsgInner::CmceCallEvent(CmceEvent::DtmfSignalling { call_id: id, signal }) = msg.msg else {
+                        panic!("unexpected message {:?}", msg.msg)
+                    };
+                    assert_eq!(id, call_id);
+                    signal
+                })
+                .collect();
+            assert_eq!(signals, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn dtmf_brew_downlink_reconstructs_separate_tones_and_cleans_up_on_release() {
+    for terminated in [false, true] {
+        let (mut test, call_id) = dtmf_call(true, true, terminated);
+        let recipient = if terminated { CALLED } else { TEST_ISSI };
+        for digit in b"11#" {
+            test.submit_message(SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Brew,
+                dest: TetraEntity::Cmce,
+                msg: SapMsgInner::BrewCallEvent(BrewEvent::Dtmf { call_id, digit: *digit }),
+            });
+        }
+        test.deliver_all_messages();
+        let mut signals = Vec::new();
+        for _ in 0..100 {
+            test.run_stack(Some(1));
+            for (req, dtmf) in downlink_dtmf(test.dump_sinks()) {
+                assert_eq!(req.main_address.ssi, recipient);
+                let receipt = req.tx_reporter.unwrap();
+                receipt.mark_transmitted();
+                receipt.mark_acknowledged();
+                signals.push(dtmf);
+            }
+        }
+        assert_eq!(
+            signals,
+            vec![
+                Dtmf::Start(b"1".to_vec()),
+                Dtmf::End,
+                Dtmf::Start(b"1".to_vec()),
+                Dtmf::End,
+                Dtmf::Start(b"#".to_vec()),
+                Dtmf::End,
+            ]
+        );
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::BrewCallEvent(BrewEvent::Dtmf { call_id, digit: b'2' }),
+        });
+        test.deliver_all_messages();
+        test.run_stack(Some(1));
+        assert_eq!(downlink_dtmf(test.dump_sinks()).len(), 1);
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::BrewCallEvent(BrewEvent::Release {
+                call_id,
+                cause: DisconnectCause::UserRequestedDisconnection.into_raw() as u8,
+            }),
+        });
+        test.run_stack(Some(40));
+        assert!(downlink_dtmf(test.dump_sinks()).is_empty());
+    }
+}
+
+#[test]
+fn info_wire_vectors_match_etsi_optional_field_layouts() {
+    let uplink = concat!(
+        "00101",
+        "00000100100011",
+        "0",
+        "1", // U-INFO, call 291, poll, O.
+        "0",
+        "1",
+        "0001",
+        "00000000111",
+        "0000001",
+        "0" // Modify absent, DTMF start '1', M.
+    );
+    let mut bits = BitBuffer::from_bitstr(uplink);
+    let pdu = UInfo::from_bitbuf(&mut bits).unwrap();
+    assert_eq!(pdu.call_identifier, 291);
+    assert_eq!(Dtmf::from_field(pdu.dtmf.as_ref().unwrap()).unwrap(), Dtmf::Start(b"1".to_vec()));
+    let mut encoded = BitBuffer::new_autoexpand(80);
+    pdu.to_bitbuf(&mut encoded).unwrap();
+    assert_eq!(encoded.to_bitstr(), uplink);
+
+    let downlink = concat!(
+        "00101",
+        "00000100100011",
+        "00",
+        "1", // D-INFO, call 291, reset, poll, O.
+        "0000000000",
+        "1",
+        "0001",
+        "00000000011",
+        "001",
+        "0" // Ten absent Type-2 IEs, DTMF end.
+    );
+    let mut bits = BitBuffer::from_bitstr(downlink);
+    let pdu = DInfo::from_bitbuf(&mut bits).unwrap();
+    assert_eq!(pdu.call_identifier, 291);
+    assert_eq!(Dtmf::from_field(pdu.dtmf.as_ref().unwrap()).unwrap(), Dtmf::End);
+    let mut encoded = BitBuffer::new_autoexpand(80);
+    pdu.to_bitbuf(&mut encoded).unwrap();
+    assert_eq!(encoded.to_bitstr(), downlink);
+}
+
+#[test]
+fn alert_wire_layout_and_called_party_admission() {
+    use tetra_pdus::cmce::pdus::{d_alert::DAlert, u_alert::UAlert, u_connect::UConnect};
+
+    for (wire, optional_service) in [
+        (concat!("00000", "00000100100011", "1", "1", "0"), false),
+        (concat!("00000", "00000100100011", "1", "1", "1", "1", "00000000", "0"), true),
+    ] {
+        let pdu = UAlert::from_bitbuf(&mut BitBuffer::from_bitstr(wire)).unwrap();
+        assert_eq!(pdu.call_identifier, 291);
+        assert!(pdu.reserved);
+        assert_eq!(pdu.basic_service_information.is_some(), optional_service);
+        let mut encoded = BitBuffer::new_autoexpand(40);
+        pdu.to_bitbuf(&mut encoded).unwrap();
+        assert_eq!(encoded.to_bitstr(), wire);
+    }
+
+    let (mut test, call_id) = dtmf_call(true, false, false);
+    test.state.with_circuits(|c| {
+        c.update_circuit_with(call_id, |call| {
+            call.state = tetra_config::bluestation_bs::CircuitState::Alerting { age: 0 };
+        })
+    });
+    for sender in [TEST_ISSI, TEST_ISSI + 2] {
+        let mut alert = BitBuffer::new_autoexpand(40);
+        UAlert {
+            call_identifier: call_id,
+            reserved: true,
+            simplex_duplex_selection: false,
+            basic_service_information: None,
+            facility: None,
+            proprietary: None,
+        }
+        .to_bitbuf(&mut alert)
+        .unwrap();
+        assert!(uplink_cmce(&mut test, sender, alert).is_empty());
+        let mut connect = BitBuffer::new_autoexpand(40);
+        UConnect {
+            call_identifier: call_id,
+            hook_method_selection: true,
+            simplex_duplex_selection: false,
+            basic_service_information: None,
+            facility: None,
+            proprietary: None,
+        }
+        .to_bitbuf(&mut connect)
+        .unwrap();
+        assert!(uplink_cmce(&mut test, sender, connect).is_empty());
+    }
+    test.state.with_circuits(|c| {
+        let call = c.get_circuit_by_callid(call_id).unwrap();
+        assert!(call.is_alerting() && call.is_duplex && !call.has_alerted);
+    });
+    let mut alert = BitBuffer::new_autoexpand(40);
+    UAlert {
+        call_identifier: call_id,
+        reserved: true,
+        simplex_duplex_selection: true,
+        basic_service_information: None,
+        facility: None,
+        proprietary: None,
+    }
+    .to_bitbuf(&mut alert)
+    .unwrap();
+    assert!(!uplink_cmce(&mut test, CALLED, alert).is_empty());
+    let mut connect = BitBuffer::new_autoexpand(40);
+    UConnect {
+        call_identifier: call_id,
+        hook_method_selection: true,
+        simplex_duplex_selection: true,
+        basic_service_information: None,
+        facility: None,
+        proprietary: None,
+    }
+    .to_bitbuf(&mut connect)
+    .unwrap();
+    assert!(!uplink_cmce(&mut test, CALLED, connect).is_empty());
+    test.state.with_circuits(|c| {
+        let call = c.get_circuit_by_callid(call_id).unwrap();
+        assert!(call.is_tx() && call.is_duplex);
+    });
+
+    let (mut test, call_id) = dtmf_call(true, true, false);
+    test.state.with_circuits(|c| {
+        c.update_circuit_with(call_id, |call| {
+            call.state = tetra_config::bluestation_bs::CircuitState::Alerting { age: 0 };
+        })
+    });
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::BrewCallEvent(BrewEvent::Alert { call_id }),
+    });
+    test.deliver_all_messages();
+    let messages = test.dump_sinks();
+    let alert = messages
+        .into_iter()
+        .find_map(|msg| {
+            let SapMsgInner::LcmcMleUnitdataReq(mut req) = msg.msg else {
+                return None;
+            };
+            req.sdu.seek(0);
+            DAlert::from_bitbuf(&mut req.sdu).ok()
+        })
+        .unwrap();
+    assert!(alert.reserved, "D-ALERT reserved bit shall be one, ETSI table 14.4");
+}
+
+#[test]
+fn dtmf_group_calls_report_unsupported_without_error_response_loops() {
+    let (mut test, call_id) = dtmf_call(false, false, false);
+    test.state.with_circuits(|c| {
+        c.update_circuit_with(call_id, |call| {
+            call.comm_type = CommunicationType::P2mp;
+            call.callee = TEST_GSSI;
+        })
+    });
+    let output = downlink_dtmf(uplink_info(&mut test, TEST_ISSI, call_id, Dtmf::Start(b"1".to_vec())));
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].0.main_address.ssi, TEST_ISSI);
+    assert_eq!(output[0].1, Dtmf::NotSupported);
+    for signal in [Dtmf::End, Dtmf::NotSupported, Dtmf::NotSubscribed] {
+        assert!(uplink_info(&mut test, TEST_ISSI, call_id, signal).is_empty());
+    }
+}
+
+#[test]
+fn dtmf_malformed_payload_does_not_change_the_call_or_duplicate_filter() {
+    use tetra_core::typed_pdu_fields::Type3FieldGeneric;
+
+    let (mut test, call_id) = dtmf_call(true, false, false);
+    for field in [
+        Type3FieldGeneric {
+            field_id: 1,
+            len: 3,
+            data: 4,
+            raw: vec![0x80],
+        },
+        Type3FieldGeneric {
+            field_id: 1,
+            len: 7,
+            data: 0b0010001,
+            raw: vec![0x22],
+        },
+        Type3FieldGeneric {
+            field_id: 1,
+            len: 1023,
+            data: 0,
+            raw: vec![0; 128],
+        },
+    ] {
+        let mut sdu = BitBuffer::new_autoexpand(1100);
+        UInfo {
+            call_identifier: call_id,
+            poll_response: false,
+            modify: None,
+            dtmf: Some(field),
+            facility: None,
+            proprietary: None,
+        }
+        .to_bitbuf(&mut sdu)
+        .unwrap();
+        assert!(uplink_cmce(&mut test, TEST_ISSI, sdu).is_empty());
+    }
+    test.state.with_circuits(|c| {
+        let call = c.get_circuit_by_callid(call_id).unwrap();
+        assert!(call.is_tx() && call.is_duplex);
+    });
+    assert_eq!(
+        downlink_dtmf(uplink_info(&mut test, TEST_ISSI, call_id, Dtmf::Start(b"1".to_vec()))).len(),
+        1
+    );
 }

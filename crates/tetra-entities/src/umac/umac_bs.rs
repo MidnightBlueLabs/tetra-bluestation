@@ -36,6 +36,7 @@ use crate::umac::subcomp::aie::{UmacAieHelper, ul_kss_offset};
 use crate::umac::subcomp::bs_sched::{BsChannelScheduler, PrecomputedUmacPdus, SCH_HD_CAP, TCH_S_CAP};
 use crate::umac::subcomp::fillbits;
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
+use tetra_pdus::umac::enums::reservation_requirement::ReservationRequirement;
 
 use super::subcomp::bs_defrag::UmacBsDefrag;
 
@@ -254,8 +255,10 @@ impl UmacBs {
             cell_change_flag: false,
             carrier_num,
             ext: None,
-            mon_pattern: 0,
-            frame18_mon_pattern: Some(0),
+            // All three patterns cover short STCH replies and every frame18,
+            // including signalling to a party currently transmitting traffic.
+            mon_pattern: 3,
+            frame18_mon_pattern: None,
         }
     }
 
@@ -674,11 +677,6 @@ impl UmacBs {
             };
         }
 
-        // Acknowledge the access, unless it is on a timeslot in an active over. During
-        // traffic the uplink is reserved (ETSI 23.5.1.3), so the talker is not on random
-        // access and acking it would steal an extra MAC-RESOURCE onto the traffic channel.
-        // Hangtime and control-channel access (floor requests) are still acked.
-
         // A fresh MAC-ACCESS landed on a slot we still had reserved for someone else's
         // continuation. ETSI 23.4.3.1.2 treats this as a supersession, not a timeout, so
         // release the stale reservation and continue processing this as a new access.
@@ -686,10 +684,9 @@ impl UmacBs {
             self.channel_scheduler.ul_release_slot(msg_dltime, prim.block_num);
         }
 
-        let in_active_over = self.channel_scheduler.circuit_is_active(msg_dltime.t) && !self.channel_scheduler.is_hangtime(msg_dltime.t);
-        if !in_active_over {
-            self.channel_scheduler.dl_enqueue_random_access_ack(msg_dltime.t, addr);
-        }
+        // MAC-ACCESS is random access, including frame 18 on an active traffic
+        // channel. Even an access carrying only BL-ACK requires MAC acknowledgement.
+        self.channel_scheduler.dl_enqueue_random_access_ack(msg_dltime.t, addr);
 
         // Handle reservation if present
         if let Some(res_req) = &pdu.reservation_req {
@@ -1142,6 +1139,9 @@ impl UmacBs {
 
         // Extract sdu
         let SapMsgInner::TmaUnitdataReq(prim) = message.msg else { panic!() };
+        if prim.tx_reporter.as_ref().is_some_and(|receipt| receipt.is_cancelled()) {
+            return;
+        }
         let sdu = prim.pdu;
         let mut chan_alloc = prim.chan_alloc;
 
@@ -1174,21 +1174,18 @@ impl UmacBs {
                 slot_granting_element: None,
                 chan_alloc_element: None,
             };
-            let hdr_len = mac_pdu.compute_header_len();
             let sdu_len = sdu.get_len();
-            // TODO: stealing the second half slot (length_ind 0b111110 / 0b111111, clause 23.8.4.2.1)
-            let fits_in_half_slot = hdr_len + sdu_len <= SCH_HD_CAP;
 
             match traffic_ts {
-                Some(ts) if fits_in_half_slot => {
+                Some(ts) => {
                     // Per ETSI 21.4.3.1: "The random access flag shall be used for the BS to
                     // acknowledge a successful random access so as to prevent the MS sending
                     // further random access requests."
-                    // Set the flag if this address has a pending RA (dropped by
-                    // dl_drop_all_except_stolen when leaving hangtime), or if the address
-                    // is ISSI (direct CC-level response to a MAC-ACCESS).
-                    let has_pending_ra = self.channel_scheduler.take_pending_ra_ack(ts, prim.main_address.ssi);
-                    mac_pdu.random_access_flag = has_pending_ra || prim.main_address.ssi_type == SsiType::Issi;
+                    // Set it only for an outstanding request, not unsolicited D-INFO or other
+                    // individually addressed call signalling.
+                    let fits_stch = mac_pdu.compute_header_len() + sdu_len <= SCH_HD_CAP;
+                    let has_pending_ra = fits_stch && self.channel_scheduler.take_pending_ra_ack(ts, prim.main_address.ssi);
+                    mac_pdu.random_access_flag = has_pending_ra;
 
                     // Both BL-DATA and BL-UDATA are valid D-LLC-PDU types per the spec, so the
                     // LLC PDU is carried as is.
@@ -1202,13 +1199,6 @@ impl UmacBs {
                     self.channel_scheduler.dl_enqueue_stealing(ts, mac_pdu, sdu, prim.tx_reporter);
 
                     return;
-                }
-                Some(ts) => {
-                    tracing::warn!(
-                        "rx_ul_tma_unitdata_req: {} bit MAC-RESOURCE does not fit STCH half slot on ts {}, falling back to MCCH",
-                        hdr_len + sdu_len,
-                        ts
-                    );
                 }
                 None => {
                     tracing::warn!("rx_ul_tma_unitdata_req: stealing requested but no active DL circuit, falling back to MCCH");
@@ -1452,7 +1442,35 @@ impl TetraEntityTrait for UmacBs {
         self.refresh_system_wide_services();
 
         // Fragments are timestamped with the uplink-equivalent time (dltime - 2)
-        self.defrag.age_buffers(ts.add_timeslots(-2));
+        let scheduler = &self.channel_scheduler;
+        self.defrag.age_buffers_on_channels(ts.add_timeslots(-2), |slot| {
+            scheduler.circuit_is_active(slot) && !scheduler.is_hangtime(slot)
+        });
+        if ts.f == 1 && ts.t == 1 {
+            // MAC-FRAG has no capacity request. Continue a partial SACCH message
+            // one frame18 at a time, and retry after unavailable/CLCH opportunities.
+            for slot in 2..=4u8 {
+                if !self.channel_scheduler.circuit_is_active(slot) {
+                    continue;
+                }
+                let waiting: Vec<_> = self.defrag.buffers[usize::from(slot - 1)]
+                    .iter()
+                    .filter_map(|(&ssi, buffer)| {
+                        (buffer.state == crate::umac::subcomp::defrag::DefragBufferState::Active
+                            && !self.channel_scheduler.ul_has_pending_grant(slot, ssi))
+                        .then_some(buffer.addr)
+                    })
+                    .collect();
+                for address in waiting {
+                    if let Some(grant) = self
+                        .channel_scheduler
+                        .ul_process_cap_req(slot, address, &ReservationRequirement::Req1Slot)
+                    {
+                        self.channel_scheduler.dl_enqueue_grant(slot, address, grant);
+                    }
+                }
+            }
+        }
 
         if self.channel_scheduler.cur_dltime != ts && self.channel_scheduler.cur_dltime == (TdmaTime { t: 0, f: 0, m: 0, h: 0 }) {
             // Upon start of the system, we need to set the dl time for the channel scheduler

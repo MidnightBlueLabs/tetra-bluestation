@@ -2,6 +2,7 @@
 //! byte and a type byte; integer fields are little-endian. [`codec`](super::codec) parses
 //! and builds the messages.
 
+pub use tetra_core::dtmf::DtmfSignal;
 use uuid::Uuid;
 
 /// WebSocket subprotocol negotiated on Brew connections
@@ -51,6 +52,13 @@ pub const FRAME_TYPE_SDS_TRANSFER: u8 = 1;
 pub const FRAME_TYPE_SDS_REPORT: u8 = 2;
 pub const FRAME_TYPE_DTMF_DATA: u8 = 3;
 pub const FRAME_TYPE_PACKET_DATA: u8 = 4;
+
+/// Private BlueStation extension, enabled only after a capability exchange.
+pub const FRAME_TYPE_DTMF_SIGNALLING: u8 = 0x80;
+/// Namespaced JSON capability offer/acknowledgement for the extension above.
+pub const SERVICE_TYPE_DTMF_SIGNALLING: u8 = 0x80;
+/// Explicit opt-in before a server offers the private extension.
+pub const DTMF_SIGNALLING_HEADER: &str = "X-BlueStation-Dtmf";
 
 // ─── Error types (0xf3) ──────────────────────────────────────────
 

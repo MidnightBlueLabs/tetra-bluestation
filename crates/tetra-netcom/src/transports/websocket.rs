@@ -59,7 +59,7 @@ pub struct WebSocketTransportConfig {
     pub subprotocol: Option<String>,
     /// User-Agent header value
     pub user_agent: String,
-    /// Extra HTTP headers sent on the auth-discovery GET requests
+    /// Extra HTTP headers sent on auth-discovery GETs and the WebSocket upgrade
     /// (e.g. Brew's `X-Brew-Version` / `X-Brew-Mode`).
     pub extra_headers: Vec<(String, String)>,
     /// Interval between heartbeat pings
@@ -529,6 +529,9 @@ impl NetworkTransport for WebSocketTransport {
 
         if let Some(ref proto) = self.config.subprotocol {
             builder = builder.header("Sec-WebSocket-Protocol", proto.as_str());
+        }
+        for (name, value) in &self.config.extra_headers {
+            builder = builder.header(name.as_str(), value.as_str());
         }
 
         if let Some((ref user, ref pass)) = self.config.basic_auth_credentials {
