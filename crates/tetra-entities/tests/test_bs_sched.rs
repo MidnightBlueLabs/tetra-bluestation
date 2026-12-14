@@ -715,6 +715,101 @@ fn test_dl_indicates_reserved_subslots() {
 }
 
 #[test]
+fn frame18_access_admits_assigned_calls_without_changing_common_slots() {
+    for comm_type in [CommunicationType::P2p, CommunicationType::P2mp] {
+        for hangtime in [false, true] {
+            let (mut sched, state) = get_testing_slotter();
+            open_test_circuit(&state, 2, 4);
+            state.with_circuits(|circuits| {
+                circuits.update_circuit_with(1, |call| {
+                    call.comm_type = comm_type;
+                    if hangtime {
+                        call.state = CircuitState::TxCeased { age: 0 };
+                    }
+                });
+            });
+
+            for timeslot in 1..=4 {
+                let time = TdmaTime {
+                    h: 0,
+                    m: 2,
+                    f: 18,
+                    t: timeslot,
+                };
+                let mut bits = finalize_slot(&mut sched, time).bbk.unwrap().mac_block;
+                let access = AccessAssignFr18::from_bitbuf(&mut bits).unwrap();
+                if timeslot == 2 {
+                    assert!(
+                        matches!(access, AccessAssignFr18::UplinkCommonAndAssigned { .. }),
+                        "an assigned MS must be allowed to return signalling: {access:?}"
+                    );
+                } else {
+                    assert!(matches!(access, AccessAssignFr18::UplinkCommonOnly { .. }));
+                }
+            }
+
+            state.with_circuits(|circuits| circuits.take_circuit(1));
+            let mut bits = finalize_slot(&mut sched, TdmaTime { h: 0, m: 3, f: 18, t: 2 })
+                .bbk
+                .unwrap()
+                .mac_block;
+            assert!(matches!(
+                AccessAssignFr18::from_bitbuf(&mut bits).unwrap(),
+                AccessAssignFr18::UplinkCommonOnly { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn frame18_assigned_access_preserves_clch_and_reserved_subslots() {
+    for (multiframe, reserve_first, reserve_second) in [(1, false, false), (2, true, false), (2, false, true), (2, true, true)] {
+        let (mut sched, state) = get_testing_slotter();
+        open_test_circuit(&state, 2, 4);
+        let time = TdmaTime {
+            h: 0,
+            m: multiframe,
+            f: 18,
+            t: 2,
+        };
+        if reserve_first || reserve_second {
+            sched.ul_reserve_grant(1234, vec![time], true);
+        }
+        if reserve_second {
+            sched.ul_reserve_grant(5678, vec![time], true);
+            if !reserve_first {
+                sched.ul_release_slot(time, PhyBlockNum::Block1);
+            }
+        }
+
+        let mut bits = finalize_slot(&mut sched, time).bbk.unwrap().mac_block;
+        let AccessAssignFr18::UplinkCommonAndAssigned {
+            access_field_1,
+            access_field_2,
+        } = AccessAssignFr18::from_bitbuf(&mut bits).unwrap()
+        else {
+            panic!("frame18 must admit signalling from assigned MSs");
+        };
+        let expected_first = if reserve_first {
+            BaseFrameLength::ReservedSubslot
+        } else if time.is_mandatory_clch() {
+            BaseFrameLength::CLCHSubslot
+        } else {
+            BaseFrameLength::Subslots2
+        };
+        assert_eq!(access_field_1.base_frame_len, expected_first);
+        assert_eq!(
+            access_field_2.base_frame_len,
+            if reserve_second {
+                BaseFrameLength::ReservedSubslot
+            } else {
+                BaseFrameLength::Subslots2
+            }
+        );
+    }
+}
+
+#[test]
 fn test_dl_indicates_clch_opportunities() {
     let (mut sched, _) = get_testing_slotter();
 

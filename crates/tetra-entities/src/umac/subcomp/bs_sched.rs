@@ -1445,27 +1445,37 @@ impl BsChannelScheduler {
             // Frame 18 is the Control Frame, which cannot contain traffic
             assert!(ul_traffic_usage.is_none() && dl_traffic_usage.is_none());
 
-            let aach = AccessAssignFr18::UplinkCommonOnly {
-                access_field_1: AccessField {
-                    access_code: AccessCode::AccessCodeA,
-                    base_frame_len: if self.ul_get_slot_owner(ts, PhyBlockNum::Block1).is_some() {
-                        // Subslot is reserved in the uplink
-                        BaseFrameLength::ReservedSubslot
-                    } else if ts.is_mandatory_clch() {
-                        // CLCH opportunity (which is always in SSN1, see EN 300 392 §9.5.1 Table 9.27)
-                        BaseFrameLength::CLCHSubslot
-                    } else {
-                        DEFAULT_ACCESS_FRAME_MARKER
-                    },
+            let access_field_1 = AccessField {
+                access_code: AccessCode::AccessCodeA,
+                base_frame_len: if self.ul_get_slot_owner(ts, PhyBlockNum::Block1).is_some() {
+                    // Subslot is reserved in the uplink
+                    BaseFrameLength::ReservedSubslot
+                } else if ts.is_mandatory_clch() {
+                    // CLCH opportunity (which is always in SSN1, see EN 300 392 §9.5.1 Table 9.27)
+                    BaseFrameLength::CLCHSubslot
+                } else {
+                    DEFAULT_ACCESS_FRAME_MARKER
                 },
-                access_field_2: AccessField {
-                    access_code: AccessCode::AccessCodeA,
-                    base_frame_len: if self.ul_get_slot_owner(ts, PhyBlockNum::Block2).is_some() {
-                        BaseFrameLength::ReservedSubslot
-                    } else {
-                        DEFAULT_ACCESS_FRAME_MARKER
-                    },
+            };
+            let access_field_2 = AccessField {
+                access_code: AccessCode::AccessCodeA,
+                base_frame_len: if self.ul_get_slot_owner(ts, PhyBlockNum::Block2).is_some() {
+                    BaseFrameLength::ReservedSubslot
+                } else {
+                    DEFAULT_ACCESS_FRAME_MARKER
                 },
+            };
+            let aach = if self.circuit_is_active(ts.t) {
+                // An assigned MS treats Common-only as reserved (23.5.1.4.2).
+                AccessAssignFr18::UplinkCommonAndAssigned {
+                    access_field_1,
+                    access_field_2,
+                }
+            } else {
+                AccessAssignFr18::UplinkCommonOnly {
+                    access_field_1,
+                    access_field_2,
+                }
             };
 
             aach.to_bitbuf(&mut aach_bb);

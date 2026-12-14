@@ -167,18 +167,49 @@ fn frame_18_random_access_is_acknowledged_during_an_active_over() {
         pdus::u_info::UInfo,
     };
     use tetra_pdus::llc::pdus::{bl_ack::BlAck, bl_data::BlData};
-    use tetra_pdus::umac::pdus::{mac_access::MacAccess, mac_resource::MacResource};
+    use tetra_pdus::umac::{
+        pdus::{access_assign_fr18::AccessAssignFr18, mac_access::MacAccess, mac_resource::MacResource},
+        structs::base_frame_length::BaseFrameLength,
+    };
 
     for ack_only in [false, true] {
-        let time = TdmaTime { h: 0, m: 2, f: 18, t: 4 }; // UL frame18, slot2, not CLCH.
-        let mut test = ComponentTest::new(StackMode::Bs, Some(time));
+        let access_time = TdmaTime { h: 0, m: 2, f: 18, t: 2 };
+        let mut test = ComponentTest::new(StackMode::Bs, Some(access_time.add_timeslots(-1)));
         test.populate_entities(vec![TetraEntity::Umac, TetraEntity::Llc], vec![TetraEntity::Lmac, TetraEntity::Mle]);
         setup_call_on_ts2(&test, None);
+        let sender = if ack_only { TALKER + 1 } else { TALKER };
+        if ack_only {
+            test.state.with_circuits(|circuits| {
+                circuits.update_circuit_with(1, |call| {
+                    call.comm_type = CommunicationType::P2p;
+                    call.callee = sender;
+                });
+            });
+        }
+
+        test.run_stack(Some(1));
+        let mut access_bits = test
+            .dump_sinks()
+            .into_iter()
+            .find_map(|message| match message.msg {
+                SapMsgInner::TmvUnitdataReq(slot) if slot.ts == access_time => Some(slot.bbk.unwrap().mac_block),
+                _ => None,
+            })
+            .expect("frame18 AACH");
+        let AccessAssignFr18::UplinkCommonAndAssigned { access_field_1, .. } = AccessAssignFr18::from_bitbuf(&mut access_bits).unwrap()
+        else {
+            panic!("an assigned listener must not transmit its ACK against Common-only access rights");
+        };
+        assert_eq!(access_field_1.base_frame_len, BaseFrameLength::Subslots2);
+        let receive_time = access_time.add_timeslots(2);
+        test.run_stack(Some(receive_time.diff(test.state.get_dl_time()) as usize));
+        test.dump_sinks();
+
         let mut pdu = BitBuffer::new(92);
         MacAccess {
             fill_bits: true,
             encrypted: false,
-            addr: Some(TetraAddress::new(TALKER, SsiType::Issi)),
+            addr: Some(TetraAddress::new(sender, SsiType::Issi)),
             event_label: None,
             length_ind: None,
             frag_flag: None,
@@ -227,7 +258,7 @@ fn frame_18_random_access_is_acknowledged_during_an_active_over() {
                 let mut bits = slot.blk1.filter(|block| block.logical_channel == LogicalChannel::Stch)?.mac_block;
                 bits.seek(0);
                 let resource = MacResource::from_bitbuf(&mut bits).unwrap();
-                (resource.random_access_flag && resource.addr.is_some_and(|addr| addr.ssi == TALKER)).then_some(())
+                (resource.random_access_flag && resource.addr.is_some_and(|addr| addr.ssi == sender)).then_some(())
             })
             .count();
         assert_eq!(
