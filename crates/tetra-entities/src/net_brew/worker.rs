@@ -648,18 +648,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         data: err.data,
                     });
                 }
-                BrewMessage::Service(svc) => {
-                    match codec::is_dtmf_capability(&svc) {
-                        Ok(true) => {
-                            match self.transport.send(&codec::build_dtmf_capability()) {
-                                Ok(()) => self.dtmf_signalling = true,
-                                Err(error) => tracing::warn!("BrewWorker: DTMF capability acknowledgement failed: {error}"),
-                            }
-                        }
-                        Ok(false) => tracing::debug!("BrewWorker: unsupported service type={}", svc.service_type),
-                        Err(error) => tracing::warn!("BrewWorker: {error}"),
-                    }
-                }
+                BrewMessage::Service(svc) => match codec::is_dtmf_capability(&svc) {
+                    Ok(true) => match self.transport.send(&codec::build_dtmf_capability()) {
+                        Ok(()) => self.dtmf_signalling = true,
+                        Err(error) => tracing::warn!("BrewWorker: DTMF capability acknowledgement failed: {error}"),
+                    },
+                    Ok(false) => tracing::debug!("BrewWorker: unsupported service type={}", svc.service_type),
+                    Err(error) => tracing::warn!("BrewWorker: {error}"),
+                },
             },
             Err(e) => {
                 tracing::warn!("BrewWorker: failed to parse message ({} bytes): {}", data.len(), e);
@@ -819,7 +815,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 }
                 match codec::parse_dtmf_signalling(&frame) {
                     Ok(signal) => {
-                        if self.event_sender.send(BrewEvent::DtmfSignalling { uuid: frame.identifier, signal }).is_err() {
+                        if self
+                            .event_sender
+                            .send(BrewEvent::DtmfSignalling {
+                                uuid: frame.identifier,
+                                signal,
+                            })
+                            .is_err()
+                        {
                             tracing::warn!("BrewWorker: DTMF receiver closed");
                         }
                     }
@@ -964,8 +967,13 @@ mod tests {
         let sent = worker.transport.sent_payloads();
         assert_eq!(sent.len(), 3);
         for (frame, digit) in sent.iter().zip(b"55#") {
-            let BrewMessage::Frame(frame) = codec::parse_brew_message(frame).unwrap() else { panic!() };
-            assert_eq!((frame.frame_type, frame.length_bits, frame.data), (FRAME_TYPE_DTMF_DATA, 8, vec![*digit]));
+            let BrewMessage::Frame(frame) = codec::parse_brew_message(frame).unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                (frame.frame_type, frame.length_bits, frame.data),
+                (FRAME_TYPE_DTMF_DATA, 8, vec![*digit])
+            );
         }
         let rich = codec::build_dtmf_signalling(&uuid, &start).unwrap();
         worker.handle_incoming_binary(&rich);
@@ -973,15 +981,25 @@ mod tests {
         worker.handle_incoming_binary(&codec::build_dtmf_capability());
         assert!(worker.dtmf_signalling);
         let acknowledgement = worker.transport.sent_payloads().last().unwrap();
-        let BrewMessage::Service(acknowledgement) = codec::parse_brew_message(acknowledgement).unwrap() else { panic!() };
+        let BrewMessage::Service(acknowledgement) = codec::parse_brew_message(acknowledgement).unwrap() else {
+            panic!()
+        };
         assert!(codec::is_dtmf_capability(&acknowledgement).unwrap());
-        for signal in [start, DtmfSignal::End, DtmfSignal::NotSupported, DtmfSignal::NotSubscribed, DtmfSignal::Legacy(b"12".to_vec())] {
+        for signal in [
+            start,
+            DtmfSignal::End,
+            DtmfSignal::NotSupported,
+            DtmfSignal::NotSubscribed,
+            DtmfSignal::Legacy(b"12".to_vec()),
+        ] {
             let before = worker.transport.sent_payloads().len();
             worker.send_dtmf_signalling(uuid, signal.clone());
             assert_eq!(worker.transport.sent_payloads().len(), before + 1);
             let frame = worker.transport.sent_payloads().last().unwrap().clone();
             worker.handle_incoming_binary(&frame);
-            assert!(matches!(received.try_recv(), Ok(BrewEvent::DtmfSignalling { uuid: id, signal: value }) if id == uuid && value == signal));
+            assert!(
+                matches!(received.try_recv(), Ok(BrewEvent::DtmfSignalling { uuid: id, signal: value }) if id == uuid && value == signal)
+            );
         }
         let (mut offline, _) = test_worker();
         offline.handle_incoming_binary(&codec::build_dtmf_capability());
@@ -1018,7 +1036,10 @@ password = "test"
         );
         let (events, received) = crossbeam_channel::unbounded();
         let (_, commands) = crossbeam_channel::unbounded();
-        (BrewWorker::new(config, events, commands, MockTransport::new(), Arc::new(AtomicBool::new(false))), received)
+        (
+            BrewWorker::new(config, events, commands, MockTransport::new(), Arc::new(AtomicBool::new(false))),
+            received,
+        )
     }
 
     #[test]
