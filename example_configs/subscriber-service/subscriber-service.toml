@@ -15,7 +15,10 @@
 # Without that usage the base station never uses this service, and accepts every
 # radio and group.
 
-# Address to accept base-station connections on.
+# Address to accept base-station connections on:
+#   "127.0.0.1:9003"  loopback only: all base stations run on this device
+#   "0.0.0.0:9003"    all interfaces: reachable from any network device, for base
+#                     stations on other devices (restrict access with a firewall or VPN)
 listen = "127.0.0.1:9003"
 
 # SQLite database with the subscriber provisioning (talkgroup profiles, MS profiles,

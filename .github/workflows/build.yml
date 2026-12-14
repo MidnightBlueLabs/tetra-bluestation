@@ -88,6 +88,8 @@ jobs:
           done
           cp -r example_configs dist/
           rm -r dist/example_configs/mon
+          mkdir dist/contrib
+          cp -r contrib/systemd dist/contrib/
 
       - name: Package
         run: |

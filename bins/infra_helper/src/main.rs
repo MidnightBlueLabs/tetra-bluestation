@@ -11,8 +11,10 @@ mod bootstrap;
 mod certificates;
 mod configs;
 mod infra;
+mod logo_anim;
 mod network;
 mod radio;
+mod systemd;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -31,7 +33,7 @@ struct Args {
 enum Command {
     /// Generate the CA and choose the infrastructure services.
     Init,
-    /// Set or change the network settings shared by all base stations: MCC/MNC, frequency band,
+    /// Set or change the TETRA network settings shared by all base stations: MCC/MNC, frequency band,
     /// carrier offset, duplex spacing and reverse operation. Updates existing base station configs.
     Network,
     /// Add one node: a base station (SDR and main carrier) or a server, with its service credentials.
@@ -44,6 +46,14 @@ enum Command {
     Remove {
         /// Node ID, as listed by 'show'.
         id: String,
+    },
+    /// Change the hostname or IP address clients use to reach a server (not a base station), and issue
+    /// its certificates for it. Run generate-configs afterwards to update it and the nodes that connect to it.
+    Rename {
+        /// Node ID, as listed by 'show'.
+        id: String,
+        /// New hostname or IP address (default: asked).
+        host: Option<String>,
     },
     /// Approve air interface encryption (TEA) for all base stations, also those added later: shows
     /// the notice, asks for confirmation, and records the approval in secrets.toml. Run
@@ -64,12 +74,59 @@ enum Command {
     },
     /// List nodes without printing secrets.
     Show,
+    /// Run nodes on this host as systemd services named bluestation-<id>. Uses sudo when not run as root.
+    Systemd {
+        #[command(subcommand)]
+        action: SystemdAction,
+    },
     /// Read username and password from stdin and print a salted Argon2 credential.
     #[command(name = "generate-credential")]
     GenerateCredential {
         /// Output a `username:hash` line (control dashboard users) or an authorized clients `[[client]]` entry.
         #[arg(long, value_enum, default_value = "line")]
         format: CredentialFormat,
+    },
+}
+
+#[derive(Subcommand)]
+enum SystemdAction {
+    /// Install a node folder in the -d directory as a service, adapted from its unit template, and ask
+    /// whether to start it at boot and now. Needs only the node folder, not secrets.toml.
+    Install {
+        /// Node ID, as listed by 'show'.
+        id: String,
+        /// Directory with the unit templates (default: ./contrib/systemd, else contrib/systemd beside infra_helper).
+        #[arg(long)]
+        templates: Option<PathBuf>,
+    },
+    /// Start a node's service, or all installed ones: control, then network core and subscriber
+    /// service, then base stations.
+    Start {
+        /// Node ID (default: all installed).
+        id: Option<String>,
+    },
+    /// Restart a node's service, or all running ones in the order of start.
+    Restart {
+        /// Node ID (default: all running).
+        id: Option<String>,
+    },
+    /// Stop a node's service, or all running ones: base stations first.
+    Stop {
+        /// Node ID (default: all running).
+        id: Option<String>,
+    },
+    /// List the services installed on this host: whether they run and start at boot, user, folder
+    /// and command.
+    List,
+    /// Follow a node's service output until Ctrl-C.
+    Show {
+        /// Node ID.
+        id: String,
+    },
+    /// Stop and disable a node's service and remove its unit (asks first); the node folder is kept.
+    Uninstall {
+        /// Node ID.
+        id: String,
     },
 }
 
@@ -106,8 +163,18 @@ fn run() -> Result<()> {
         Command::Network => network::configure(&directory),
         Command::Add { kind } => infra::add(&directory, kind),
         Command::Remove { id } => infra::remove(&directory, &id),
+        Command::Rename { id, host } => infra::rename(&directory, &id, host),
         Command::ApproveAie { aie_algs } => aie::approve(&directory, aie_algs),
         Command::Show => infra::show(&directory),
+        Command::Systemd { action } => match action {
+            SystemdAction::Install { id, templates } => systemd::install(&directory, &id, templates),
+            SystemdAction::Start { id } => systemd::control(systemd::Control::Start, id.as_deref()),
+            SystemdAction::Restart { id } => systemd::control(systemd::Control::Restart, id.as_deref()),
+            SystemdAction::Stop { id } => systemd::control(systemd::Control::Stop, id.as_deref()),
+            SystemdAction::List => systemd::list(),
+            SystemdAction::Show { id } => systemd::show(&id),
+            SystemdAction::Uninstall { id } => systemd::uninstall(&id),
+        },
         Command::GenerateConfigs { example_config } => configs::generate(&directory, &example_config),
         Command::GenerateCredential { .. } => unreachable!(),
     }

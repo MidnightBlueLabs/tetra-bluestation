@@ -55,7 +55,8 @@ fn seeded(contents: impl Into<Vec<u8>>) -> GeneratedFile {
     }
 }
 
-fn service(kind: NodeType) -> (&'static str, &'static str, u16) {
+/// The example folder, main config file name and default port of a node type.
+pub(crate) fn service(kind: NodeType) -> (&'static str, &'static str, u16) {
     match kind {
         NodeType::BaseStation => ("bs", "bs.toml", 0),
         NodeType::SubscriberService => ("subscriber-service", "subscriber-service.toml", 9003),
@@ -283,6 +284,17 @@ fn check_destination(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
+/// The address a server reached at `host` listens on: loopback only, or all interfaces.
+/// IPv6 hosts get the bracketed IPv6 form, as the services bind `host:port`.
+pub(crate) fn listen_host(host: &str, all_interfaces: bool) -> &'static str {
+    match (host.parse::<std::net::Ipv6Addr>().is_ok(), all_interfaces) {
+        (false, false) => "127.0.0.1",
+        (false, true) => "0.0.0.0",
+        (true, false) => "[::1]",
+        (true, true) => "[::]",
+    }
+}
+
 pub(crate) fn generate(directory: &Path, examples: &Path) -> Result<()> {
     let (_lock, mut secrets) = Secrets::load_for_update(directory)?;
     validate(&secrets)?;
@@ -375,11 +387,7 @@ pub(crate) fn generate(directory: &Path, examples: &Path) -> Result<()> {
                 soapy.remove("device");
             }
         } else {
-            let bind = if node.host.as_deref().unwrap().parse::<std::net::Ipv6Addr>().is_ok() {
-                "::1/128"
-            } else {
-                "127.0.0.1"
-            };
+            let bind = listen_host(node.host.as_deref().unwrap(), node.listen_all_interfaces);
             doc["listen"] = value(format!("{bind}:{}", ports[id]));
             doc["cert"] = value("./server.pem");
             doc["key"] = value("./server-key.pem");
@@ -441,18 +449,20 @@ pub(crate) fn generate(directory: &Path, examples: &Path) -> Result<()> {
             files.insert("server.pem".into(), owned(node.cert.as_ref().unwrap().as_bytes()));
             files.insert("server-key.pem".into(), owned(node.key.as_ref().unwrap().as_bytes()));
         }
-        let command = match node.kind {
-            NodeType::BaseStation => "bluestation-bs bs.toml",
-            NodeType::SubscriberService => "bluestation-subscriber-service subscriber-service.toml",
-            NodeType::NetworkCore => "bluestation-network-core network-core.toml",
-            NodeType::Control => "bluestation-control-service control.toml",
-        };
+        let command = format!("{} {}", node.kind.binary(), service(node.kind).1);
         let mut run = format!(
             "Run from this node's directory (all paths are relative):\n\n{command}\n\nReview the example settings before use. Server hostnames must resolve from their clients.\n"
         );
         if node.kind == NodeType::SubscriberService {
             run.push_str(&format!(
                 "\nOn its first start the service creates its database {SUBSCRIBER_DATABASE} from [bootstrap] in subscriber-service.toml, with a random CCK. Manage radios, profiles and CCKs in the control service dashboard.\n"
+            ));
+        }
+        if node.kind != NodeType::BaseStation && node.listen_all_interfaces {
+            run.push_str(&format!(
+                "\nThis service listens on {}:{}, so it is reachable from any network device. Restrict access with a firewall or VPN where possible.\n",
+                listen_host(node.host.as_deref().unwrap(), true),
+                ports[id]
             ));
         }
         if let Some(url) = dashboard {
@@ -545,4 +555,25 @@ pub(crate) fn generate(directory: &Path, examples: &Path) -> Result<()> {
         println!("[i] Restart these nodes to apply the changes: {}", restart.join(", "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listen_host;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn listen_addresses_are_bindable_socket_addresses() {
+        for (host, all, expected) in [
+            ("ss01.localhost", false, "127.0.0.1:9003"),
+            ("192.168.1.10", true, "0.0.0.0:9003"),
+            ("::1", false, "[::1]:9003"),
+            ("fd00::10", true, "[::]:9003"),
+        ] {
+            let listen = format!("{}:9003", listen_host(host, all));
+            assert_eq!(listen, expected);
+            let addr: SocketAddr = listen.parse().unwrap();
+            assert_eq!(addr.ip().is_unspecified(), all);
+        }
+    }
 }

@@ -3,7 +3,10 @@
 #   bluestation-control-service control.toml
 
 # Address to accept netcom connections from nodes (base stations, subscriber
-# services, network cores) on.
+# services, network cores) on:
+#   "127.0.0.1:9002"  loopback only: all nodes run on this device
+#   "0.0.0.0:9002"    all interfaces: reachable from any network device, for nodes
+#                     on other devices (restrict access with a firewall or VPN)
 listen = "127.0.0.1:9002"
 
 # OPTIONAL: TLS for the netcom listener. Both must be set together, and nodes

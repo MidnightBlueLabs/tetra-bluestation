@@ -116,35 +116,41 @@ them (`infra_helper` creates them with mode `700`). Keep `secrets.toml` elsewher
 
 On a Pluto, also install its udev rule (see [Software installation](03-Software-installation.md#plutosdr)).
 
-### 2. Take the unit templates
+### 2. Install the units with `infra_helper systemd install`
 
-The repository has a template for each service in [`contrib/systemd/`](../contrib/systemd/):
-
-| Service | Template | Node folder |
-| --- | --- | --- |
-| Base station | [`bluestation-bs.service`](../contrib/systemd/bluestation-bs.service) | `bs01` |
-| Subscriber service | [`bluestation-subscriber-service.service`](../contrib/systemd/bluestation-subscriber-service.service) | `ss01` |
-| Network core | [`bluestation-network-core.service`](../contrib/systemd/bluestation-network-core.service) | `nc01` |
-| Control service | [`bluestation-control.service`](../contrib/systemd/bluestation-control.service) | `ctl01` |
-| Virtual base station | [`bluestation-bs-virtual.service`](../contrib/systemd/bluestation-bs-virtual.service) | none: hand-made config |
-
-Each template starts with comments on installing and using it. Copy the ones for the nodes on
-this host to `/etc/systemd/system/`, and adapt these lines in the `[Service]` section to the
-layout of this chapter:
-
-| Line | Set it to |
-| --- | --- |
-| `User=` and `Group=` | `bluestation` |
-| `WorkingDirectory=` | The node folder, for example `/opt/bluestation/bs01`. All paths in the config are relative to it. |
-| `ExecStart=` | The binary and config from the node's `RUN.txt`, for example `/usr/bin/bluestation-bs bs.toml`. The templates point at a source tree in `/home/user/tetra-bluestation` and a config in the home directory. |
+On each host, install a unit for every node it runs. The node folders must be in place (and
+owned by the service user, see above); the command needs only those, not `secrets.toml`:
 
 ```bash
-sudo cp contrib/systemd/bluestation-bs.service /etc/systemd/system/      # from a source checkout
-# or, without one (for example with a prebuilt release):
-sudo curl -fsSL -o /etc/systemd/system/bluestation-bs.service \
-  https://raw.githubusercontent.com/MidnightBlueLabs/tetra-bluestation/main/contrib/systemd/bluestation-bs.service
-sudo nano /etc/systemd/system/bluestation-bs.service      # adapt the three lines above
+sudo infra_helper -d /opt/bluestation systemd install nc01
+sudo infra_helper -d /opt/bluestation systemd install bs01
 ```
+
+For each node it:
+
+1. takes the unit template for the node's type from [`contrib/systemd/`](../contrib/systemd/)
+   (in a source checkout, and in the release packages next to the binaries), and adapts it:
+   `User=` the owner of the node folder, `WorkingDirectory=` the node folder and `ExecStart=`
+   the binary with the node's config. It asks for the binary and offers the one on the `PATH`
+   (for example `/usr/bin/bluestation-network-core`) or beside `infra_helper`;
+2. writes it as `/etc/systemd/system/bluestation-<id>.service`, for example
+   `bluestation-nc01.service`. If that unit exists and differs, it asks first, and stops the
+   running service before overwriting it;
+3. asks whether to start the service at boot, and whether to start it now;
+4. prints the command to follow its output, for example `infra_helper systemd show nc01`.
+
+Run it with `sudo`: the node folders are private to the service user, and the unit goes into
+`/etc`. (Run by a user who can read the folder, it calls `sudo` itself for the changes in `/etc`
+and `systemctl`.) Install the servers before the base station, or start the base station later
+with `infra_helper systemd start`, which starts them in the right order (see [Manage](#4-manage)).
+
+| Service | Template |
+| --- | --- |
+| Base station | [`bluestation-bs.service`](../contrib/systemd/bluestation-bs.service) |
+| Subscriber service | [`bluestation-subscriber-service.service`](../contrib/systemd/bluestation-subscriber-service.service) |
+| Network core | [`bluestation-network-core.service`](../contrib/systemd/bluestation-network-core.service) |
+| Control service | [`bluestation-control.service`](../contrib/systemd/bluestation-control.service) |
+| Virtual base station | [`bluestation-bs-virtual.service`](../contrib/systemd/bluestation-bs-virtual.service): not for `systemd install`, as it has a hand-made config; install it by hand as below |
 
 Notes on the templates:
 
@@ -154,28 +160,63 @@ Notes on the templates:
 - The base station template has no `Restart=` line. Add `Restart=on-failure` and
   `RestartSec=5` to its `[Service]` section if it should come back after a crash. The server
   templates already restart on failure.
-- If a server runs on the same host as the base station, add `Before=bluestation-bs.service` to
-  the `[Unit]` section of the server's unit, so it starts first.
+- If a server runs on the same host as the base station, add `Before=bluestation-bs01.service`
+  (the base station's unit) to the `[Unit]` section of the server's unit, so it starts first.
 
-### 3. Enable and start
+To customize the units, copy the templates to a folder of your own, edit them, and pass it with
+`--templates <folder>`; an update of the release overwrites the shipped ones. Edits to an
+installed unit are kept until you run `systemd install` for it again and confirm overwriting it.
 
-On each host, enable the units for the nodes it runs, for example:
+### 3. Or install a unit by hand
+
+Each template starts with comments on installing and using it. Copy it to
+`/etc/systemd/system/`, and adapt these lines in the `[Service]` section:
+
+| Line | Set it to |
+| --- | --- |
+| `User=` and `Group=` | `bluestation` |
+| `WorkingDirectory=` | The node folder, for example `/opt/bluestation/bs01`. All paths in the config are relative to it. |
+| `ExecStart=` | The binary and config from the node's `RUN.txt`, for example `/usr/bin/bluestation-bs bs.toml`. The templates point at a source tree in `/home/user/tetra-bluestation` and a config in the home directory. |
 
 ```bash
+sudo cp /opt/bluestation-bin/contrib/systemd/bluestation-bs.service /etc/systemd/system/
+sudo nano /etc/systemd/system/bluestation-bs.service      # adapt the three lines above
 sudo systemctl daemon-reload
-sudo systemctl enable --now bluestation-control bluestation-subscriber-service bluestation-network-core
 sudo systemctl enable --now bluestation-bs
 ```
 
+The examples below use the unit names of `infra_helper systemd`, such as `bluestation-bs01`; with
+units installed by hand, use their names instead.
+
 ### 4. Manage
 
+`infra_helper systemd` manages the units it installed on this host (it calls `sudo` itself):
+
 ```bash
-systemctl status bluestation-bs                   # current state
-sudo systemctl restart bluestation-bs             # restart (after config changes)
-sudo systemctl stop bluestation-bs
-sudo systemctl disable bluestation-bs             # no longer start at boot
-journalctl -u bluestation-bs --output=cat -f      # follow the log
-journalctl -u bluestation-bs --output=cat --since "10 min ago"
+infra_helper systemd list              # installed services: running, starting at boot, configuration
+infra_helper systemd start             # start all installed services
+infra_helper systemd restart           # restart all running services (after config changes)
+infra_helper systemd stop              # stop all running services
+infra_helper systemd restart bs01      # only one node: start, restart and stop take an ID
+infra_helper systemd show bs01         # follow its output, until Ctrl+C
+sudo infra_helper systemd uninstall bs01   # stop, disable and remove its unit (asks first)
+```
+
+Without an ID, `start` and `restart` go in dependency order: the control service first, one
+second later the network core and the subscriber service, and one second after those the base
+stations, so every node finds the servers it connects to. `stop` goes the other way round, base
+stations first. `show` needs `sudo`, or membership of the `systemd-journal` or `adm` group, if
+you don't see any output. The node folder stays after `uninstall`.
+
+The same with `systemctl` and `journalctl` directly, for example for units installed by hand:
+
+```bash
+systemctl status bluestation-bs01                 # current state
+sudo systemctl restart bluestation-bs01           # restart (after config changes)
+sudo systemctl stop bluestation-bs01
+sudo systemctl disable bluestation-bs01           # no longer start at boot
+journalctl -u bluestation-bs01 --output=cat -f    # follow the log
+journalctl -u bluestation-bs01 --output=cat --since "10 min ago"
 ```
 
 The base station retries links to servers that are down, so you can restart a server without
@@ -197,10 +238,11 @@ addresses or firewall rules.
 
 ## Updating and restarting
 
-- After **a config change**, restart the node. After `infra_helper generate-configs`, redistribute
-  the modified configs and restart the relevant services. 
+- After **a config change**, restart the node (`infra_helper systemd restart <id>`). After
+  `infra_helper generate-configs`, redistribute the modified configs and restart the nodes it
+  lists, or all services of a host with `infra_helper systemd restart`.
 - To **update the software**, see [Updating](03-Software-installation.md#updating): replace the
-  binaries (and `example_configs/`), then `sudo systemctl restart` the units. Look at the
+  binaries (and `example_configs/`), then restart the services with `infra_helper systemd restart`. Look at the
   `config_version` of the new examples if a service refuses to start after an update.
 - Before changing anything on a working network, **back up** `secrets.toml`.
 

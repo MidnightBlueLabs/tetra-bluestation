@@ -57,7 +57,7 @@ fn provision_extend_and_preserve_existing_secrets() {
     assert!(!infra.run(&["show"], "").status.success());
     assert!(!infra.run(&["add", "bs"], "").status.success());
     // Exercise DNS, IPv4 and IPv6 SANs, and rejection/retry of invalid host input.
-    let output = infra.ok(&["init"], "y\nbad/host\nss.example.lan\n\n\ny\n127.0.0.1\ny\n::1\n");
+    let output = infra.ok(&["init"], "y\n\nbad/host\nss.example.lan\n\n\ny\n\n127.0.0.1\ny\n\n::1\n");
     assert!(
         !output.contains("Mobile Country Code") && !output.contains("Frequency band"),
         "asked by 'network'"
@@ -219,6 +219,10 @@ fn environment_default_eof_and_write_lock() {
         .output()
         .unwrap();
     assert!(output.status.success());
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "redirected output must not contain terminal controls"
+    );
     infra.ok(&["network"], "");
     fs::write(infra.0.join(".infra-helper.lock"), "").unwrap();
     let before = infra.secrets();
@@ -229,6 +233,147 @@ fn environment_default_eof_and_write_lock() {
     infra.ok(&["add", "bs"], "");
     assert_eq!(infra.secrets()["nodes"].as_table().unwrap().len(), 4);
     assert_eq!(infra.secrets()["links"].as_array().unwrap().len(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_completes_animation_before_provisioning() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::time::{Duration, Instant};
+
+    let infra = Infra::new();
+    let mut master = -1;
+    let mut slave = -1;
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // openpty initializes both descriptors; ownership is transferred to File.
+    assert_eq!(
+        unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) },
+        0
+    );
+    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_infra_helper"))
+        .arg("-d")
+        .arg(&infra.0)
+        .arg("init")
+        .env("TERM", "xterm")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    master.write_all(b"n\nn\nn\nn\n").unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        match master.read_to_end(&mut output) {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
+            Err(error) => panic!("PTY read failed: {error}"),
+        }
+        output
+    });
+    let status = child.wait().unwrap();
+    let output = reader.join().unwrap();
+    assert!(status.success());
+    assert!(start.elapsed() >= Duration::from_millis(4900));
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.matches("\x1b[").count() >= 15, "rotation frames were not rendered");
+    let restore = output.find("\x1b[?7h\x1b[?25h").expect("terminal was not restored");
+    let provisioning = output.find("Generating your Certificate Authority").expect("init did not continue");
+    assert!(restore < provisioning);
+    assert!(output.contains("▀█▀░█▀▀"), "sublogo was not printed");
+    assert!(infra.0.join("secrets.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_init_restores_terminal_and_removes_lock() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for signal in ["-INT", "-TERM", "-HUP"] {
+        let infra = Infra::new();
+        let mut master = -1;
+        let mut slave = -1;
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // openpty initializes both descriptors; ownership is transferred to File.
+        assert_eq!(
+            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) },
+            0
+        );
+        let mut master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        let mut child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_infra_helper"))
+                .arg("-d")
+                .arg(&infra.0)
+                .arg("init")
+                .env("TERM", "xterm")
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (send, receive) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut bytes = [0; 1024];
+            let mut notified = false;
+            loop {
+                match master.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        output.extend_from_slice(&bytes[..count]);
+                        if !notified && output.windows(b"\x1b[?25l".len()).any(|part| part == b"\x1b[?25l") {
+                            send.send(()).unwrap();
+                            notified = true;
+                        }
+                    }
+                    // Linux PTYs report EIO when the slave closes.
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => panic!("PTY read failed: {error}"),
+                }
+            }
+            output
+        });
+        receive.recv_timeout(Duration::from_secs(10)).expect("animation did not start");
+        assert!(infra.0.join(".infra-helper.lock").exists());
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(child.0.wait().unwrap().code(), Some(130));
+        let output = reader.join().unwrap();
+        assert!(output.windows(b"\x1b[?7h\x1b[?25h".len()).any(|part| part == b"\x1b[?7h\x1b[?25h"));
+        assert!(!infra.0.join(".infra-helper.lock").exists());
+        assert!(!infra.0.join("secrets.toml").exists());
+    }
 }
 
 #[test]
@@ -343,7 +488,7 @@ fn subscriber_service_admission_policy_is_saved_and_written_as_bootstrap() {
         ("n\ny\n\n", None, None, Some("default_tg_profile = { label = 'Default' }")),
     ] {
         let infra = Infra::new();
-        let output = infra.init(&format!("y\nlocalhost\n{answers}n\nn\nn\n"));
+        let output = infra.init(&format!("y\n\nlocalhost\n{answers}n\nn\nn\n"));
         assert!(output.contains("Admit radios without an MS record? [y/N]"));
         assert!(output.contains("only seed the subscriber service's new database"));
         assert!(output.contains("(default talkgroup profile)? [y/N]"));
@@ -388,7 +533,7 @@ fn subscriber_service_admission_policy_is_saved_and_written_as_bootstrap() {
     let infra = Infra::new();
     infra.init("n\nn\nn\nn\n");
     infra.ok(&["add", "bs"], "");
-    infra.ok(&["add", "subscriber-service"], "localhost\ny\n91\nn\n");
+    infra.ok(&["add", "subscriber-service"], "\nlocalhost\ny\n91\nn\n");
     assert!(generate_configs(&infra, false).status.success());
     assert_eq!(
         read_config(&infra, "ss01", "subscriber-service.toml")["bootstrap"]["unknown_ms_groups"],
@@ -407,7 +552,7 @@ fn subscriber_service_admission_policy_is_saved_and_written_as_bootstrap() {
 fn approved_algorithms_reach_the_subscriber_service() {
     const CONSENT: &str = "I am licensed to use the selected TETRA encryption algorithms\n";
     let infra = Infra::new();
-    infra.init("y\nlocalhost\nn\nn\nn\nn\nn\n");
+    infra.init("y\n\nlocalhost\nn\nn\nn\nn\nn\n");
     infra.ok(&["add", "bs"], "");
     assert!(generate_configs(&infra, false).status.success());
     let algs = |infra: &Infra| read_config(infra, "ss01", "subscriber-service.toml")["aie_enabled_algs"].clone();
@@ -436,7 +581,7 @@ fn approved_algorithms_reach_the_subscriber_service() {
     fs::write(infra.0.join("secrets.toml"), toml::to_string_pretty(&secrets).unwrap()).unwrap();
     let output = infra.ok(&["remove", "ss01"], "y\n");
     assert!(output.contains("ss01"), "{output}");
-    infra.ok(&["add", "subscriber-service"], "localhost\nn\ny\ntea2\ntea3\n");
+    infra.ok(&["add", "subscriber-service"], "\nlocalhost\nn\ny\ntea2\ntea3\n");
     assert!(generate_configs(&infra, false).status.success());
     let config = read_config(&infra, "ss01", "subscriber-service.toml");
     assert_eq!(config["bootstrap"]["default_tg_profile"]["aie_alg"].as_str(), Some("Tea3"));
@@ -453,7 +598,7 @@ fn approved_algorithms_reach_the_subscriber_service() {
 fn control_web_admin_password_enables_access_without_complexity_requirements() {
     for password in ["x", " password with spaces "] {
         let infra = Infra::new();
-        let output = infra.init(&format!("n\nn\nn\ny\nlocalhost\n{password}\n"));
+        let output = infra.init(&format!("n\nn\nn\ny\n\nlocalhost\n{password}\n"));
         assert!(output.contains("Password for web user admin"));
         let secrets = infra.secrets();
         let hash = secrets["nodes"]["ctl01"]["web_admin_password_hash"].as_str().unwrap();
@@ -530,7 +675,7 @@ fn assert_web_certificate_exported(infra: &Infra) {
 #[test]
 fn expiring_web_certificate_is_renewed_on_generation() {
     let infra = Infra::new();
-    infra.init("n\nn\nn\ny\nlocalhost\npassword\n");
+    infra.init("n\nn\nn\ny\n\nlocalhost\npassword\n");
     let secrets = infra.secrets();
     let work = infra.0.join("work");
     fs::create_dir(&work).unwrap();
@@ -597,7 +742,7 @@ fn expiring_web_certificate_is_renewed_on_generation() {
 #[test]
 fn empty_admin_password_disables_web_even_when_enabled_in_template() {
     let infra = Infra::new();
-    infra.init("n\nn\nn\ny\nlocalhost\n\n");
+    infra.init("n\nn\nn\ny\n\nlocalhost\n\n");
     assert!(infra.secrets()["nodes"]["ctl01"].get("web_admin_password_hash").is_none());
     assert!(infra.secrets()["nodes"]["ctl01"].get("web_certificate").is_none());
 
@@ -617,7 +762,15 @@ fn empty_admin_password_disables_web_even_when_enabled_in_template() {
 #[test]
 fn generated_deployment_has_matching_credentials_certificates_and_network_settings() {
     let infra = Infra::new();
-    infra.ok(&["init"], "y\nlocalhost\n\n\ny\nlocalhost\ny\nlocalhost\n");
+    // Base stations also run elsewhere than the network core only.
+    let output = infra.ok(&["init"], "y\n\nlocalhost\n\n\ny\nn\nlocalhost\ny\n\nlocalhost\n");
+    assert!(
+        output.contains("Will all base stations run on the same device as nc01? [Y/n]"),
+        "{output}"
+    );
+    assert_eq!(output.matches("reachable from any network device").count(), 1, "{output}");
+    assert!(output.contains("nc01 is configured to listen on 0.0.0.0"), "{output}");
+    assert!(infra.ok(&["show"], "").contains("(listens on all interfaces)"));
     // Invalid network identifiers are retried.
     infra.ok(&["network"], "1024\n234\n16384\n5678\n");
     infra.ok(&["add", "bs"], "");
@@ -667,6 +820,14 @@ fn generated_deployment_has_matching_credentials_certificates_and_network_settin
                 _ => unreachable!(),
             };
             let cfg = read_config(&infra, id, main_config);
+            let (listen, exposed) = match id.as_str() {
+                "ss01" => ("127.0.0.1:9003", false),
+                "nc01" => ("0.0.0.0:9005", true),
+                _ => ("127.0.0.1:9002", false),
+            };
+            assert_eq!(cfg["listen"].as_str(), Some(listen));
+            let run = fs::read_to_string(folder.join("RUN.txt")).unwrap();
+            assert_eq!(run.contains("reachable from any network device"), exposed, "{run}");
             for field in ["cert", "key"] {
                 assert_eq!(
                     fs::read_to_string(folder.join(cfg[field].as_str().unwrap())).unwrap(),
@@ -819,7 +980,7 @@ fn changed(before: &std::collections::BTreeMap<String, u64>, after: &std::collec
 #[test]
 fn regeneration_updates_only_the_files_affected_by_added_and_removed_nodes() {
     let infra = Infra::new();
-    infra.init("y\nlocalhost\n\n\nn\nn\nn\n");
+    infra.init("y\n\nlocalhost\n\n\nn\nn\nn\n");
     infra.ok(&["add", "bs"], "");
     let generate = |infra: &Infra| {
         let result = generate_configs(infra, false);
@@ -854,7 +1015,7 @@ fn regeneration_updates_only_the_files_affected_by_added_and_removed_nodes() {
     );
 
     // A server added later is added to the remote servers of its existing clients.
-    let output = infra.ok(&["add", "control"], "localhost\n\n");
+    let output = infra.ok(&["add", "control"], "\nlocalhost\n\n");
     assert!(output.contains("generate-configs"));
     let before = snapshot(&infra);
     let output = generate(&infra);
@@ -915,7 +1076,7 @@ fn regeneration_updates_only_the_files_affected_by_added_and_removed_nodes() {
     fs::write(infra.0.join("secrets.toml"), toml::to_string_pretty(&tetrapack).unwrap()).unwrap();
     assert!(infra.ok(&["add", "network-core"], "n\n").contains("Kept TetraPack"));
     assert_eq!(infra.secrets(), tetrapack);
-    infra.ok(&["add", "network-core"], "y\nlocalhost\n");
+    infra.ok(&["add", "network-core"], "y\n\nlocalhost\n");
     let replaced = infra.secrets();
     assert!(replaced.get("tetrapack").is_none());
     assert_eq!(replaced["nodes"]["nc01"]["type"].as_str(), Some("network_core"));
@@ -925,6 +1086,115 @@ fn regeneration_updates_only_the_files_affected_by_added_and_removed_nodes() {
         (brew["host"].as_str(), brew["use_digest_auth"].as_bool()),
         (Some("localhost"), Some(false))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_reissues_certificates_and_updates_the_connecting_nodes() {
+    let infra = Infra::new();
+    infra.ok(&["init"], "y\n\nlocalhost\n\n\ny\nn\nlocalhost\ny\n\nlocalhost\npassword\n");
+    infra.ok(&["network"], "");
+    infra.ok(&["add", "bs"], "");
+    let generate = |infra: &Infra| {
+        let result = generate_configs(infra, false);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(!stdout.contains("[?]"), "no main config differs: {stdout}");
+        stdout
+    };
+    generate(&infra);
+
+    let original = infra.secrets();
+    for (args, input) in [
+        (&["rename", "bs01"][..], ""),
+        (&["rename", "xx01", "localhost"][..], ""),
+        (&["rename", "nc01", "bad/host"][..], ""),
+    ] {
+        assert!(!infra.run(args, input).status.success(), "{args:?}");
+    }
+    assert!(
+        infra
+            .ok(&["rename", "nc01"], "\n")
+            .contains("nc01 already uses localhost; nothing changed")
+    );
+    assert_eq!(infra.secrets(), original);
+
+    let output = infra.ok(&["rename", "nc01", "192.168.1.20"], "");
+    assert!(output.contains("the nodes that connect to it (bs01)"), "{output}");
+    let renamed = infra.secrets();
+    let (before, after) = (&original["nodes"]["nc01"], &renamed["nodes"]["nc01"]);
+    assert_eq!(after["host"].as_str(), Some("192.168.1.20"));
+    for field in ["cert", "key"] {
+        assert_ne!(before[field], after[field], "{field}");
+    }
+    assert_eq!(renamed["links"], original["links"], "credentials are kept");
+    assert_eq!(renamed["nodes"]["ctl01"], original["nodes"]["ctl01"]);
+    let cert = infra.0.join("nc01-renamed.pem");
+    fs::write(&cert, after["cert"].as_str().unwrap()).unwrap();
+    let verified = Command::new("openssl")
+        .args(["verify", "-purpose", "sslserver", "-verify_ip", "192.168.1.20", "-CAfile"])
+        .arg(infra.0.join("nc01/ca-cert.pem"))
+        .arg(&cert)
+        .output()
+        .unwrap();
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
+    fs::remove_file(cert).unwrap();
+
+    let before = snapshot(&infra);
+    let output = generate(&infra);
+    assert_eq!(
+        changed(&before, &snapshot(&infra)),
+        ["bs01/remote-servers.toml", "nc01/server-key.pem", "nc01/server.pem"]
+    );
+    assert!(output.contains("Restart these nodes to apply the changes: bs01, nc01"), "{output}");
+    assert_eq!(
+        read_config(&infra, "bs01", "remote-servers.toml")["brew"]["host"].as_str(),
+        Some("192.168.1.20")
+    );
+    assert_eq!(
+        fs::read_to_string(infra.0.join("nc01/server.pem")).unwrap(),
+        after["cert"].as_str().unwrap()
+    );
+
+    // Renaming control also reissues its dashboard certificate.
+    let output = infra.ok(&["rename", "ctl01"], "bad/host\nctl.example.lan\n");
+    assert!(
+        output.contains("Invalid hostname: bad/host") && output.contains("web dashboard"),
+        "{output}"
+    );
+    let web = &infra.secrets()["nodes"]["ctl01"]["web_certificate"];
+    assert_ne!(web["cert"], original["nodes"]["ctl01"]["web_certificate"]["cert"]);
+    let before = snapshot(&infra);
+    generate(&infra);
+    let mut expected: Vec<String> = [
+        "bs01/remote-servers.toml",
+        "ctl01/RUN.txt",
+        "ctl01/server-key.pem",
+        "ctl01/server.pem",
+        "ctl01/webserver-cert.pem",
+        "ctl01/webserver-key.pem",
+        "nc01/remote-servers.toml",
+        "ss01/remote-servers.toml",
+    ]
+    .map(String::from)
+    .to_vec();
+    expected.sort();
+    assert_eq!(changed(&before, &snapshot(&infra)), expected);
+    assert!(
+        fs::read_to_string(infra.0.join("ctl01/RUN.txt"))
+            .unwrap()
+            .contains("https://ctl.example.lan:8443/")
+    );
+    for node in ["bs01", "nc01", "ss01"] {
+        let netcom = &read_config(&infra, node, "remote-servers.toml")["netcom"];
+        let control = netcom
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["port"].as_integer() == Some(9002))
+            .unwrap();
+        assert_eq!(control["host"].as_str(), Some("ctl.example.lan"), "{node}");
+    }
 }
 
 #[test]
@@ -941,7 +1211,7 @@ fn config_generation_handles_partial_topologies_and_rejects_incomplete_links() {
     assert!(bs.get("brew").is_none() && bs.get("netcom").is_none() && bs.get("control").is_none());
     assert!(read_config(&infra, "bs01", "remote-servers.toml").as_table().unwrap().is_empty());
     let infra = Infra::new();
-    infra.init("y\nlocalhost\n\n\nn\nn\nn\n");
+    infra.init("y\n\nlocalhost\n\n\nn\nn\nn\n");
     infra.ok(&["add", "bs"], "");
     fs::create_dir(infra.0.join("bs01")).unwrap();
     fs::write(infra.0.join("bs01/bs.toml"), "# operator config\n").unwrap();
@@ -1071,7 +1341,7 @@ fn network_frequency_plan_generates_matching_cell_and_sdr_frequencies() {
 fn tetrapack_credentials_generate_digest_brew_configs() {
     let infra = Infra::new();
     let password = "hotspot-\"password\\test";
-    let output = infra.init(&format!("y\nlocalhost\n\n\nn\ny\n123456700\n{password}\ny\nlocalhost\n"));
+    let output = infra.init(&format!("y\n\nlocalhost\n\n\nn\ny\n123456700\n{password}\ny\n\nlocalhost\n"));
     assert!(output.contains("TetraPack"));
     assert!(!output.contains(password));
     let initial = infra.secrets();
@@ -1175,7 +1445,7 @@ fn aie_approval_is_recorded_written_into_configs_and_revocable() {
     const CONSENT: &str = "I am licensed to use the selected TETRA encryption algorithms\n";
 
     let infra = Infra::new();
-    infra.init("y\nlocalhost\n\n\nn\nn\nn\n");
+    infra.init("y\n\nlocalhost\n\n\nn\nn\nn\n");
     let shown = |id: &str| {
         let output = infra.ok(&["show"], "");
         output

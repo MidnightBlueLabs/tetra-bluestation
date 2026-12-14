@@ -25,6 +25,8 @@ infra_helper init            →  CA, which services, their hostnames
 infra_helper network         →  MCC/MNC and the frequency plan shared by all base stations
 infra_helper add bs          →  one base station: SDR, main carrier  (repeat per base station)
 infra_helper generate-configs →  the config folder of every node
+infra_helper systemd install →  on each host: a node folder as a systemd service (see chapter 6)
+infra_helper systemd restart →  restart the services of a host in dependency order
 control service dashboard    →  radios, profiles and keys (optional, needs a subscriber service)
 ```
 
@@ -32,7 +34,7 @@ Everything `infra_helper` knows is kept in **one file**, `secrets.toml`, in the 
 directory (default `./my_infra`, or `-d <dir>`, or `$BLUESTATION_INFRA_DIR`). All node files can
 be regenerated from it. It contains the CA key, all private keys and all passwords: **keep it
 private and backed up, and keep it off the base station hosts**. The tool is offline: it never
-starts or contacts a service. It needs `openssl` on the `PATH`.
+contacts a service; only `systemd` installs, starts and stops services, on the host it runs on. It needs `openssl` on the `PATH`.
 
 It uses the `example_configs/` folder as the starting point of every config. Run it from the
 repository root of a source checkout (which has `./example_configs`), or pass
@@ -53,19 +55,25 @@ Only `generate-configs` reads the examples, so with a prebuilt release run it as
 infra_helper init
 ```
 
+On a sufficiently large interactive terminal, a five-second monochrome logo animation
+plays before the CA is created. It is skipped for redirected output, unsupported
+terminals, and terminals too small for the artwork.
+
 It generates your CA and asks, in this order (defaults in brackets, press Enter to accept):
 
 | Prompt | Answer |
 | --- | --- |
 | `Do you want a subscriber_service node?` | Yes if you want a list of allowed radios, per-group rules, radio authentication and/or encryption. |
+| `Will all base stations run on the same device as ss01? [Y/n]` | Yes: it only listens on loopback (`127.0.0.1`). **No** if any base station runs on another machine: it then listens on `0.0.0.0`, reachable from any network device. See [below](#let-the-servers-listen-on-the-network). |
 | `Hostname or IP address clients use to reach ss01 [ss01.localhost]` | See [below](#choosing-hostnames). |
 | `Admit radios without an MS record?` | Yes: any radio may register unless you disable its MS record. No: only the radios you add in the dashboard. |
 | `Which groups may they use? [all]` | Only asked after yes: `all`, or GSSIs and ranges such as `91, 2000000-2000099`. |
-| `Should GSSIs without a talkgroup profile be usable (default talkgroup profile)?` | Yes lets every GSSI be used without creating a talkgroup profile for it first. No: only GSSIs with their own talkgroup profile. |
+| `Should GSSIs without an explicitly defined talkgroup profile be usable (default talkgroup profile)?` | Yes lets every GSSI be used without creating a talkgroup profile for it first. No: only GSSIs with their own talkgroup profile. |
 | `Encryption of these groups: none, TEA1, TEA2 or TEA3 [none]` | Only asked after yes. Calls to an encrypted group are rejected (never run in clear) by cells that can't provide its algorithm. |
 | `Do you want a network_core node?` | Yes for your own Brew backend. **No** if you use TetraPack or nothing. |
 | `Do you want to use TetraPack instead?` | Only asked when you declined the core. Then asks for your TetraPack username and password. |
 | `Do you want a control node?` | Yes for telemetry and the dashboard. |
+| `Will all base stations run on the same device as …?` and `Hostname or IP address …` | Asked again for the network core and control, as for the subscriber service. |
 | `Password for web user admin` | Password of the dashboard user `admin`. Leave **empty** to run control headless. |
 
 The subscriber service answers only seed its database when it is first created (see
@@ -87,7 +95,9 @@ matches. Pick one of the following options:
 
 Note:
 - There is exactly one name per server. 
-- A changed name needs a new certificate: `infra_helper remove nc01`, then `add network-core`.
+- A changed name needs a new certificate: `infra_helper rename nc01 <new name>` issues it, then
+  `generate-configs` updates nc01 and every node that connects to it (see
+  [Changing the network later](#changing-the-network-later)).
 
 ## Step 2: `infra_helper network`
 
@@ -170,7 +180,7 @@ my_infra/
 ```
 
 Only the nodes you defined get a folder. Run `generate-configs` again after **every** change
-(`network`, `add`, `remove`, `approve-aie`): it writes only what changed and lists the nodes to restart, for example:
+(`network`, `add`, `remove`, `rename`, `approve-aie`): it writes only what changed and lists the nodes to restart, for example:
 
 ```text
 [+] Generated my_infra/bs03
@@ -249,6 +259,8 @@ The `[brew]` and `[[netcom]]` sections are in `remote-servers.toml`; the helper 
 When base stations or services run on **different machines**, three things are needed:
 - copy the binaries and configs to the remote machine
 - Make sure the servers (control, core, subscriber service) **listen** on a reachable address
+  ([answer no](#let-the-servers-listen-on-the-network) when the helper asks whether all base
+  stations run on the same device)
 - Make sure the remote machine can **resolve** the server names.
 
 All connections are made by the base station (and by the subscriber service and network core
@@ -272,19 +284,38 @@ answer no to keep your edits, or yes and make them again. The folders contain pr
 keys and passwords: the helper makes them `700`/`600`, so the account that runs the node must own
 them (`chown -R`), and transfer them over SSH only.
 
+On each host, `sudo infra_helper -d /opt/bluestation systemd install <id>` then installs a copied
+folder as a systemd service; it needs only the folder, not `secrets.toml`. See
+[Installing as system services](06-Running-BlueStation.md#installing-as-system-services).
+
 ### Let the servers listen on the network
 
-Out of the box, the generated servers accept connections on **`127.0.0.1` (loopback) only**, which
-is right for one host and unreachable from another. For each server that has remote clients,
-edit its seeded main config in the infrastructure directory and bind a reachable address, then
-copy the folder again:
+When you add a server (`init` or `infra_helper add …`), the helper asks
+`Will all base stations run on the same device as <id>?`. The answer sets the address the
+generated server accepts connections on:
 
-| Node | File | Setting | Default | For remote clients |
+| Answer | `listen` | Reachable from |
+| --- | --- | --- |
+| Yes (default) | `127.0.0.1:<port>` (loopback) | Only this machine. Right for one host. |
+| No | `0.0.0.0:<port>` (all interfaces) | **Any network device.** The helper tells you so, and repeats it in the node's `RUN.txt`. |
+
+The ports are subscriber service `9003`, network core `9005` and control `9002`. Answer no for
+every server with clients on other machines. Base stations aren't the only clients: the
+subscriber service and network core connect to control, so answer no for control too when they
+run on another machine.
+
+To change it afterwards, edit the seeded main config in the infrastructure directory, then copy
+the folder again:
+
+| Node | File | Setting | Local only | For remote clients |
 | --- | --- | --- | --- | --- |
 | Subscriber service | `ss01/subscriber-service.toml` | `listen` | `127.0.0.1:9003` | `0.0.0.0:9003` |
 | Network core | `nc01/network-core.toml` | `listen` | `127.0.0.1:9005` | `0.0.0.0:9005` |
 | Control (nodes) | `ctl01/control.toml` | `listen` | `127.0.0.1:9002` | `0.0.0.0:9002` |
 | Control (dashboard) | `ctl01/control.toml` | `[web] listen` | `127.0.0.1:8443` | `0.0.0.0:8443`, or leave and use an SSH tunnel |
+
+The question doesn't change the dashboard: its `[web] listen` stays `127.0.0.1:8443` unless you
+edit it.
 
 `0.0.0.0` listens on all interfaces; use a specific IP address to limit this to one interface
 (for example your VPN). TLS and passwords are on for every generated link, but fewer exposed
@@ -345,11 +376,16 @@ TetraPack needs only outgoing TCP port 443 from the base station.
 | Add radios, change their groups or the admission of unknown radios | The control service dashboard ([Step 5](#step-5-add-your-radios-optional)). The `[bootstrap]` answers only apply to a new database |
 | Add a base station | `infra_helper add bs`, `generate-configs`, copy the new folder and the updated server folders, restart the listed nodes |
 | Add or remove a server | `infra_helper add control` (etc.) or `remove <id>`, `generate-configs`. Every node linked to it is updated |
+| Move a server to another hostname or IP address | `infra_helper rename <id> <new host>` (for example `rename nc01 192.168.1.20`; not for base stations). It issues new certificates (also for the control dashboard). Then `generate-configs`, copy the server's folder and those of the nodes it lists, and restart them. Make the new name resolve from every client; for the dashboard, open the new URL in its `RUN.txt` |
 | Revoke a node's access | `infra_helper remove <id>`, `generate-configs`, restart the nodes listed |
 | Replace TetraPack with your core | `infra_helper add network-core` and answer yes to replacing TetraPack |
 | Change the MCC/MNC or the frequency plan (band, offset, duplex spacing, reverse operation) | `infra_helper network`, then `generate-configs` and confirm overwriting the listed `bs.toml` files (this replaces your edits of them); restart the listed base stations. A changed MCC/MNC revokes encryption approvals: run `approve-aie` again |
 | Regenerate main configs from the examples | `infra_helper generate-configs` and confirm overwriting the files it lists |
 | Change the SDR or carrier of a base station | Edit `bs.toml`, keeping `tx_freq`/`rx_freq` and `[cell_info]` consistent, or `remove` and re-add it |
+| Run a node as a systemd service, or update its unit after moving its folder or binary | On its host: `sudo infra_helper -d <folder of the node folders> systemd install <id>` (see [Running BlueStation](06-Running-BlueStation.md#installing-as-system-services)) |
+| Restart the nodes after copying updated folders | On each host: `infra_helper systemd restart` (all running services, in dependency order) or `infra_helper systemd restart <id>` |
+| See which nodes a host runs as services, and how | On that host: `infra_helper systemd list` |
+| Stop running a node as a service | On its host: `sudo infra_helper systemd uninstall <id>` |
 | Create a credential by hand | `infra_helper generate-credential` (see its [README](../bins/infra_helper/README.md)) |
 
 Other tasks can be achieved to regenerating the config files or editing the config files by hand. 

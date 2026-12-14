@@ -155,7 +155,6 @@ impl VirtualRadios {
     }
 
     fn rx_cmce_pdu(&mut self, queue: &mut MessageQueue, mut req: LcmcMleUnitdataReq) {
-        
         // Simulate transmission and/or reception confirmation even when the virtual radios do not act on the PDU.
         if let Some(reporter) = &req.tx_reporter {
             match req.layer2service {

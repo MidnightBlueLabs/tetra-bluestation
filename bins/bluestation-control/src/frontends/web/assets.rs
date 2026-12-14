@@ -47,6 +47,7 @@ pub const ASSETS: &[Asset] = &[
     asset!("/assets/components/freshness.js", "components/freshness.js", JS, false),
     asset!("/assets/components/format.js", "components/format.js", JS, false),
     asset!("/assets/components/health.js", "components/health.js", JS, false),
+    asset!("/assets/components/network_status.js", "components/network_status.js", JS, false),
     asset!("/assets/components/table.js", "components/table.js", JS, false),
     asset!("/assets/components/node_header.js", "components/node_header.js", JS, false),
     asset!("/assets/components/connectivity.js", "components/connectivity.js", JS, false),

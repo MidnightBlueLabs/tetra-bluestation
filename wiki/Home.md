@@ -28,7 +28,7 @@ Follow the chapters in order:
 3. [Software installation](03-Software-installation.md): Prerequisites and installation on an x64-amd64 machine or on a Raspberry Pi. 
 4. [Configuring your mobile radios](04-Configuring-your-mobile-radios.md): what must match in the radio programming. 
 5. [Configuring BlueStation](05-Configuring-BlueStation.md): setting up your base configuration, then adding base stations and other services, and setting up for local or networked use. 
-6. [Running BlueStation](06-Running-BlueStation.md): first runs, real-time priority, installing as system services, logging, troubleshooting.
+6. [Running BlueStation](06-Running-BlueStation.md): first runs, real-time priority, installing and managing system services (`infra_helper systemd`), logging, troubleshooting.
 
 Additional pages:
 

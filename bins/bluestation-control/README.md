@@ -181,6 +181,12 @@ read.
 
 ## Network overview
 
+The top bar of every dashboard page shows the network's key figures: nodes online, registered
+MSes, Brew and Netcom links up, external endpoints and the health of the history store. Hovering
+a figure shows its details, a figure that needs attention is highlighted, and clicking the figures
+opens the network overview. On narrow screens, external endpoints and a healthy history store
+are left out.
+
 The dashboard's overview page draws every node, this control service, and the links between
 them:
 
@@ -379,7 +385,8 @@ To start a theme, copy a built-in one into `themes_dir` under a new name.
     station view adds registered radios and ongoing calls, and the subscriber service view a
     summary of the provisioning mirrored from it. The overview draws the network graph
     (`static/components/graph.js`) from the links computed in `src/core/topology.rs`. The
-    history view (`static/views/history.js`) describes each row with
+    top bar shows the network's key figures on every page (`static/components/network_status.js`).
+    The history view (`static/views/history.js`) describes each row with
     `static/components/event_summary.js`. The call overview (`static/views/calls.js`) shows the
     network calls joined in `src/core/calls.rs`. The subscriber provisioning page
     (`static/views/provisioning.js`) shows the view built in `src/core/provisioning.rs` from

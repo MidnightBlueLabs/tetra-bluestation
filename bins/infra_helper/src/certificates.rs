@@ -170,7 +170,7 @@ pub fn valid_host(host: &str) -> bool {
 }
 
 pub fn generate_server(ca: &Ca, id: &str, kind: NodeType, host: String) -> Result<Node> {
-    let issued = issue_server_certificate(ca, id, &host, CERT_VALIDITY_DAYS)?;
+    let issued = generate_server_certificate(ca, id, &host)?;
     Ok(Node {
         kind,
         host: Some(host),
@@ -181,7 +181,13 @@ pub fn generate_server(ca: &Ca, id: &str, kind: NodeType, host: String) -> Resul
         web_admin_password_hash: None,
         web_certificate: None,
         aie: None,
+        listen_all_interfaces: false,
     })
+}
+
+/// Issue a new private key and server certificate for node `id`, reached at `host`.
+pub fn generate_server_certificate(ca: &Ca, id: &str, host: &str) -> Result<ServerCertificate> {
+    issue_server_certificate(ca, id, host, CERT_VALIDITY_DAYS)
 }
 
 /// Issue the control node's dashboard certificate, for the same host its clients use.

@@ -25,7 +25,10 @@ authorized_clients_file = "./authorized-clients.toml"
 # in this file. infra_helper keeps the generated connections there.
 # remote_servers_file = "./remote-servers.toml"
 
-# Address to accept base-station connections on.
+# Address to accept base-station connections on:
+#   "127.0.0.1:9005"  loopback only: all base stations run on this device
+#   "0.0.0.0:9005"    all interfaces: reachable from any network device, for base
+#                     stations on other devices (restrict access with a firewall or VPN)
 listen = "127.0.0.1:9005"
 
 # OPTIONAL: TLS. Both must be set together. Base stations can set [brew] ca_cert

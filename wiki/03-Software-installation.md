@@ -22,7 +22,7 @@ binaries onto the machine, either as a **prebuilt download** or **built from sou
 | | Prebuilt download | Build from source |
 | --- | --- | --- |
 | Effort | Unzip and run | Install Rust, compile (minutes on a PC, much longer on a Pi) |
-| Contents | `bluestation-bs`, `bluestation-bs-virtual`, `bluestation-control-service`, `bluestation-network-core`, `bluestation-subscriber-service`, `infra_helper` and `example_configs/` | Everything in the repository, any branch or fork |
+| Contents | `bluestation-bs`, `bluestation-bs-virtual`, `bluestation-control-service`, `bluestation-network-core`, `bluestation-subscriber-service`, `infra_helper`, `example_configs/` and `contrib/systemd/` | Everything in the repository, any branch or fork |
 | Architectures | x86_64, aarch64 (generic, Raspberry Pi 4, Raspberry Pi 5) | Anything Rust and SoapySDR support |
 | Use it when | You want to get going, or run on a Pi | You want the latest `main`, a fork, or you change code |
 | Constraint | Built on a recent Ubuntu: older distributions may report a missing `GLIBC_x.y` | |
@@ -293,7 +293,9 @@ done
 
 The ZIP contains the binaries (`bluestation-bs`, `bluestation-bs-virtual`,
 `bluestation-control-service`, `bluestation-network-core`, `bluestation-subscriber-service`,
-`infra_helper`) and an `example_configs/` folder, which `infra_helper` generates your configs from.
+`infra_helper`), an `example_configs/` folder, which `infra_helper` generates your configs from,
+and `contrib/systemd/` with the systemd unit templates `infra_helper systemd install` adapts to
+your nodes (see [Running BlueStation](06-Running-BlueStation.md#installing-as-system-services)).
 Work in a separate folder and pass `--example-config /opt/bluestation-bin/example_configs` to it
 (see [Configuring BlueStation](05-Configuring-BlueStation.md)), so your private `my_infra/`
 directory does not end up next to the binaries.
@@ -370,7 +372,8 @@ cargo build --release
 
 Dependencies that did not change are not rebuilt, so this is much faster.
 
-**Prebuilt:** download the new release and replace the binaries **and** `example_configs/`.
+**Prebuilt:** download the new release and replace the binaries, `example_configs/` **and**
+`contrib/systemd/`. Installed units are not changed by this.
 
 After any update, restart the services you run. A new version may bump the config format
 (`config_version` in `bs.toml`, currently `"0.7"`; a different version is rejected, as are

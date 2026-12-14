@@ -89,10 +89,8 @@
 .login-brand .brand-name, .login-brand .brand-product { font-size: 1.4rem; }
 
 /* Instrument-panel figures. */
-.kpi-value { font-family: var(--font-mono); font-weight: 500; letter-spacing: -0.02em; }
-.kpi { border-top: 2px solid var(--border-strong); }
-.kpi[data-tone="warn"] { border-top-color: var(--stale); }
-.kpi[data-tone="error"] { border-top-color: var(--error); }
+.netstat-value { font-family: var(--font-mono); font-size: 1.15rem; letter-spacing: -0.02em; }
+.netstat-label { font-size: 0.7rem; }
 
 .panel-head { background: linear-gradient(var(--surface), #fcfbf8); }
 table.data th { background: #fcfbf8; }

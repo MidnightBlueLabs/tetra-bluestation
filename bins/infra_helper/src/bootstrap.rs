@@ -186,7 +186,7 @@ pub(crate) fn prompt(algs: &[AieAlg]) -> Result<SubscriberServiceSettings> {
          or if a default talkgroup profile applies to GSSIs without one."
     );
     if ask_yes_no_default(
-        "Should GSSIs without a talkgroup profile be usable (default talkgroup profile)?",
+        "Should GSSIs without an explicitly defined talkgroup profile be usable (default talkgroup profile)?",
         false,
     )? {
         let aie_alg = if algs.is_empty() {

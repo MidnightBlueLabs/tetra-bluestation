@@ -262,7 +262,9 @@ impl Db {
 
         let mut mses: Vec<Ms> = Vec::new();
         let mut keys = Vec::new();
-        let mut stmt = self.conn.prepare("SELECT issi, label, tei, enabled, key_k, aie_alg FROM ms ORDER BY issi")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT issi, label, tei, enabled, key_k, aie_alg FROM ms ORDER BY issi")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let issi: u32 = row.get(0)?;
@@ -356,7 +358,13 @@ impl Db {
                     "INSERT INTO ms (issi, label, tei, enabled, aie_alg) VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT(issi) DO UPDATE SET label = excluded.label, tei = excluded.tei, enabled = excluded.enabled, \
                      aie_alg = excluded.aie_alg",
-                    params![ms.issi, ms.label, ms.tei.map(|tei| tei as i64), ms.enabled, ms.aie_alg.map(alg_name)],
+                    params![
+                        ms.issi,
+                        ms.label,
+                        ms.tei.map(|tei| tei as i64),
+                        ms.enabled,
+                        ms.aie_alg.map(alg_name)
+                    ],
                 )?;
                 tx.execute("DELETE FROM ms_ms_profile WHERE issi = ?1", params![ms.issi])?;
                 for profile in &ms.profiles {

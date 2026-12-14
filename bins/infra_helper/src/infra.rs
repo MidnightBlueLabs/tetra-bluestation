@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tetra_netcom::hash_password;
 
-use crate::certificates::{generate_ca, generate_server, generate_web_server, private_dir, private_file, random_secret, valid_host};
+use crate::certificates::{
+    generate_ca, generate_server, generate_server_certificate, generate_web_server, private_dir, private_file, random_secret, valid_host,
+};
 use crate::{Result, ask, ask_yes_no, ask_yes_no_default, read_reply};
 
 #[derive(Deserialize, Serialize)]
@@ -35,6 +37,13 @@ pub enum NodeType {
 }
 
 impl NodeType {
+    pub const ALL: [NodeType; 4] = [
+        NodeType::BaseStation,
+        NodeType::SubscriberService,
+        NodeType::NetworkCore,
+        NodeType::Control,
+    ];
+
     /// The name services use for this type, e.g. in an authorized clients file.
     pub fn service_name(self) -> &'static str {
         match self {
@@ -43,6 +52,39 @@ impl NodeType {
             NodeType::NetworkCore => "NetworkCore",
             NodeType::Control => "Control",
         }
+    }
+
+    /// The executable that runs a node of this type.
+    pub fn binary(self) -> &'static str {
+        match self {
+            NodeType::BaseStation => "bluestation-bs",
+            NodeType::SubscriberService => "bluestation-subscriber-service",
+            NodeType::NetworkCore => "bluestation-network-core",
+            NodeType::Control => "bluestation-control-service",
+        }
+    }
+
+    /// The prefix of the IDs of this type's nodes, followed by two digits, e.g. `nc01`.
+    fn id_prefix(self) -> &'static str {
+        match self {
+            NodeType::BaseStation => "bs",
+            NodeType::SubscriberService => "ss",
+            NodeType::NetworkCore => "nc",
+            NodeType::Control => "ctl",
+        }
+    }
+
+    /// The ID of this type's node number `number`.
+    fn id(self, number: u8) -> String {
+        format!("{}{number:02}", self.id_prefix())
+    }
+
+    /// The type of the node with an ID as assigned by the helper.
+    pub fn of_id(id: &str) -> Option<NodeType> {
+        NodeType::ALL.into_iter().find(|kind| {
+            id.strip_prefix(kind.id_prefix())
+                .is_some_and(|number| number.len() == 2 && number.bytes().all(|b| b.is_ascii_digit()))
+        })
     }
 
     /// Whether a node of this type connects to a server of type `server`.
@@ -103,6 +145,9 @@ pub struct Node {
     /// Base stations: the operator's approval of air interface encryption
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aie: Option<crate::aie::AieConsent>,
+    /// Servers: listen on all interfaces, as some base stations run on other devices, instead of loopback only
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listen_all_interfaces: bool,
 }
 
 /// Credentials of one client node at one server node.
@@ -205,7 +250,7 @@ pub fn install_exit_handler() -> Result<()> {
         remove_owned_lock(&mut owned);
         // Keep the mutex until exit: the main thread must not start another write.
         // ctrlc runs this callback on a dedicated thread, not in a POSIX signal handler.
-        std::process::exit(130);
+        crate::logo_anim::exit_after_restore();
     })?;
     Ok(())
 }
@@ -263,6 +308,7 @@ pub fn init(directory: &Path) -> Result<()> {
         )
         .into());
     }
+    crate::logo_anim::play()?;
     println!("    Generating your Certificate Authority..");
     secrets.ca = Some(generate_ca()?);
 
@@ -296,7 +342,7 @@ pub fn init(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn service_label(kind: NodeType) -> &'static str {
+pub(crate) fn service_label(kind: NodeType) -> &'static str {
     match kind {
         NodeType::BaseStation => "base station",
         NodeType::SubscriberService => "subscriber_service",
@@ -336,16 +382,13 @@ pub fn add(directory: &Path, kind: NodeType) -> Result<()> {
 
 /// Prompt for one subscriber service, network core or control node and add it to `secrets`.
 fn add_service(secrets: &mut Secrets, kind: NodeType) -> Result<()> {
-    let id = match kind {
-        NodeType::SubscriberService => "ss01",
-        NodeType::NetworkCore => "nc01",
-        NodeType::Control => "ctl01",
-        NodeType::BaseStation => unreachable!("base stations are added by add_bs"),
-    };
+    assert!(kind != NodeType::BaseStation, "base stations are added by add_bs");
+    let id = &kind.id(1);
     if secrets.nodes.contains_key(id) {
         return Err(format!("Node ID {id} is already in use; refusing to replace it.").into());
     }
     let default = format!("{id}.localhost");
+    let all_bs_local = ask_yes_no(&format!("Will all base stations run on the same device as {id}?"))?;
     let host = loop {
         let host = ask(&format!("Hostname or IP address clients use to reach {id} [{default}]:"), &default)?;
         if valid_host(&host) {
@@ -356,6 +399,14 @@ fn add_service(secrets: &mut Secrets, kind: NodeType) -> Result<()> {
     let ca = secrets.ca.as_ref().ok_or("secrets.toml has no CA; run 'infra_helper init' first")?;
     println!("    Generating privkey and signing with CA for {id}..");
     let mut node = generate_server(ca, id, kind, host)?;
+    if !all_bs_local {
+        node.listen_all_interfaces = true;
+        let bind = crate::configs::listen_host(node.host.as_deref().unwrap(), true);
+        println!(
+            "[!] {id} is configured to listen on {bind}: the service is reachable from any network device. \
+             Restrict access with a firewall or VPN where possible."
+        );
+    }
     if kind == NodeType::SubscriberService {
         secrets.subscriber_service = Some(crate::bootstrap::prompt(&crate::aie::approved_algs(secrets))?);
     }
@@ -377,7 +428,7 @@ fn add_bs(secrets: &mut Secrets, network: &crate::network::NetworkSettings) -> R
     }
     // Fill available IDs without replacing existing nodes.
     let id = (1..=99)
-        .map(|i| format!("bs{i:02}"))
+        .map(|i| NodeType::BaseStation.id(i))
         .find(|id| !secrets.nodes.contains_key(id))
         .ok_or("No free base station IDs remain.")?;
     println!("    Generating node {id}..");
@@ -395,6 +446,7 @@ fn add_bs(secrets: &mut Secrets, network: &crate::network::NetworkSettings) -> R
             web_admin_password_hash: None,
             web_certificate: None,
             aie,
+            listen_all_interfaces: false,
         },
     );
     Ok(())
@@ -462,6 +514,78 @@ fn create_missing_links(secrets: &mut Secrets) -> Result<()> {
     Ok(())
 }
 
+/// Change the host clients use to reach server `id`, and issue its certificates for the new host.
+pub fn rename(directory: &Path, id: &str, host: Option<String>) -> Result<()> {
+    let (_lock, mut secrets) = Secrets::load_for_update(directory)?;
+    let ca = secrets.ca.as_ref().ok_or("secrets.toml has no CA; run 'infra_helper init' first")?;
+    let node = secrets
+        .nodes
+        .get_mut(id)
+        .ok_or_else(|| format!("No node {id} in secrets.toml; see 'infra_helper show'"))?;
+    if node.kind == NodeType::BaseStation {
+        return Err(format!("{id} is a base station: it has no host, as no node connects to it").into());
+    }
+    let current = node.host.clone().ok_or_else(|| format!("Node {id} has no host in secrets.toml"))?;
+    let host = match host {
+        Some(host) if valid_host(&host) => host,
+        Some(host) => return Err(format!("Invalid hostname: {host}").into()),
+        None => loop {
+            let host = ask(
+                &format!("New hostname or IP address clients use to reach {id} [{current}]:"),
+                &current,
+            )?;
+            if valid_host(&host) {
+                break host;
+            }
+            println!("[i] Invalid hostname: {host}");
+        },
+    };
+    if host == current {
+        println!("[i] {id} already uses {host}; nothing changed.");
+        return Ok(());
+    }
+    println!("    Generating privkey and signing with CA for {id} at {host}..");
+    let issued = generate_server_certificate(ca, id, &host)?;
+    if node.web_certificate.is_some() {
+        println!("    Generating privkey and signing with CA for the {id} web dashboard..");
+        node.web_certificate = Some(generate_web_server(ca, id, &host)?);
+    }
+    node.host = Some(host.clone());
+    node.not_after = Some(issued.not_after);
+    node.cert = Some(issued.cert);
+    node.key = Some(issued.key);
+    let ipv6 = |host: &str| host.parse::<std::net::Ipv6Addr>().is_ok();
+    let family_changed = ipv6(&current) != ipv6(&host);
+    let mut clients: Vec<_> = secrets
+        .links
+        .iter()
+        .filter(|link| link.to == id)
+        .map(|link| link.from.as_str())
+        .collect();
+    clients.sort_unstable();
+    secrets.save(directory)?;
+    println!(
+        "[+] Updated {}: {id} is now reached at {host}",
+        directory.join("secrets.toml").display()
+    );
+    if family_changed {
+        println!(
+            "[i] {id} changed between IPv4 and IPv6: generate-configs offers to overwrite its main config to update \
+             listen; or edit listen yourself."
+        );
+    }
+    let affected = if clients.is_empty() {
+        String::new()
+    } else {
+        format!(" and the nodes that connect to it ({})", clients.join(", "))
+    };
+    println!(
+        "[i] Run 'infra_helper generate-configs' to write the new certificate to {id}{affected}, then copy and restart them. \
+         {host} must resolve from every client."
+    );
+    Ok(())
+}
+
 pub fn show(directory: &Path) -> Result<()> {
     let secrets = Secrets::load(directory)?;
     println!("[i] You now have:");
@@ -491,6 +615,9 @@ pub fn show(directory: &Path) -> Result<()> {
                     "  (host {host}, certificate expires {})",
                     node.not_after.as_deref().unwrap_or("unknown")
                 );
+            }
+            if node.listen_all_interfaces {
+                print!("  (listens on all interfaces)");
             }
             if let (Some(radio), Some(network)) = (&node.radio, &secrets.network) {
                 match network.frequencies(radio.main_carrier) {

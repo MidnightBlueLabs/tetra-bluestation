@@ -1,4 +1,4 @@
-//! The `[phy_io.soapysdr]` section: SoapySDR device details, frequencies and gains. 
+//! The `[phy_io.soapysdr]` section: SoapySDR device details, frequencies and gains.
 
 use serde::Deserialize;
 use std::collections::HashMap;

@@ -6,7 +6,8 @@
 a few answers (which services, hostnames, MCC/MNC, frequency plan, radio settings) it creates a private
 certificate authority (CA), a CA-signed certificate for every server, a random password
 for every link between nodes, and a ready-to-run config folder per node. Use it for all
-certificate and credential generation. It never starts or contacts a service.
+certificate and credential generation. It never contacts a service; only `systemd`
+installs, starts and stops services, on the local host.
 
 It is a Rust workspace binary and needs OpenSSL 1.1.1+ on `PATH`. Everything it knows is
 kept in one file, `secrets.toml`, from which all node files can be regenerated.
@@ -22,9 +23,13 @@ infra_helper network    # set MCC/MNC and the frequency plan shared by all BSs
 infra_helper add bs     # select SDR and main carrier for one BS; repeat for each BS
 infra_helper add control  # add a server later: subscriber-service, network-core or control
 infra_helper remove bs02  # remove a node, its keys and credentials (asks first)
+infra_helper rename nc01 core.example.lan  # change a server's hostname or IP address
 infra_helper approve-aie  # approve air interface encryption (TEA) for all BSs, also later ones
 infra_helper show       # list nodes (never prints secrets)
 infra_helper generate-configs  # create or update per-node configs from saved settings
+infra_helper systemd install nc01  # install a node folder as the systemd service bluestation-nc01
+infra_helper systemd list     # services of this host: running, starting at boot, configuration
+infra_helper systemd restart  # restart the running services of this host, in dependency order
 ```
 
 Typical workflow (in this order):
@@ -33,6 +38,10 @@ Typical workflow (in this order):
 - `infra_helper add bs` for each base station you want to add
 - `infra_helper generate-configs` to generate the config files you can pass to the binaries
 - manage radios (MSes), MS and talkgroup profiles and CCKs in the control service dashboard
+
+On a sufficiently large interactive terminal, `init` plays a five-second monochrome
+logo animation before creating the CA. It skips the animation for redirected output,
+unsupported terminals, and terminals too small for the artwork.
 
 You can re-run `generate-configs` again after every later change; it writes only what changed and lists
 the nodes to restart. Before it overwrites an existing main config (such as `bs.toml`), it lists
@@ -46,9 +55,15 @@ root or pass `--example-config` to take different config files as the basis.
 | `network` | Set or change MCC/MNC and the frequency plan of all base stations in `secrets.toml`. Run it before `add`; run `generate-configs` afterwards. |
 | `add bs\|subscriber-service\|network-core\|control` | Add one node, with credentials for every link it takes part in. Needs `network` first. |
 | `remove <id>` | Delete a node, its keys, its links and its config folder (asks first). |
+| `rename <id> [host]` | Change the hostname or IP address clients use to reach a server (not a base station) and issue its certificates for it; asks for the host when not given. Run `generate-configs` afterwards. |
 | `approve-aie [--aie-algs TEA1,TEA3]` | Approve or revoke air interface encryption for all base stations in `secrets.toml`; `generate-configs` then sets security class 3, or back to 1. |
 | `generate-configs [--example-config DIR]` | Write or update the node folders; asks before overwriting existing main configs. |
 | `show` | List nodes, certificate expiry and approvals, without secrets. |
+| `systemd install <id> [--templates DIR]` | Install the node folder `<id>` as the systemd service `bluestation-<id>` on this host, and optionally enable and start it. See [Run nodes as systemd services](#run-nodes-as-systemd-services). |
+| `systemd start\|restart\|stop [id]` | Start, restart or stop one node's service, or by default all installed (`start`) or running (`restart`, `stop`) ones of this host, in dependency order. |
+| `systemd list` | List the services installed on this host: whether they run and start at boot, their user, folder and command. |
+| `systemd show <id>` | Follow a node's service output until <kbd>Ctrl</kbd>+<kbd>C</kbd>. |
+| `systemd uninstall <id>` | Stop and disable a node's service and remove its unit (asks first); the node folder is kept. |
 | `generate-credential [--format line\|client]` | Print a salted Argon2 credential; needs no infrastructure directory. |
 
 ## Connectivity
@@ -74,8 +89,9 @@ Options:
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `-d <dir>` (global) | `$BLUESTATION_INFRA_DIR`, else `./my_infra` | Directory holding `secrets.toml`. Not used by `generate-credential`. |
+| `-d <dir>` (global) | `$BLUESTATION_INFRA_DIR`, else `./my_infra` | Directory holding `secrets.toml`, or for `systemd install` the node folders. Not used by `generate-credential`. |
 | `generate-configs --example-config` | `./example_configs` | Directory with the per-service example config folders. |
+| `systemd install --templates` | `./contrib/systemd`, else `contrib/systemd` beside `infra_helper` | Directory with the systemd unit templates. |
 | `approve-aie --aie-algs` | as approved before, else asked | Algorithms to approve, e.g. `TEA1,TEA3`. |
 
 The helper is driven by prompts, not by a config file. Its state is `secrets.toml`
@@ -132,8 +148,10 @@ The sections below describe what is generated and each command in detail.
   | Base station | `Telemetry`, `ControlSendSds`, `ControlLst` | nothing; `usage = ["SubscriberService"]` uses it for MS authentication, the subscriber provisioning and the CCKs |
   | Subscriber service | `Telemetry`, `SubscriberProvisioningQuery`, `SubscriberProvisioningManage`, so the dashboard can show and edit the subscriber provisioning and the CCKs (never their keys) | |
   | Network core | `Telemetry` | |
-- `init` asks which services to create (subscriber service, network core and control)
-  and for their hostnames or IP addresses. If you decline the network core, it offers
+- `init` asks which services to create (subscriber service, network core and control),
+  whether all base stations will run on the same device as each of them (see
+  [Listen addresses](#listen-addresses)), and for their hostnames or IP addresses.
+  If you decline the network core, it offers
   TetraPack and asks for your username and password. It creates service certificates
   and credentials between services; it does not add a BS.
 - `network` asks for the settings shared by all base stations (see
@@ -149,6 +167,17 @@ The sections below describe what is generated and each command in detail.
   every link to or from it and its config folder. Removing the subscriber service also
   drops its `[subscriber_service]` settings. Its database is in its config folder, so it
   is deleted too.
+- `rename <id> [host]` changes the hostname or IP address of a subscriber service,
+  network core or control node (base stations have none: no node connects to them).
+  Without `host` it asks, offering the current one (Enter keeps it and changes
+  nothing). It issues a new private key and server certificate for the new host, and
+  for control also a new web dashboard certificate, and saves them in `secrets.toml`.
+  Links, passwords and the node's other settings are kept. `generate-configs` then
+  exports the new certificate and key, rewrites the `remote-servers.toml` of every node
+  that connects to it (and control's `RUN.txt` with the new dashboard URL), and lists
+  the nodes to restart. The main configs stay unchanged, except when the host changes
+  between IPv4 and IPv6: `generate-configs` then offers to overwrite its main config to
+  update `listen`. The new host must resolve from every client.
 - Certificate revocation is not supported. To revoke client access, `remove` the node
   (or its link in `secrets.toml`), run `generate-configs` and restart the services it
   reports.
@@ -181,6 +210,26 @@ more than 825 days, this certificate is valid for 825 days rather than 100 years
 and renews one with less than 30 days left, saving it to `secrets.toml` and exporting
 it; then restart control.
 
+## Listen addresses
+
+When a subscriber service, network core or control node is added (`init` or `add`),
+the helper asks `Will all base stations run on the same device as <id>? [Y/n]`:
+
+| Answer | Saved in `secrets.toml` | Generated `listen` |
+| --- | --- | --- |
+| Yes (the default) | nothing | `127.0.0.1:<port>` (`[::1]:<port>` for an IPv6 host): loopback only |
+| No, at least some run on another device | `listen_all_interfaces = true` on the node | `0.0.0.0:<port>` (`[::]:<port>` for an IPv6 host): all interfaces |
+
+After a no, the helper reports that the service is configured to be reachable from
+any network device; its `RUN.txt` repeats this, and `show` marks the node with
+`(listens on all interfaces)`. Restrict access with a firewall or VPN where possible.
+The subscriber service and network core also connect to control: when they run on
+another device than control, answer no for control too.
+The answer only affects the node's own `listen`, not the control web dashboard's
+`[web] listen`. It is written into the main config, which `generate-configs` creates
+once; to change it later, edit `listen` in the main config (or `listen_all_interfaces`
+in `secrets.toml`, then regenerate and confirm overwriting the main config).
+
 ## Subscriber service
 
 The subscriber service keeps the subscriber provisioning (radios with their
@@ -198,7 +247,7 @@ helper asks for the admission policy the new database starts with:
   inclusive ranges, such as `91, 2000000-2000099`. The service then creates the MS
   profile "Default" with these groups for radios without an MS record. If no, only
   radios with an MS record may register.
-- `Should GSSIs without a talkgroup profile be usable (default talkgroup profile)?`
+- `Should GSSIs without an explicitly defined talkgroup profile be usable (default talkgroup profile)?`
   (default no). A GSSI can only be used if it has a talkgroup profile, created in the
   dashboard, or if a default talkgroup profile applies. Without one, even radios
   admitted to `all` groups can use no group until you create talkgroup profiles. If
@@ -320,7 +369,7 @@ the keys) and can generate a new CCK.
 
 ## Generate node configurations
 
-Run `infra_helper generate-configs` after `init`, `network`, `add`, `remove` and
+Run `infra_helper generate-configs` after `init`, `network`, `add`, `remove`, `rename` and
 `approve-aie`. It uses the network settings saved by `network` (MCC of 10 bits, MNC of
 14 bits, frequency plan), without prompting, and fails when they are missing. It modifies
 `secrets.toml` only to issue or renew the web dashboard certificate. To change the network
@@ -388,7 +437,8 @@ certificate and private key. The CA private key stays in `secrets.toml`; each se
 folder receives only that server's private key.
 
 Service ports come from the examples (control 9002, subscriber service 9003,
-network core 9005). Listeners bind all interfaces so other nodes can reach them.
+network core 9005). Each server's `listen` address follows the answer to
+[Will all base stations run on the same device](#listen-addresses).
 Hostnames come from `secrets.toml` and must resolve from each client.
 Use the command in `RUN.txt`. The subscriber service takes only its main config;
 `database` references its SQLite database. All its file paths (including TLS, clients
@@ -443,6 +493,52 @@ Other files, such as the services' SQLite databases, are always kept. Files are
 written atomically one at a time; a filesystem error can leave a partially updated set,
 which the next run completes. On Unix, node folders have mode 700 and exported files
 mode 600.
+
+## Run nodes as systemd services
+
+`infra_helper systemd <action>` runs the nodes of the host it runs on as systemd services, one
+unit `bluestation-<id>` per node, so several base stations can run on one host. Changes to
+`/etc` and `systemctl` run through `sudo` unless the helper runs as root.
+
+| Action | What it does |
+| --- | --- |
+| `install <id> [--templates DIR]` | Install the node folder as a service; see below. |
+| `start [id]` | Start the node's service, or all installed ones. |
+| `restart [id]` | Restart the node's service, or all running ones. |
+| `stop [id]` | Stop the node's service, or all running ones. |
+| `list` | For every installed service, in start order: its node type, whether it runs (and since when) and starts at boot, and the `User=`, `WorkingDirectory=` and `ExecStart=` of its unit. Warns when a unit file changed without `systemctl daemon-reload`. |
+| `show <id>` | Follow the service output (`journalctl -u bluestation-<id> --output=cat -f`) until <kbd>Ctrl</kbd>+<kbd>C</kbd>. Without root, membership of the `systemd-journal` or `adm` group may be needed to see it. |
+| `uninstall <id>` | Asks, then stops and disables the service and removes its unit. The node folder is kept. |
+
+Without an ID, `start` and `restart` go in dependency order: control (`ctl01`) first, one second
+later the network core and subscriber service (`nc01`, `ss01`), and one second after those the
+base stations (`bs01`...), so each node finds the servers it connects to running. `stop` goes in
+reverse order, base stations first. These actions only see the units with a node ID as name,
+as `install` creates them; a unit installed by hand under another name, such as
+`bluestation-bs.service`, is left alone.
+
+### Install
+
+On the host that runs a node, with its folder in the `-d` directory (it needs only the node
+folder, not `secrets.toml`):
+
+```sh
+sudo infra_helper -d /opt/bluestation systemd install nc01
+```
+
+It takes the unit template for the node's type from `contrib/systemd/` (in a source checkout and
+in release packages; edit a copy and pass `--templates DIR` to customize them) and writes
+`/etc/systemd/system/bluestation-nc01.service` with:
+
+- `User=` the owner of the node folder (it asks before running as root), and no `Group=`, so
+  the user keeps its supplementary groups such as `plugdev`;
+- `WorkingDirectory=` the node folder, and `ExecStart=` the binary with the node's main config;
+  it asks for the binary, offering the one on `PATH` or beside `infra_helper`.
+
+When the unit exists and differs, it asks before overwriting it (default no), and stops the
+running service first. It then asks whether to start the service at boot and to start it now,
+and prints the command to follow its output. Run it with `sudo` when the node folder is private
+to another user (as in the wiki's layout). Run it again after moving the folder or the binary.
 
 ## Generate individual credentials
 

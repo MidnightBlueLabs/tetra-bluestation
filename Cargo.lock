@@ -1011,6 +1011,7 @@ version = "0.7.0"
 dependencies = [
  "clap",
  "ctrlc",
+ "libc",
  "serde",
  "tetra-config",
  "tetra-core",

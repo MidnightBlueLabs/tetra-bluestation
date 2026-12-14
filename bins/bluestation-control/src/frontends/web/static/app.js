@@ -1,8 +1,9 @@
-// Dashboard shell: user bar, live sidebar of nodes, and the routed main view.
+// Dashboard shell: top bar with the network status, live sidebar of nodes, and the routed main view.
 import { api } from './api.js';
 import { h } from './components/dom.js';
 import { liveMsCount, status } from './components/format.js';
 import { nodeHealth } from './components/health.js';
+import { renderNetworkStatus } from './components/network_status.js';
 import { nodeHref, route, start } from './router.js';
 import { store } from './store.js';
 import { GROUPS } from './views/registry.js';
@@ -89,9 +90,11 @@ async function main() {
 
   const sidebar = document.getElementById('sidebar');
   const indicator = document.getElementById('stream');
+  const networkStatus = document.getElementById('network-status');
   store.subscribe(() => {
     renderSidebar(sidebar);
     renderStream(indicator);
+    renderNetworkStatus(networkStatus, store.get().overview);
   });
   // On narrow screens the sidebar is a drawer, closed again by navigating.
   const toggle = document.getElementById('nav-toggle');

@@ -19,7 +19,7 @@ CLAUDE.md
 target
 
 # Output of infra_helper (private keys, passwords and configurations)
-my_infra/
+my_infra*
 
 # Helper script
 dispatch.sh
