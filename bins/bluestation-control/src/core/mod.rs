@@ -10,6 +10,7 @@ pub mod error;
 pub mod event;
 pub mod identity;
 pub mod link;
+pub mod provisioning;
 pub mod registry;
 pub mod session;
 pub mod state;
@@ -36,7 +37,8 @@ use event::{AuthEventKind, CommandStatus, ControlEvent, EventBus, EventKind, Sub
 use identity::{NodeKey, NodeOrigin, SessionId, anonymous_key};
 use link::LinkRx;
 use registry::{ActiveSession, Network, NodeHistory, NodeRecord, SessionPhase};
-use state::{AspectKind, NodeState, Snapshot};
+use state::provisioning::{MirrorUpdate, ProvisioningFetch};
+use state::{AspectKind, KindState, NodeState, Snapshot};
 use store::{CommandRecord, Store, WriteOp};
 use view::{NetworkOverview, NodeDetail};
 
@@ -79,6 +81,10 @@ pub struct SessionHandle {
 pub struct BootstrapPlan {
     pub subscribe: Vec<TelemetryEventType>,
     pub snapshots: Vec<AspectKind>,
+    /// Subscriber service: retrieve its subscriber provisioning
+    pub provisioning: Option<ProvisioningFetch>,
+    /// Subscriber service: list its CCKs
+    pub list_ccks: bool,
 }
 
 struct Inner {
@@ -248,9 +254,10 @@ impl ControlCore {
     pub fn overview(&self) -> NetworkOverview {
         let net = self.inner.network.read().unwrap();
         let now = now_ms();
+        let mirrored = provisioning::mirrored_version(&net);
         NetworkOverview {
             seq: net.seq,
-            nodes: net.nodes.values().map(|n| view::summary(n, now)).collect(),
+            nodes: net.nodes.values().map(|n| view::summary(n, now, mirrored)).collect(),
             topology: topology::compute(&net, now).0,
             store: self.inner.store.health(),
         }
@@ -267,7 +274,43 @@ impl ControlCore {
 
     pub fn node(&self, key: &str) -> Option<NodeDetail> {
         let net = self.inner.network.read().unwrap();
-        net.nodes.get(key).map(|n| view::detail(n, net.seq, now_ms()))
+        let mirrored = provisioning::mirrored_version(&net);
+        net.nodes.get(key).map(|n| view::detail(n, net.seq, now_ms(), mirrored))
+    }
+
+    /// The subscriber provisioning mirrored from the authoritative subscriber service, its CCK
+    /// identifiers, and how far each base station applied it.
+    pub fn provisioning(&self) -> provisioning::ProvisioningView {
+        let net = self.inner.network.read().unwrap();
+        provisioning::view(&net, now_ms())
+    }
+
+    /// Execute a provisioning action at the one subscriber service the provisioning is managed
+    /// at; see [`execute`](Self::execute). Refused if no single such service is connected.
+    pub fn execute_provisioning(&self, action: Action, origin: Origin) -> Result<ActionOutcome, ControlError> {
+        let target = {
+            let net = self.inner.network.read().unwrap();
+            provisioning::authority(&net)
+                .map(|n| n.key.clone())
+                .map_err(|e| (provisioning::refusal_keys(&net), e))
+        };
+        match target {
+            Ok(key) => self.execute(&key, action, origin),
+            Err((keys, e)) => {
+                for key in keys {
+                    self.reject(&key, &origin, Some(&action), &e.to_string());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Log a provisioning action a frontend refused before it became an [`Action`].
+    pub fn record_refused_provisioning(&self, origin: &Origin, reason: &str) {
+        let keys = provisioning::refusal_keys(&self.inner.network.read().unwrap());
+        for key in keys {
+            self.reject(&key, origin, None, reason);
+        }
     }
 
     /// A page of the stored event and command history. Reads the database; call it off async
@@ -317,6 +360,15 @@ impl ControlCore {
                 .ok_or_else(|| ControlError::NotIdentified(key.to_string()))?;
             if !caps.allowed_requests.contains(&request_type) {
                 return Err(ControlError::NotAllowed(request_type));
+            }
+            if action.is_provisioning() {
+                let authority = provisioning::authority(&net)?;
+                if authority.key != key {
+                    return Err(ControlError::NoProvisioningAuthority(format!(
+                        "the subscriber provisioning is managed at '{}', not '{key}'",
+                        authority.key
+                    )));
+                }
             }
             Ok((active.link.clone(), active.id))
         })();
@@ -384,6 +436,10 @@ impl ControlCore {
     /// Log a command request a frontend refused before it became an [`Action`], e.g. one
     /// with malformed parameters.
     pub fn record_refused(&self, key: &str, origin: &Origin, reason: &str) {
+        self.reject(key, origin, None, reason);
+    }
+
+    fn reject(&self, key: &str, origin: &Origin, action: Option<&Action>, reason: &str) {
         self.inner.store.submit(WriteOp::Command(CommandRecord {
             cmd_id: uuid::Uuid::new_v4().to_string(),
             requested_ms: now_ms(),
@@ -391,8 +447,8 @@ impl ControlCore {
             operator: origin.operator().map(str::to_string),
             node_key: key.to_string(),
             session_id: None,
-            action: "null".to_string(),
-            request_type: String::new(),
+            action: action.map_or_else(|| "null".to_string(), |a| serde_json::to_string(a).unwrap_or_default()),
+            request_type: action.map(|a| format!("{:?}", a.request_type())).unwrap_or_default(),
             status: CommandStatus::Rejected,
             error: Some(reason.to_string()),
         }));
@@ -557,12 +613,24 @@ impl ControlCore {
                 return Err(reason);
             }
 
+            let allows = |r: NetcomRequestType| caps.allowed_requests.contains(&r);
             let node = tx.current(h).expect("checked above");
             let previous_boot_id = node.history.last_boot_id;
             if previous_boot_id.is_some_and(|prev| prev != caps.boot_id) {
                 node.state = NodeState::default();
             }
             node.state.apply_snapshot(&Snapshot::Capabilities(caps.clone()), h.id, now);
+            // The provisioning and CCKs are fetched anew in every session.
+            let (provisioning, list_ccks) = match node.state.subscriber_service_mut() {
+                Some(service) => {
+                    *service = Default::default();
+                    let fetch = allows(NetcomRequestType::GetSubscriberProvisioning)
+                        .then(|| service.provisioning.start_fetch())
+                        .flatten();
+                    (fetch, allows(NetcomRequestType::ListCcks))
+                }
+                None => (None, false),
+            };
             node.history.first_seen_ms.get_or_insert(now);
             node.history.last_seen_ms = Some(now);
             node.history.last_boot_id = Some(caps.boot_id);
@@ -606,7 +674,6 @@ impl ControlCore {
                 version: caps.version.clone(),
             });
 
-            let allows = |r: NetcomRequestType| caps.allowed_requests.contains(&r);
             let plan = BootstrapPlan {
                 subscribe: if allows(NetcomRequestType::TelemetrySubscribe) {
                     caps.allowed_telemetry.clone()
@@ -617,6 +684,8 @@ impl ControlCore {
                     .into_iter()
                     .filter(|a| a.snapshot_request().is_some_and(allows))
                     .collect(),
+                provisioning,
+                list_ccks,
             };
             tx.emit(Some(&h.key), Some(h.id), EventKind::NodeIdentified { capabilities: caps });
             Ok(plan)
@@ -643,6 +712,16 @@ impl ControlCore {
 
     /// Apply the snapshot a response carries, if any.
     pub(crate) fn on_response(&self, h: &SessionHandle, resp: &NetcomResponse) {
+        if let NetcomResponse::CckList { ccks, .. } = resp {
+            return self.mutate(|tx| {
+                let Some(service) = tx.current(h).and_then(|n| n.state.subscriber_service_mut()) else {
+                    return warn!("[{}] ignored a CCK list from a node that is not a subscriber service", h.key);
+                };
+                service.set_ccks(ccks.clone());
+                let count = ccks.len();
+                tx.emit(Some(&h.key), Some(h.id), EventKind::CcksChanged { count });
+            });
+        }
         let Some(snapshot) = Snapshot::from_response(resp) else {
             return;
         };
@@ -667,22 +746,80 @@ impl ControlCore {
         });
     }
 
-    pub(crate) fn on_telemetry(&self, h: &SessionHandle, event: TelemetryEvent) {
+    /// The answer to a `GetSubscriberProvisioning` request of the session. Returns the fetch
+    /// to send next, if the provisioning moved on meanwhile.
+    pub(crate) fn on_provisioning(&self, h: &SessionHandle, resp: NetcomResponse) -> Option<ProvisioningFetch> {
+        self.mutate(|tx| {
+            let service = tx.current(h)?.state.subscriber_service_mut()?;
+            let update = match resp {
+                NetcomResponse::SubscriberProvisioning { snapshot, aie_algs, .. } => {
+                    service.aie_algs = aie_algs;
+                    service.provisioning.on_snapshot(snapshot)
+                }
+                NetcomResponse::Error { error, .. } => {
+                    service.provisioning.on_fetch_failed();
+                    MirrorUpdate {
+                        error: Some(format!("subscriber provisioning refused: {error:?}")),
+                        ..Default::default()
+                    }
+                }
+                other => {
+                    service.provisioning.on_fetch_failed();
+                    MirrorUpdate {
+                        error: Some(format!("unexpected answer to GetSubscriberProvisioning: {other:?}")),
+                        ..Default::default()
+                    }
+                }
+            };
+            let version = service.provisioning.version();
+            if let Some(message) = update.error {
+                warn!("[{}] {message}", h.key);
+                tx.emit(Some(&h.key), Some(h.id), EventKind::Alert { message });
+            }
+            if update.changed {
+                debug!("[{}] subscriber provisioning retrieved: {version:?}", h.key);
+                tx.emit(Some(&h.key), Some(h.id), EventKind::ProvisioningChanged { version });
+            }
+            update.fetch
+        })
+    }
+
+    /// Returns the subscriber provisioning fetch the session must send, if the telemetry calls
+    /// for one.
+    pub(crate) fn on_telemetry(&self, h: &SessionHandle, event: TelemetryEvent) -> Option<ProvisioningFetch> {
         self.mutate(|tx| {
             let now = tx.now;
-            let Some(node) = tx.current(h) else {
-                return;
-            };
-            if node.state.apply_telemetry(&event, h.id, now) {
-                let connectivity = AspectKind::of_telemetry(&event) == Some(AspectKind::Connectivity);
+            let node = tx.current(h)?;
+            if let TelemetryEvent::SubscriberProvisioning { version, change } = &event {
+                let Some(service) = node.state.subscriber_service_mut() else {
+                    warn!("[{}] ignored telemetry that does not fit the node type", h.key);
+                    return None;
+                };
+                let fetch = service.provisioning.on_update(*version, change.clone()).fetch;
                 tx.emit(Some(&h.key), Some(h.id), EventKind::Telemetry { event });
-                if connectivity {
-                    tx.learn_links();
-                }
-            } else {
-                warn!("[{}] ignored telemetry that does not fit the node type", h.key);
+                return fetch;
             }
-        });
+            let applied_before = node.state.system.latest().map(|s| s.subscriber_provisioning);
+            if !node.state.apply_telemetry(&event, h.id, now) {
+                warn!("[{}] ignored telemetry that does not fit the node type", h.key);
+                return None;
+            }
+            let applied = match (&event, &node.state.kind) {
+                (TelemetryEvent::SystemState(sample), KindState::BaseStation(_)) => {
+                    Some(sample.subscriber_provisioning).filter(|v| applied_before != Some(*v))
+                }
+                _ => None,
+            };
+            let connectivity = AspectKind::of_telemetry(&event) == Some(AspectKind::Connectivity);
+            tx.emit(Some(&h.key), Some(h.id), EventKind::Telemetry { event });
+            if let Some(version) = applied {
+                tx.emit(Some(&h.key), Some(h.id), EventKind::ProvisioningApplied { version });
+            }
+            if connectivity {
+                tx.learn_links();
+            }
+            None
+        })
     }
 
     pub(crate) fn alert(&self, h: &SessionHandle, message: String) {
@@ -704,6 +841,9 @@ impl ControlCore {
                 .take()
                 .map(|a| Duration::from_millis(now.saturating_sub(a.connected_ms)));
             node.history.last_seen_ms = Some(now);
+            if let Some(service) = node.state.subscriber_service_mut() {
+                *service = Default::default();
+            }
             let anonymous = node.origin == NodeOrigin::Anonymous;
             if anonymous {
                 tx.net.nodes.remove(&h.key);

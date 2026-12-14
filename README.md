@@ -15,6 +15,7 @@ Follow our [Getting Started guide](wiki/Home.md). It broadly involves the follow
 
 - Determine which frequencies and country/network code you'll use. Ensure the legality of use - emitting RF signals is strictly regulated. 
 - Use `infra_helper init` to set the basic parameters and security configuration of your base station and/or larger network. 
+- Use `infra_helper network` to set your country/network code and the frequency plan shared by your base stations.
 - Use `infra_helper add bs` to then add one or more base stations to your setup.
 - Use `infra_helper generate-configs` to then automatically generate base config files for your setup.
 - Run your base station (`bluestation-bs`) and optionally, other infrastructure components (subscriber service, network core, control panel)

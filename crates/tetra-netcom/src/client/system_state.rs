@@ -30,6 +30,7 @@ impl SystemStateSampler {
     }
 
     /// `tdma_time` is the base station's downlink time; None on nodes without a radio stack.
+    /// A base station fills in the subscriber provisioning version itself.
     pub fn sample(&mut self, tdma_time: Option<TdmaTime>) -> SystemState {
         // TODO: CPU and memory figures are placeholders until we pick a source (/proc or sysinfo).
         SystemState {
@@ -43,6 +44,7 @@ impl SystemStateSampler {
             proc_rss_bytes: 0,
             mem_total_bytes: 0,
             mem_available_bytes: 0,
+            subscriber_provisioning: None,
         }
     }
 }

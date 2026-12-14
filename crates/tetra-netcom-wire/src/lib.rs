@@ -77,8 +77,9 @@
 //! **Where to plug in.** In this workspace, a base station routes each custom kind to an
 //! entity: pass the routes to `tetra_entities::netcom::helpers::start_netcom`, and add a match
 //! arm for the request to that entity's Netcom command handling. Services built on the
-//! `tetra_netcom` client runtime take their [`custom::CustomHandlers`] in
-//! `NetcomClient::start_service`, and the subscriber service also takes them for its server.
+//! `tetra_netcom` client runtime pass their [`custom::CustomHandlers`] as one of the request
+//! handlers of `NetcomClient::start_service`, and the subscriber service also takes them for
+//! its server.
 //! Any node can push custom telemetry into its telemetry sink.
 //!
 //! The example encodes its messages as JSON with `serde_json`, which is not a dependency of

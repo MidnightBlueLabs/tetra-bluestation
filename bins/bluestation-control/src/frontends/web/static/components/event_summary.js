@@ -36,6 +36,22 @@ function call(c) {
   return `Call ${c.call_id}${c.kind ? ` (${String(c.kind).toLowerCase()})` : ''}${parties ? `: ${parties}` : ''}`;
 }
 
+// One change to the subscriber provisioning (`SubscriberProvisioningChange`).
+function provisioningChange(change) {
+  const [variant, d] = Object.entries(change ?? {})[0] ?? [];
+  switch (variant) {
+    case 'PutTgProfile': return `talkgroup profile ${d?.gssi} set`;
+    case 'DeleteTgProfile': return `talkgroup profile ${d?.gssi} deleted`;
+    case 'PutMsProfile': return `MS profile ${d?.id} set`;
+    case 'DeleteMsProfile': return `MS profile ${d?.id} deleted`;
+    case 'PutMs': return `MS ${d?.issi} set`;
+    case 'DeleteMs': return `MS ${d?.issi} deleted`;
+    case 'SetUnknownMsProfile': return d?.id === null || d?.id === undefined ? 'unknown ISSIs refused' : `unknown ISSIs get MS profile ${d.id}`;
+    case 'SetDefaultTgProfile': return d?.profile ? 'default talkgroup profile set' : 'default talkgroup profile cleared';
+    default: return fallback(change);
+  }
+}
+
 function telemetry(payload) {
   const [variant, d] = Object.entries(payload ?? {})[0] ?? [];
   switch (variant) {
@@ -55,6 +71,7 @@ function telemetry(payload) {
       return `${s.kind} peer ${s.username ?? 'unauthenticated'} (${s.peer}) ${d?.connected ? 'connected' : 'disconnected'}`;
     }
     case 'Custom': return `Custom ${d?.kind ?? '?'}: ${fallback(d?.raw_data ?? '')}`;
+    case 'SubscriberProvisioning': return `Subscriber provisioning revision ${d?.version?.revision ?? '?'}: ${d?.change ? provisioningChange(d.change) : 'current version'}`;
     default: return null;
   }
 }

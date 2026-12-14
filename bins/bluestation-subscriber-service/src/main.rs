@@ -1,40 +1,30 @@
-//! bluestation-subscriber-service — answers subscriber service queries from
+//! bluestation-subscriber-service — the authentication centre and subscriber provisioning of
 //! one or more base stations.
 //!
-//! Listens for incoming WebSocket connections from BlueStation base stations
-//! and serves MS authentication (`AuthAuthorizeMs`, `AuthVerifyMsResponse`) and
-//! the list of enabled subscribers (`GetSubscribers`) out of a subscriber database,
-//! the group store (`GetGroupStore`) out of a group
-//! database, and the CCKs (`GetCcks`) out of a key database, all read from
-//! small TOML files. Peers authenticate against the authorized clients file, and
-//! queries requiring an authorization not listed for the peer there are refused.
-//! The main config references the subscriber, group and key databases. All relative
-//! file paths resolve from its directory, including TLS, clients and remote servers files.
-//! Non-interactive: all output goes to the tracing subscriber.
+//! Listens for incoming WebSocket connections from BlueStation base stations and serves MS
+//! authentication (`AuthAuthorizeMs`, `AuthVerifyMsResponse`), the subscriber provisioning
+//! (`GetSubscriberProvisioning`, with changes pushed as `SubscriberProvisioning` telemetry)
+//! and the CCKs (`GetCcks`), all from an SQLite database that it creates when missing. Control
+//! services edit the provisioning (`EditSubscriberProvisioning`) and generate CCKs
+//! (`GenerateCck`), over the base stations' connections or the service's own netcom
+//! endpoints. Peers authenticate against the authorized clients file, and requests requiring
+//! an authorization not listed for the peer there are refused. All relative file paths
+//! resolve from the main config's directory. Non-interactive: all output goes to the tracing
+//! subscriber.
 //!
-//! The base station must list this endpoint in a `[[netcom]]` section with the
-//! matching `usage` (`MsAuthQuery`, `GroupStoreQuery`, `CckQuery`, `SubscriberStoreQuery`), otherwise its netcom
-//! broker will never pick this connection to answer a query.
+//! The base station must list this endpoint in a `[[netcom]]` section with
+//! `usage = ["SubscriberService"]`, otherwise it never uses this service.
 //!
 //! The service can itself connect to netcom endpoints listed in `[[netcom]]`
 //! sections of its config or its `remote_servers_file`, such as a control
-//! service collecting telemetry.
-//! There it answers `GetCapabilities` and offers `SystemState` telemetry.
-//!
-//! Group database example:
-//! ```toml
-//! [[group]]
-//! gssi = 870000
-//! label = "Ops"
-//! aie_alg = "Tea2"   # optional
-//! ```
+//! service collecting telemetry and managing the provisioning.
 
 use std::sync::Arc;
 
 use clap::Parser;
 use tetra_netcom::auth::load_server_tls;
 use tetra_netcom::client::inbound::InboundSessions;
-use tetra_netcom::client::runtime::NetcomClient;
+use tetra_netcom::client::runtime::{NetcomClient, RequestHandler};
 use tetra_netcom::protocols::netcom::NetcomAuthorization;
 use tetra_netcom::protocols::netcom::custom::CustomHandlers;
 use tetra_netcom::protocols::netcom::node::NodeType;
@@ -43,12 +33,15 @@ use tetra_netcom::ws_server::{self, ServerCfg};
 use tracing::{error, info, warn};
 
 mod config;
+mod db;
 mod handler;
+mod provisioning;
 mod register;
 
-use config::{AuthConfig, ClientsFile, Database, GroupDatabase, KeyDatabase};
+use config::{AuthConfig, ClientsFile};
 use handler::{AuthHandler, ClientGrant, Grants};
-use register::Register;
+use provisioning::Provisioning;
+use register::{NetcomRequests, Register};
 
 #[derive(Parser)]
 #[command(name = "bluestation-subscriber-service", about = "TETRA Subscriber service")]
@@ -71,37 +64,21 @@ fn main() {
         std::process::exit(1);
     });
 
-    let db = Database::load(&cfg.database).unwrap_or_else(|e| {
-        error!("{}", e);
+    let provisioning = Provisioning::open(&cfg.database, &cfg.bootstrap, &cfg.aie_enabled_algs).unwrap_or_else(|e| {
+        error!("{}: {}", cfg.database, e);
         std::process::exit(1);
     });
-
-    let groups = GroupDatabase::load(&cfg.groups).unwrap_or_else(|e| {
-        error!("{}", e);
-        std::process::exit(1);
-    });
-
-    let keys = KeyDatabase::load(&cfg.keys).unwrap_or_else(|e| {
-        error!("{}", e);
-        std::process::exit(1);
-    });
+    info!("{}: {}", cfg.database, provisioning.summary());
+    match cfg.aie_enabled_algs.as_slice() {
+        [] => info!("encryption disabled: talkgroups can't require air interface or end-to-end encryption"),
+        algs => info!("talkgroups may require {:?}", algs),
+    }
+    let provisioning = Arc::new(provisioning);
 
     // A modified service registers the handlers of its custom request kinds here. Both the
     // base stations connecting to it and its own netcom endpoints may then use them.
     let custom = CustomHandlers::new();
-    let register = Arc::new(
-        Register::new(
-            db,
-            groups.into_records(),
-            keys.into_records(),
-            cfg.allow_unknown,
-            cfg.never_send_keys,
-        )
-        .with_custom_handlers(custom.clone()),
-    );
-    info!("Loaded {} subscriber record(s) from {}", register.len(), cfg.database);
-    info!("Loaded {} group(s) from {}", register.num_groups(), cfg.groups);
-    info!("Loaded {} CCK(s) from {}", register.num_ccks(), cfg.keys);
+    let register = Arc::new(Register::new(provisioning.clone(), cfg.never_send_keys).with_custom_handlers(custom.clone()));
 
     let tls = load_server_tls(cfg.cert.as_deref(), cfg.key.as_deref());
     let (auth, grants) = match &cfg.authorized_clients_file {
@@ -129,9 +106,9 @@ fn main() {
             warn!("allow_anonymous is set: any peer may connect without credentials and query everything");
             let everything = [
                 NetcomAuthorization::MsAuthQuery,
-                NetcomAuthorization::GroupStoreQuery,
+                NetcomAuthorization::SubscriberProvisioningQuery,
+                NetcomAuthorization::SubscriberProvisioningManage,
                 NetcomAuthorization::CckQuery,
-                NetcomAuthorization::SubscriberStoreQuery,
             ];
             (None, Grants::Anonymous(everything.into()))
         }
@@ -139,8 +116,12 @@ fn main() {
     let grants = Arc::new(grants);
 
     // Kept alive for as long as the server runs.
-    let netcom = NetcomClient::start_service(&cfg.netcom, NodeType::SubscriberService, custom);
+    let handlers: Vec<Arc<dyn RequestHandler>> = vec![Arc::new(custom), Arc::new(NetcomRequests(register.clone()))];
+    let netcom = NetcomClient::start_service(&cfg.netcom, NodeType::SubscriberService, handlers);
     let inbound = netcom.as_ref().map_or_else(InboundSessions::disabled, NetcomClient::inbound);
+    if let Some(netcom) = &netcom {
+        provisioning.set_netcom(netcom.telemetry());
+    }
 
     // On Ctrl-C or SIGTERM, close the sessions of the connected peers and then the netcom
     // connections before exiting, so that every peer sees its connection closed, not dropped.

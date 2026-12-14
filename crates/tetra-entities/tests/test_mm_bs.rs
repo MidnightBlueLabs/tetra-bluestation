@@ -279,6 +279,23 @@ fn test_unregistered_ms_is_asked_to_register() {
     assert!(location_update_commands(&test.dump_sinks()).is_empty());
 }
 
+/// `config` with a subscriber service, the authentication centre MM asks
+fn with_subscriber_service(config: &tetra_config::bluestation_bs::SharedConfig) -> tetra_config::bluestation_bs::SharedConfig {
+    use tetra_netcom::client::config::CfgNetcom;
+    use tetra_netcom::protocols::netcom::NetcomServiceUsage;
+    let mut cfg = (*config.config()).clone();
+    cfg.netcom.push(CfgNetcom {
+        host: "127.0.0.1".to_string(),
+        port: 9003,
+        use_tls: false,
+        ca_cert: None,
+        credentials: None,
+        usage: [NetcomServiceUsage::SubscriberService].into(),
+        authorizations: Default::default(),
+    });
+    tetra_config::bluestation_bs::SharedConfig::from_parts(cfg)
+}
+
 #[test]
 fn test_detach_cancels_pending_registration() {
     use tetra_entities::mm::mm_bs::MmBs;
@@ -296,7 +313,11 @@ fn test_detach_cancels_pending_registration() {
         let mut links = helpers::build_all_links();
         let queries = links.query_receivers.remove(&TetraEntity::Mm).unwrap();
         let responses = links.query_resp_senders.remove(&TetraEntity::Mm).unwrap();
-        let mut mm = MmBs::new(test.config.clone(), test.state.clone(), links.endpoints.remove(&TetraEntity::Mm));
+        let mut mm = MmBs::new(
+            with_subscriber_service(&test.config),
+            test.state.clone(),
+            links.endpoints.remove(&TetraEntity::Mm),
+        );
         let mut queue = MessageQueue::new();
         let drain = |queue: &mut MessageQueue| std::iter::from_fn(|| queue.pop_front()).collect::<Vec<_>>();
 
@@ -406,7 +427,11 @@ fn authenticated_registration_waits_for_layer2_ack(mutual: bool) {
     let mut links = helpers::build_all_links();
     let queries = links.query_receivers.remove(&TetraEntity::Mm).unwrap();
     let responses = links.query_resp_senders.remove(&TetraEntity::Mm).unwrap();
-    let mut mm = MmBs::new(test.config.clone(), test.state.clone(), links.endpoints.remove(&TetraEntity::Mm));
+    let mut mm = MmBs::new(
+        with_subscriber_service(&test.config),
+        test.state.clone(),
+        links.endpoints.remove(&TetraEntity::Mm),
+    );
     let mut queue = MessageQueue::new();
     let drain = |queue: &mut MessageQueue| std::iter::from_fn(|| queue.pop_front()).collect::<Vec<_>>();
 

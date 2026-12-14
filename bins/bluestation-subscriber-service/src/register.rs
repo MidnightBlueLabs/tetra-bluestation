@@ -1,38 +1,43 @@
-//! The subscriber database and the query answering built on top of it.
+//! Answers the requests of the peers: authentication as the authentication centre (AuC), and
+//! the subscriber provisioning and CCKs from [`Provisioning`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use tetra_crypto::components::auth;
 use tetra_crypto::random;
+use tetra_netcom::client::runtime::RequestHandler;
 use tetra_netcom::common::error::NetErrorType;
 use tetra_netcom::protocols::netcom::NetcomAuthorization;
 use tetra_netcom::protocols::netcom::custom::CustomHandlers;
 use tetra_netcom::protocols::netcom::node::{NodeProfile, NodeType};
 use tetra_netcom::protocols::netcom::request::{NetcomRequest, NetcomRequestType};
 use tetra_netcom::protocols::netcom::response::NetcomResponse;
-use tetra_netcom::protocols::netcom::subscriber_service::{
-    AuthData, AuthRecord, CckRecord, GroupRecord, SubscriberRecord as WireSubscriberRecord, SubscriberRecordExt,
-};
+use tetra_netcom::protocols::netcom::subscriber_service::AuthData;
+use tetra_netcom::protocols::netcom::telemetry::TelemetryEventType;
 
-use crate::config::{Database, SubscriberRecord};
+use crate::provisioning::Provisioning;
+
+/// Requests about the provisioning, which the service also answers on its own netcom
+/// endpoints, such as a control service
+const PROVISIONING_REQUESTS: [NetcomRequestType; 4] = [
+    NetcomRequestType::GetSubscriberProvisioning,
+    NetcomRequestType::EditSubscriberProvisioning,
+    NetcomRequestType::ListCcks,
+    NetcomRequestType::GenerateCck,
+];
 
 pub struct Register {
-    allow_unknown: bool,
+    provisioning: Arc<Provisioning>,
     never_send_keys: bool,
-    records: HashMap<u32, SubscriberRecord>,
-    groups: Vec<GroupRecord>,
-    ccks: Vec<CckRecord>,
     custom: CustomHandlers,
 }
 
 impl Register {
-    pub fn new(db: Database, groups: Vec<GroupRecord>, ccks: Vec<CckRecord>, allow_unknown: bool, never_send_keys: bool) -> Self {
+    pub fn new(provisioning: Arc<Provisioning>, never_send_keys: bool) -> Self {
         Self {
-            allow_unknown,
+            provisioning,
             never_send_keys,
-            records: db.records.into_iter().map(|r| (r.ssi, r)).collect(),
-            groups,
-            ccks,
             custom: CustomHandlers::new(),
         }
     }
@@ -43,38 +48,13 @@ impl Register {
         self
     }
 
-    pub fn num_groups(&self) -> usize {
-        self.groups.len()
+    pub fn provisioning(&self) -> &Arc<Provisioning> {
+        &self.provisioning
     }
 
-    pub fn num_ccks(&self) -> usize {
-        self.ccks.len()
-    }
-
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    /// Unknown and disabled SSIs are never authorized.
-    pub fn is_authorized(&self, ssi: u32) -> bool {
-        self.records.get(&ssi).is_some_and(|r| r.enabled)
-    }
-
-    /// Unknown and disabled SSIs are never authorized.
-    pub fn is_disabled(&self, ssi: u32) -> bool {
-        self.records.get(&ssi).is_some_and(|r| !r.enabled)
-    }
-
-    /// Any SSI in the registry, enabled or disabled
-    #[allow(dead_code)]
-    pub fn is_known(&self, ssi: u32) -> bool {
-        self.records.get(&ssi).is_some()
-    }
-
-    /// Only handed out for subscribers that are actually authorized.
+    /// Only handed out for subscribers that may register and have a key K.
     pub fn auth_data(&self, ssi: u32) -> Option<AuthData> {
-        let record = self.records.get(&ssi).filter(|r| r.enabled)?;
-        let k = record.key_k?;
+        let k = self.provisioning.key(ssi)?;
         let rs = random::gen_cs_rand80();
         if self.never_send_keys {
             let rand1 = random::gen_cs_rand80();
@@ -97,11 +77,8 @@ impl Register {
         res1: u32,
         rand2: Option<[u8; 10]>,
     ) -> (bool, Option<u32>, Option<[u8; 10]>) {
-        // Check user registered, enabled and has key K
-        let Some(record) = self.records.get(&ssi).filter(|r| r.enabled) else {
-            return (false, None, None);
-        };
-        let Some(k) = record.key_k else {
+        // The subscriber may register and has a key K
+        let Some(k) = self.provisioning.key(ssi) else {
             return (false, None, None);
         };
 
@@ -126,35 +103,8 @@ impl Register {
         }
     }
 
-    /// Every provisioned subscriber, ordered by SSI.
-    #[allow(dead_code)]
-    pub fn records(&self) -> Vec<AuthRecord> {
-        let mut records: Vec<AuthRecord> = self
-            .records
-            .values()
-            .map(|r| AuthRecord {
-                issi: r.ssi,
-                authorized: r.enabled,
-            })
-            .collect();
-        records.sort_unstable_by_key(|r| r.issi);
-        records
-    }
-
-    /// Every enabled subscriber, ordered by SSI. Disabled subscribers are left out;
-    /// TEI and K are never included.
-    pub fn subscribers(&self) -> Vec<WireSubscriberRecord> {
-        let mut subscribers: Vec<WireSubscriberRecord> = self
-            .records
-            .values()
-            .filter(|r| r.enabled)
-            .map(|r| WireSubscriberRecord::new(r.ssi, &r.groups))
-            .collect();
-        subscribers.sort_unstable_by_key(|r| r.issi);
-        subscribers
-    }
-
-    /// Answer `query` from a peer granted `authorizations`.
+    /// Answer `query` from a peer granted `authorizations`. Telemetry subscriptions are
+    /// session state, answered by the connection handler.
     pub fn answer(&self, query: &NetcomRequest, authorizations: &HashSet<NetcomAuthorization>) -> NetcomResponse {
         if let Some(required) = query.authorization()
             && !authorizations.contains(&required)
@@ -165,54 +115,79 @@ impl Register {
             };
         }
 
+        let handle = query.get_handle();
         match query {
-            NetcomRequest::GetCapabilities { handle } => NetcomResponse::Capabilities {
-                handle: *handle,
+            NetcomRequest::GetCapabilities { .. } => NetcomResponse::Capabilities {
+                handle,
                 capabilities: server_profile(&self.custom).capabilities_for(authorizations),
             },
-            // NetcomRequest::AuthGetDatabase { handle } => NetcomResponse::AuthGetDatabaseResponse {
-            //     handle: *handle,
-            //     records: self.records(),
-            // },
-            NetcomRequest::AuthAuthorizeMs { handle, issi } => NetcomResponse::AuthAuthorizeMs {
-                handle: *handle,
-                is_authorized: self.is_authorized(*issi) || (self.allow_unknown && !self.is_disabled(*issi)),
+            NetcomRequest::AuthAuthorizeMs { issi, .. } => NetcomResponse::AuthAuthorizeMs {
+                handle,
+                is_authorized: self.provisioning.may_register(*issi),
                 auth_data: self.auth_data(*issi),
             },
             NetcomRequest::AuthVerifyMsResponse {
-                handle,
                 issi,
                 rs,
                 rand1,
                 res1,
                 rand2,
+                ..
             } => {
                 let (ms_authenticated, res2, dck) = self.verify_auth(*issi, *rs, *rand1, *res1, *rand2);
                 NetcomResponse::AuthVerifyMsResponse {
-                    handle: *handle,
+                    handle,
                     ms_authenticated,
                     res2,
                     dck,
                 }
             }
-            NetcomRequest::GetGroupStore { handle } => NetcomResponse::GroupStore {
-                handle: *handle,
-                groups: self.groups.clone(),
+            NetcomRequest::GetSubscriberProvisioning { known, .. } => NetcomResponse::SubscriberProvisioning {
+                handle,
+                snapshot: self.provisioning.snapshot(*known, authorizations),
+                aie_algs: self.provisioning.aie_algs(),
             },
-            NetcomRequest::GetCcks { handle } => NetcomResponse::Ccks {
-                handle: *handle,
-                ccks: self.ccks.clone(),
+            NetcomRequest::EditSubscriberProvisioning { edit, .. } => match self.provisioning.edit(edit.clone()) {
+                Ok(version) => NetcomResponse::SubscriberProvisioningEdited { handle, version },
+                Err(error) => NetcomResponse::Error { handle, error },
             },
-            NetcomRequest::GetSubscribers { handle } => NetcomResponse::Subscribers {
-                handle: *handle,
-                subscribers: self.subscribers(),
+            NetcomRequest::GetCcks { .. } => NetcomResponse::Ccks {
+                handle,
+                ccks: self.provisioning.ccks(),
+            },
+            NetcomRequest::ListCcks { .. } => NetcomResponse::CckList {
+                handle,
+                ccks: self.provisioning.cck_list(),
+            },
+            NetcomRequest::GenerateCck { .. } => match self.provisioning.generate_cck() {
+                Ok(ccks) => NetcomResponse::CckList { handle, ccks },
+                Err(error) => NetcomResponse::Error { handle, error },
             },
             NetcomRequest::CustomRequest { .. } if !self.custom.is_empty() => self.custom.answer(query).expect("a custom request"),
             other => NetcomResponse::Error {
-                handle: other.get_handle(),
+                handle,
                 error: NetErrorType::InvalidCommand(format!("{:?} is not supported by this node", other.get_type())),
             },
         }
+    }
+}
+
+/// Answers the provisioning requests on the service's own netcom endpoints
+pub struct NetcomRequests(pub Arc<Register>);
+
+impl RequestHandler for NetcomRequests {
+    fn supported_requests(&self) -> Vec<NetcomRequestType> {
+        PROVISIONING_REQUESTS.to_vec()
+    }
+
+    fn supported_telemetry(&self) -> Vec<TelemetryEventType> {
+        vec![TelemetryEventType::SubscriberProvisioning]
+    }
+
+    fn answer(&self, request: &NetcomRequest, authorizations: &HashSet<NetcomAuthorization>) -> Option<NetcomResponse> {
+        PROVISIONING_REQUESTS
+            .contains(&request.get_type())
+            .then(|| self.0.answer(request, authorizations))
     }
 }
 
@@ -223,14 +198,16 @@ pub fn server_profile(custom: &CustomHandlers) -> NodeProfile {
         node_type: NodeType::SubscriberService,
         supported_requests: vec![
             NetcomRequestType::GetCapabilities,
+            NetcomRequestType::TelemetrySubscribe,
+            NetcomRequestType::TelemetryUnsubscribe,
+            NetcomRequestType::TelemetryUnsubscribeAll,
             NetcomRequestType::AuthAuthorizeMs,
             NetcomRequestType::AuthVerifyMsResponse,
-            NetcomRequestType::GetGroupStore,
             NetcomRequestType::GetCcks,
-            NetcomRequestType::GetSubscribers,
         ],
-        supported_telemetry: Vec::new(),
+        supported_telemetry: vec![TelemetryEventType::SubscriberProvisioning],
     };
+    profile.supported_requests.extend(PROVISIONING_REQUESTS);
     if !custom.is_empty() {
         profile.supported_requests.push(NetcomRequestType::CustomRequest);
     }
@@ -238,236 +215,215 @@ pub fn server_profile(custom: &CustomHandlers) -> NodeProfile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::config::Bootstrap;
+    use crate::db::tests::TempDb;
     use tetra_core::ssiset::SsiSet;
-    use tetra_netcom::protocols::netcom::convert::ToWire;
+    use tetra_netcom::protocols::netcom::subscriber_provisioning::SubscriberProvisioningEdit;
 
-    fn register(enabled: &[u32], disabled: &[u32]) -> Register {
-        let record = |ssi: u32, enabled: bool| SubscriberRecord {
-            ssi,
-            tei: None,
-            enabled,
-            key_k: None,
-            groups: SsiSet::all(),
-        };
-        let records = enabled
-            .iter()
-            .map(|&ssi| record(ssi, true))
-            .chain(disabled.iter().map(|&ssi| record(ssi, false)))
-            .collect();
-        Register::new(Database { records }, Vec::new(), Vec::new(), false, false)
+    /// A register on a fresh database, with the database's temporary directory
+    pub(crate) fn register_with(bootstrap: Bootstrap) -> (Register, TempDb) {
+        register_with_algs(bootstrap, &[])
     }
 
-    fn grant(authorizations: Vec<NetcomAuthorization>) -> HashSet<NetcomAuthorization> {
-        authorizations.into_iter().collect()
+    /// As [`register_with`], with talkgroups allowed to require `aie_algs`
+    pub(crate) fn register_with_algs(bootstrap: Bootstrap, aie_algs: &[tetra_core::AieAlg]) -> (Register, TempDb) {
+        let tmp = TempDb::new();
+        let provisioning = Provisioning::open(tmp.path(), &bootstrap, aie_algs).unwrap();
+        (Register::new(Arc::new(provisioning), false), tmp)
     }
 
-    fn all_authorizations() -> Vec<NetcomAuthorization> {
-        vec![
+    fn grant(authorizations: &[NetcomAuthorization]) -> HashSet<NetcomAuthorization> {
+        authorizations.iter().copied().collect()
+    }
+
+    fn all() -> HashSet<NetcomAuthorization> {
+        grant(&[
             NetcomAuthorization::MsAuthQuery,
-            NetcomAuthorization::GroupStoreQuery,
+            NetcomAuthorization::SubscriberProvisioningQuery,
+            NetcomAuthorization::SubscriberProvisioningManage,
             NetcomAuthorization::CckQuery,
-            NetcomAuthorization::SubscriberStoreQuery,
-        ]
+        ])
+    }
+
+    fn edit(reg: &Register, edit: SubscriberProvisioningEdit) -> NetcomResponse {
+        reg.answer(&NetcomRequest::EditSubscriberProvisioning { handle: 1, edit }, &all())
+    }
+
+    fn put_ms(issi: u32, enabled: bool) -> SubscriberProvisioningEdit {
+        SubscriberProvisioningEdit::PutMs {
+            issi,
+            label: None,
+            tei: Some(0xABC),
+            enabled,
+            profiles: vec![1],
+            key: None,
+        }
+    }
+
+    fn authorized(reg: &Register, issi: u32) -> bool {
+        match reg.answer(&NetcomRequest::AuthAuthorizeMs { handle: 1, issi }, &all()) {
+            NetcomResponse::AuthAuthorizeMs { is_authorized, .. } => is_authorized,
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
-    fn test_subscribers_leave_out_disabled_and_secrets() {
-        let mut reg = register(&[30, 10], &[20]);
-        let record = reg.records.get_mut(&10).unwrap();
-        record.tei = Some(0x1234);
-        record.key_k = Some([1; 16]);
-        record.groups = SsiSet::from_ranges([(100, 199), (500, 500)]);
-        let granted = grant(all_authorizations());
-
-        let NetcomResponse::Subscribers { handle, subscribers } = reg.answer(&NetcomRequest::GetSubscribers { handle: 5 }, &granted) else {
-            panic!("expected subscribers");
+    fn test_admission_follows_the_provisioning() {
+        let (reg, _tmp) = register_with(Bootstrap::default());
+        let profile = SubscriberProvisioningEdit::PutMsProfile {
+            id: None,
+            label: "All".into(),
+            groups: vec![(0, tetra_core::ssiset::MAX_SSI)],
         };
-        assert_eq!(handle, 5);
-        assert_eq!(
-            subscribers,
-            vec![
-                WireSubscriberRecord {
-                    issi: 10,
-                    groups: vec![(100, 199), (500, 500)]
-                },
-                WireSubscriberRecord {
-                    issi: 30,
-                    groups: vec![(0, tetra_core::ssiset::MAX_SSI)]
-                },
-            ]
-        );
-        assert_eq!(subscribers[0].group_set().unwrap(), SsiSet::from_ranges([(100, 199), (500, 500)]));
+        assert!(matches!(edit(&reg, profile), NetcomResponse::SubscriberProvisioningEdited { .. }));
+        edit(&reg, put_ms(1, true));
+        edit(&reg, put_ms(2, false));
+        assert!(authorized(&reg, 1));
+        assert!(!authorized(&reg, 2), "disabled");
+        assert!(!authorized(&reg, 3), "unknown, refused");
+
+        let (open, _tmp) = register_with(Bootstrap {
+            unknown_ms_groups: Some(SsiSet::all()),
+            default_tg_profile: None,
+        });
+        assert!(authorized(&open, 3), "unknown, admitted by the bootstrap policy");
     }
 
     #[test]
-    fn test_subscribers_require_authorization() {
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(vec![NetcomAuthorization::GroupStoreQuery]);
+    fn test_key_is_write_only_and_only_used_for_admitted_mses() {
+        let (reg, _tmp) = register_with(Bootstrap {
+            unknown_ms_groups: Some(SsiSet::all()),
+            default_tg_profile: None,
+        });
         assert!(matches!(
-            reg.answer(&NetcomRequest::GetSubscribers { handle: 5 }, &granted),
+            edit(
+                &reg,
+                SubscriberProvisioningEdit::SetMsKey {
+                    issi: 1,
+                    key: Some([1; 16])
+                }
+            ),
             NetcomResponse::Error {
-                handle: 5,
-                error: NetErrorType::Unauthorized
+                error: NetErrorType::InvalidArgument(_),
+                ..
+            }
+        ));
+        // Added with its key in one edit
+        let with_key = SubscriberProvisioningEdit::PutMs {
+            issi: 1,
+            label: None,
+            tei: Some(0xABC),
+            enabled: true,
+            profiles: vec![1],
+            key: Some([1; 16]),
+        };
+        let before = reg.provisioning.version().revision;
+        edit(&reg, with_key);
+        assert_eq!(reg.provisioning.version().revision, before + 1);
+        assert!(reg.auth_data(1).is_some());
+        let snapshot = reg.provisioning.snapshot(None, &all()).unwrap();
+        assert!(snapshot.mses[0].has_key);
+
+        // Editing the MS keeps its key; disabling it stops its use
+        edit(&reg, put_ms(1, false));
+        assert!(reg.provisioning.snapshot(None, &all()).unwrap().mses[0].has_key);
+        assert!(reg.auth_data(1).is_none());
+        edit(&reg, put_ms(1, true));
+        edit(&reg, SubscriberProvisioningEdit::SetMsKey { issi: 1, key: None });
+        assert!(reg.auth_data(1).is_none());
+        assert!(!reg.provisioning.snapshot(None, &all()).unwrap().mses[0].has_key);
+    }
+
+    #[test]
+    fn test_snapshot_hides_teis_without_manage_and_is_left_out_when_known() {
+        let (reg, _tmp) = register_with(Bootstrap {
+            unknown_ms_groups: Some(SsiSet::all()),
+            default_tg_profile: None,
+        });
+        edit(&reg, put_ms(1, true));
+        let query = grant(&[NetcomAuthorization::SubscriberProvisioningQuery]);
+        let get = |known| NetcomRequest::GetSubscriberProvisioning { handle: 2, known };
+        let NetcomResponse::SubscriberProvisioning {
+            snapshot: Some(snapshot), ..
+        } = reg.answer(&get(None), &query)
+        else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(snapshot.mses[0].tei, None);
+        assert_eq!(reg.provisioning.snapshot(None, &all()).unwrap().mses[0].tei, Some(0xABC));
+        assert!(matches!(
+            reg.answer(&get(Some(snapshot.version)), &query),
+            NetcomResponse::SubscriberProvisioning { snapshot: None, .. }
+        ));
+        assert!(matches!(
+            reg.answer(
+                &NetcomRequest::EditSubscriberProvisioning {
+                    handle: 3,
+                    edit: put_ms(2, true)
+                },
+                &query
+            ),
+            NetcomResponse::Error {
+                error: NetErrorType::Unauthorized,
+                ..
             }
         ));
     }
 
-    fn ccks() -> Vec<CckRecord> {
-        vec![CckRecord {
-            cck_id: 1237,
-            key: [7; 10],
-            valid_from: None,
-        }]
-    }
-
     #[test]
-    fn test_ccks_are_returned_only_when_authorized() {
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(all_authorizations());
-        let NetcomResponse::Ccks { handle, ccks: answer } = reg.answer(&NetcomRequest::GetCcks { handle: 5 }, &granted) else {
+    fn test_ccks_and_generation() {
+        let (reg, _tmp) = register_with(Bootstrap::default());
+        let NetcomResponse::Ccks { ccks, .. } = reg.answer(&NetcomRequest::GetCcks { handle: 1 }, &all()) else {
             panic!("expected CCKs");
         };
-        assert_eq!(handle, 5);
-        assert_eq!(answer, ccks());
-
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(vec![NetcomAuthorization::GroupStoreQuery]);
-        assert!(matches!(
-            reg.answer(&NetcomRequest::GetCcks { handle: 5 }, &granted),
-            NetcomResponse::Error {
-                handle: 5,
-                error: NetErrorType::Unauthorized
-            }
-        ));
-    }
-
-    fn groups() -> Vec<GroupRecord> {
-        vec![
-            GroupRecord {
-                gssi: 870000,
-                label: "Ops".into(),
-                aie_alg: Some(tetra_core::AieAlg::Tea2.to_wire()),
-            },
-            GroupRecord {
-                gssi: 870001,
-                label: "Clear".into(),
-                aie_alg: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn test_group_store_is_returned() {
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(all_authorizations());
-        let NetcomResponse::GroupStore { handle, groups: answer } = reg.answer(&NetcomRequest::GetGroupStore { handle: 5 }, &granted)
-        else {
-            panic!("expected group store");
+        assert_eq!(ccks.len(), 1, "one CCK generated with the database");
+        let NetcomResponse::CckList { ccks: list, .. } = reg.answer(&NetcomRequest::GenerateCck { handle: 2 }, &all()) else {
+            panic!("expected the CCK list");
         };
-        assert_eq!(handle, 5);
-        assert_eq!(answer, groups());
-    }
-
-    #[test]
-    fn test_queries_require_granted_authorization() {
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(vec![NetcomAuthorization::MsAuthQuery]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].cck_id, ccks[0].cck_id.wrapping_add(1));
         assert!(matches!(
-            reg.answer(&NetcomRequest::GetGroupStore { handle: 5 }, &granted),
+            reg.answer(
+                &NetcomRequest::GetCcks { handle: 3 },
+                &grant(&[NetcomAuthorization::SubscriberProvisioningManage])
+            ),
             NetcomResponse::Error {
-                handle: 5,
-                error: NetErrorType::Unauthorized
-            }
-        ));
-        assert!(matches!(
-            reg.answer(&NetcomRequest::AuthAuthorizeMs { handle: 6, issi: 1 }, &granted),
-            NetcomResponse::AuthAuthorizeMs { handle: 6, .. }
-        ));
-        assert!(matches!(
-            reg.answer(&NetcomRequest::GetCapabilities { handle: 7 }, &granted),
-            NetcomResponse::Capabilities { handle: 7, capabilities }
-                if capabilities.node_type == NodeType::SubscriberService
-                    && capabilities.allowed_requests
-                        == vec![
-                            NetcomRequestType::GetCapabilities,
-                            NetcomRequestType::AuthAuthorizeMs,
-                            NetcomRequestType::AuthVerifyMsResponse
-                        ]
-        ));
-
-        let reg = Register::new(Database::default(), groups(), ccks(), false, false);
-        let granted = grant(vec![NetcomAuthorization::GroupStoreQuery]);
-        assert!(matches!(
-            reg.answer(&NetcomRequest::AuthAuthorizeMs { handle: 6, issi: 1 }, &granted),
-            NetcomResponse::Error {
-                handle: 6,
-                error: NetErrorType::Unauthorized
+                error: NetErrorType::Unauthorized,
+                ..
             }
         ));
     }
 
     #[test]
-    fn test_authorized_disabled_and_unknown() {
-        let reg = register(&[1, 2], &[3]);
-        assert!(reg.is_authorized(1));
-        assert!(reg.is_authorized(2));
-        assert!(!reg.is_authorized(3), "disabled");
-        assert!(!reg.is_authorized(99), "unknown denied by default");
-    }
-
-    #[test]
-    fn test_empty_register_denies_everything() {
-        let reg = register(&[], &[]);
-        assert!(!reg.is_authorized(1));
-        assert!(reg.records().is_empty());
-    }
-
-    #[test]
-    fn test_records_are_sorted_and_flagged() {
-        let reg = register(&[30, 10], &[20]);
-        assert_eq!(
-            reg.records(),
-            vec![
-                AuthRecord {
-                    issi: 10,
-                    authorized: true
-                },
-                AuthRecord {
-                    issi: 20,
-                    authorized: false
-                },
-                AuthRecord {
-                    issi: 30,
-                    authorized: true
-                },
-            ]
+    fn test_capabilities_and_unsupported_requests() {
+        let (reg, _tmp) = register_with(Bootstrap::default());
+        let granted = grant(&[NetcomAuthorization::MsAuthQuery, NetcomAuthorization::SubscriberProvisioningQuery]);
+        let NetcomResponse::Capabilities { capabilities, .. } = reg.answer(&NetcomRequest::GetCapabilities { handle: 7 }, &granted) else {
+            panic!("expected capabilities");
+        };
+        assert_eq!(capabilities.node_type, NodeType::SubscriberService);
+        assert!(
+            capabilities
+                .allowed_requests
+                .contains(&NetcomRequestType::GetSubscriberProvisioning)
         );
-    }
-
-    #[test]
-    fn test_key_k_is_sent_only_to_authorized_subscribers() {
-        let mut reg = register(&[1, 2], &[3]);
-        for ssi in [1, 3] {
-            reg.records.get_mut(&ssi).unwrap().key_k = Some([ssi as u8; 16]);
-        }
-        assert_eq!(reg.auth_data(2), None, "no key provisioned");
-        assert_eq!(reg.auth_data(3), None, "disabled");
-        assert_eq!(reg.auth_data(99), None, "unknown");
-    }
-
-    #[test]
-    fn test_unsupported_query_is_answered_with_an_error() {
-        let mut authorizations = all_authorizations();
-        authorizations.push(NetcomAuthorization::Telemetry);
-        let reg = Register::new(Database::default(), Vec::new(), Vec::new(), false, false);
-        let granted = grant(authorizations);
+        assert!(
+            !capabilities
+                .allowed_requests
+                .contains(&NetcomRequestType::EditSubscriberProvisioning)
+        );
+        assert!(!capabilities.allowed_requests.contains(&NetcomRequestType::GetCcks));
+        assert_eq!(capabilities.allowed_telemetry, vec![TelemetryEventType::SubscriberProvisioning]);
         assert!(matches!(
-            reg.answer(&NetcomRequest::GetCallStates { handle: 7 }, &granted),
+            reg.answer(
+                &NetcomRequest::GetCallStates { handle: 8 },
+                &grant(&[NetcomAuthorization::Telemetry])
+            ),
             NetcomResponse::Error {
-                handle: 7,
-                error: NetErrorType::InvalidCommand(_)
+                error: NetErrorType::InvalidCommand(_),
+                ..
             }
         ));
     }
@@ -479,23 +435,69 @@ mod tests {
             kind: "test.echo/1".into(),
             raw_data: "hi".into(),
         };
-        let granted = grant(vec![NetcomAuthorization::CustomRequest]);
+        let granted = grant(&[NetcomAuthorization::CustomRequest]);
         let refused = |reg: &Register, granted, handle| match reg.answer(&custom(handle), granted) {
             NetcomResponse::Error { error, .. } => Some(error),
             _ => None,
         };
 
-        let plain = Register::new(Database::default(), Vec::new(), Vec::new(), false, false);
+        let (plain, _tmp) = register_with(Bootstrap::default());
         assert!(matches!(refused(&plain, &granted, 1), Some(NetErrorType::InvalidCommand(_))));
 
         let mut handlers = CustomHandlers::new();
         handlers.register_raw("test.echo/1", |raw_data| Ok(raw_data.to_uppercase()));
-        let reg = Register::new(Database::default(), Vec::new(), Vec::new(), false, false).with_custom_handlers(handlers);
-        assert_eq!(refused(&reg, &grant(all_authorizations()), 2), Some(NetErrorType::Unauthorized));
+        let reg = Register::new(plain.provisioning.clone(), false).with_custom_handlers(handlers);
+        assert_eq!(refused(&reg, &all(), 2), Some(NetErrorType::Unauthorized));
         assert_eq!(reg.answer(&custom(3), &granted).as_custom(), Some(("test.echo/1", "HI")));
         let NetcomResponse::Capabilities { capabilities, .. } = reg.answer(&NetcomRequest::GetCapabilities { handle: 4 }, &granted) else {
             panic!("expected capabilities");
         };
         assert!(capabilities.allowed_requests.contains(&NetcomRequestType::CustomRequest));
+    }
+
+    #[test]
+    fn test_talkgroup_encryption_needs_an_enabled_algorithm() {
+        use tetra_netcom::protocols::netcom::subscriber_provisioning::{DefaultTgProfile, TgEncryption, TgProfile};
+        use tetra_netcom::protocols::netcom::tetra::AieAlg as WireAieAlg;
+        let tg = |alg: Option<WireAieAlg>, etee| {
+            SubscriberProvisioningEdit::PutTgProfile(TgProfile {
+                gssi: 91,
+                label: "Ops".into(),
+                encryption: alg.map(|alg| TgEncryption { alg, gck_n: None }),
+                etee,
+                enabled: true,
+            })
+        };
+        let default = |alg: Option<WireAieAlg>, etee| SubscriberProvisioningEdit::SetDefaultTgProfile {
+            profile: Some(DefaultTgProfile {
+                label: "Default".into(),
+                encryption: alg.map(|alg| TgEncryption { alg, gck_n: None }),
+                etee,
+            }),
+        };
+        let accepted = |reg: &Register, e| matches!(edit(reg, e), NetcomResponse::SubscriberProvisioningEdited { .. });
+
+        let (disabled, _tmp) = register_with(Bootstrap::default());
+        let NetcomResponse::SubscriberProvisioning { aie_algs, .. } =
+            disabled.answer(&NetcomRequest::GetSubscriberProvisioning { handle: 1, known: None }, &all())
+        else {
+            panic!("expected the provisioning");
+        };
+        assert!(aie_algs.is_empty());
+        assert!(accepted(&disabled, tg(None, false)));
+        assert!(accepted(&disabled, default(None, false)));
+        for refused in [
+            tg(Some(WireAieAlg::Tea1), false),
+            tg(None, true),
+            default(Some(WireAieAlg::Tea1), false),
+            default(None, true),
+        ] {
+            assert!(!accepted(&disabled, refused), "encryption disabled");
+        }
+
+        let (enabled, _tmp) = register_with_algs(Bootstrap::default(), &[tetra_core::AieAlg::Tea1]);
+        assert!(accepted(&enabled, tg(Some(WireAieAlg::Tea1), true)));
+        assert!(accepted(&enabled, default(None, true)));
+        assert!(!accepted(&enabled, tg(Some(WireAieAlg::Tea2), false)), "TEA2 not enabled");
     }
 }

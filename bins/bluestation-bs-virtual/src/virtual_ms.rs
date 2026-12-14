@@ -155,6 +155,16 @@ impl VirtualRadios {
     }
 
     fn rx_cmce_pdu(&mut self, queue: &mut MessageQueue, mut req: LcmcMleUnitdataReq) {
+        
+        // Simulate transmission and/or reception confirmation even when the virtual radios do not act on the PDU.
+        if let Some(reporter) = &req.tx_reporter {
+            match req.layer2service {
+                tetra_saps::Layer2Service::Acknowledged => reporter.mark_acknowledged(),
+                tetra_saps::Layer2Service::Unacknowledged => reporter.mark_transmitted(),
+                // Not sure what to do about this one, but it should not really matter
+                tetra_saps::Layer2Service::Todo => reporter.mark_transmitted(),
+            }
+        }
         let Some(bits) = req.sdu.peek_bits(5) else {
             return;
         };
@@ -397,6 +407,22 @@ mod tests {
         radios.rx_prim(&mut queue, d_release(3));
         ticks(&mut radios, &mut queue, 200);
         assert!(sent(&mut queue).is_empty());
+    }
+
+    #[test]
+    fn test_downlink_receipts_are_transmitted() {
+        let mut radios = VirtualRadios::new([RADIO], Duration::ZERO);
+        let mut queue = MessageQueue::new();
+        for mut msg in [d_setup(1, CommunicationType::P2mp, false, false, 91, SsiType::Gssi), d_release(1)] {
+            let reporter = tetra_saps::TxReporter::new_unacked();
+            let SapMsgInner::LcmcMleUnitdataReq(req) = &mut msg.msg else {
+                panic!("expected unitdata request");
+            };
+            req.tx_reporter = Some(reporter.clone());
+            radios.rx_prim(&mut queue, msg);
+            assert!(reporter.is_transmitted());
+            assert!(reporter.is_in_final_state());
+        }
     }
 
     #[test]

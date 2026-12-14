@@ -79,8 +79,8 @@
 //! Every entity gets the immutable
 //! [`SharedConfig`](tetra_config::bluestation_bs::SharedConfig) and the mutable
 //! [`StackState`](tetra_config::bluestation_bs::StackState). The state holds the downlink time,
-//! the circuits and calls, the registered subscribers, the security state, and the group and
-//! subscriber stores retrieved from the subscriber service. It is shared through an
+//! the circuits and calls, the registered subscribers, the security state, and the subscriber
+//! provisioning retrieved from the subscriber service. It is shared through an
 //! `Rc<RefCell<…>>`, so it stays on the stack thread.
 //!
 //! # Network links

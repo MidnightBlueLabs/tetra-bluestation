@@ -14,9 +14,10 @@ impl NetcomResponse {
             | NetcomResponse::Connectivity { handle, .. }
             | NetcomResponse::AuthAuthorizeMs { handle, .. }
             | NetcomResponse::AuthVerifyMsResponse { handle, .. }
-            | NetcomResponse::GroupStore { handle, .. }
+            | NetcomResponse::SubscriberProvisioning { handle, .. }
+            | NetcomResponse::SubscriberProvisioningEdited { handle, .. }
             | NetcomResponse::Ccks { handle, .. }
-            | NetcomResponse::Subscribers { handle, .. }
+            | NetcomResponse::CckList { handle, .. }
             | NetcomResponse::CustomResponse { handle, .. } => *handle,
         }
     }
@@ -34,9 +35,10 @@ impl NetcomResponse {
             | NetcomResponse::Connectivity { handle, .. }
             | NetcomResponse::AuthAuthorizeMs { handle, .. }
             | NetcomResponse::AuthVerifyMsResponse { handle, .. }
-            | NetcomResponse::GroupStore { handle, .. }
+            | NetcomResponse::SubscriberProvisioning { handle, .. }
+            | NetcomResponse::SubscriberProvisioningEdited { handle, .. }
             | NetcomResponse::Ccks { handle, .. }
-            | NetcomResponse::Subscribers { handle, .. }
+            | NetcomResponse::CckList { handle, .. }
             | NetcomResponse::CustomResponse { handle, .. } => handle,
         };
         *handle = new_handle;
@@ -97,17 +99,23 @@ impl std::fmt::Debug for NetcomResponse {
                 .field("res2", &res2.as_ref().map(|_| Redacted))
                 .field("dck", &dck.as_ref().map(|_| Redacted))
                 .finish(),
-            NetcomResponse::GroupStore { handle, groups } => f
-                .debug_struct("GroupStore")
+            NetcomResponse::SubscriberProvisioning {
+                handle,
+                snapshot,
+                aie_algs,
+            } => f
+                .debug_struct("SubscriberProvisioning")
                 .field("handle", handle)
-                .field("groups", groups)
+                .field("snapshot", snapshot)
+                .field("aie_algs", aie_algs)
+                .finish(),
+            NetcomResponse::SubscriberProvisioningEdited { handle, version } => f
+                .debug_struct("SubscriberProvisioningEdited")
+                .field("handle", handle)
+                .field("version", version)
                 .finish(),
             NetcomResponse::Ccks { handle, ccks } => f.debug_struct("Ccks").field("handle", handle).field("ccks", ccks).finish(),
-            NetcomResponse::Subscribers { handle, subscribers } => f
-                .debug_struct("Subscribers")
-                .field("handle", handle)
-                .field("subscribers", subscribers)
-                .finish(),
+            NetcomResponse::CckList { handle, ccks } => f.debug_struct("CckList").field("handle", handle).field("ccks", ccks).finish(),
             NetcomResponse::CustomResponse { handle, kind, raw_data } => f
                 .debug_struct("CustomResponse")
                 .field("handle", handle)

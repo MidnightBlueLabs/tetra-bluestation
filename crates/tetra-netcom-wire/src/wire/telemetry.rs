@@ -2,6 +2,7 @@
 //! state records they carry.
 
 use super::authorization::{NetcomAuthorization, NetcomServiceUsage};
+use super::subscriber_provisioning::{SubscriberProvisioningChange, SubscriberProvisioningVersion};
 use super::tetra::{AieAlg, TdmaTime};
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,15 @@ pub enum TelemetryEvent {
     /// A peer connected to (`connected`) or disconnected from one of the node's own servers.
     InboundSessionChanged { session: InboundSession, connected: bool },
 
+    /// The subscriber provisioning changed to `version` through `change`. Right after a
+    /// subscription, the subscriber service sends the current version without a change. A
+    /// receiver applies a change only to the version just before `version`, and retrieves the
+    /// provisioning again if it holds another one.
+    SubscriberProvisioning {
+        version: SubscriberProvisioningVersion,
+        change: Option<SubscriberProvisioningChange>,
+    },
+
     /// An event defined outside this crate. `kind` names the extension event and `raw_data`
     /// is its payload in an encoding the extension chooses; see
     /// [`NetcomRequest::CustomRequest`](super::request::NetcomRequest::CustomRequest).
@@ -58,6 +68,8 @@ pub enum TelemetryEventType {
     Connectivity,
     /// [`TelemetryEvent::Custom`], of any `kind`
     Custom,
+    /// [`TelemetryEvent::SubscriberProvisioning`]
+    SubscriberProvisioning,
 }
 
 /// Connection state of a remote endpoint.
@@ -159,6 +171,8 @@ pub struct SystemState {
     pub mem_total_bytes: u64,
     /// Memory available for new allocations without swapping
     pub mem_available_bytes: u64,
+    /// Version of the subscriber provisioning a base station applied, None if it uses none
+    pub subscriber_provisioning: Option<SubscriberProvisioningVersion>,
 }
 
 /// Kind of call.

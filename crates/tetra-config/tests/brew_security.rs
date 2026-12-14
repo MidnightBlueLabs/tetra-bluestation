@@ -21,6 +21,11 @@ backend = "None"
 mcc = 204
 mnc = 1337
 
+[[netcom]]
+host = "127.0.0.1"
+port = 9003
+usage = ["SubscriberService"]
+
 [cell_info]
 main_carrier = 1521
 freq_band = 4
@@ -28,8 +33,6 @@ freq_offset = 0
 duplex_spacing = 4
 reverse_operation = false
 location_area = 2
-cck_id = 1
-cck = "00010203040506070809"
 
 [security]
 security_class = {security_class}

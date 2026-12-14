@@ -45,7 +45,6 @@ pub fn default_net_info() -> CfgNetInfo {
 
 pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
     CfgCellInfo {
-        allow_subscriber_service_unavailable: false,
         colour_code: 1,
         location_area: 2,
         main_carrier: freq_info.carrier,
@@ -64,7 +63,6 @@ pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
         voice_service: true,
         circuit_mode_data_service: false,
         sndcp_service: false,
-        cck: None,
         advanced_link: false,
         system_code: 3, // 3 = ETSI EN 300 392-2 V3.1.1
         sharing_mode: 0,

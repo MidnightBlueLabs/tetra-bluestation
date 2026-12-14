@@ -27,7 +27,6 @@ use tetra_netcom::brew_server::{self, BrewServerCfg};
 use tetra_netcom::client::inbound::InboundSessions;
 use tetra_netcom::client::runtime::NetcomClient;
 use tetra_netcom::load_server_tls;
-use tetra_netcom::protocols::netcom::custom::CustomHandlers;
 use tetra_netcom::protocols::netcom::node::NodeType;
 use tetra_netcom::shutdown::NetcomShutdown;
 use tracing::{error, info};
@@ -86,7 +85,7 @@ fn main() {
 
     // Kept alive for as long as the server runs.
     // A modified core registers the handlers of its custom request kinds here.
-    let netcom = NetcomClient::start_service(&cfg.netcom, NodeType::NetworkCore, CustomHandlers::new());
+    let netcom = NetcomClient::start_service(&cfg.netcom, NodeType::NetworkCore, Vec::new());
     let inbound = netcom.as_ref().map_or_else(InboundSessions::disabled, NetcomClient::inbound);
 
     // On Ctrl-C or SIGTERM, close the sessions of the connected peers and then the netcom

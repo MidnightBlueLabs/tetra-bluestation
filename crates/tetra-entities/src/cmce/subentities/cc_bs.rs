@@ -2,6 +2,7 @@ use tetra_config::bluestation_bs::{
     CircuitState, CircuitStreamDest, CircuitStreamSrc, NetworkCallRequest, SharedConfig, StackState, TetraCircuit,
 };
 use tetra_core::{AieAlg, BitBuffer, SsiType, TdmaTime, TetraAddress, tetra_entities::TetraEntity, unimplemented_log};
+use tetra_crypto::components::aie;
 use tetra_netcom::protocols::netcom::telemetry::CallInfo;
 use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
 use tetra_pdus::cmce::{
@@ -226,25 +227,21 @@ impl CcBsSubentity {
         self.state.with_subscribers(|s| s.group_has_local_attached_mses(gssi))
     }
 
-    /// Air interface encryption algorithm of a call to this group. Without a GCK assigned, all
-    /// signalling and traffic addressed to a group are encrypted with the CCK (TS 100 392-7
-    /// clause 6.5.0), here using the algorithm configured for the group. None if the group is
-    /// unknown, has no implemented algorithm, or if no CCK is in use (only available in class 3).
-    fn group_aie(&self, gssi: u32) -> Option<AieAlg> {
-        let configured = self.state.with_groups(|g| g.and_then(|g| g.get(gssi)).and_then(|g| g.aie_alg))?;
-        let Some(alg) = self.state.with_groups(|g| g.and_then(|g| g.aie_alg(gssi))) else {
-            tracing::warn!(
-                "gssi={} configured with unsupported cipher {:?}: call runs in clear",
-                gssi,
-                configured
-            );
-            return None;
+    /// Air interface encryption a call to this group needs, from the subscriber provisioning.
+    /// Without a GCK assigned, all signalling and traffic addressed to a group are encrypted
+    /// with the CCK (TS 100 392-7 clause 6.5.0), here using the algorithm the group requires.
+    fn group_cipher(&self, gssi: u32) -> GroupCipher {
+        let Some(alg) = self.state.with_subscriber_provisioning(|p| p.group_encryption(gssi)).map(|e| e.alg) else {
+            return GroupCipher::Clear;
         };
-        if !self.state.with_crypto_state(|cs| cs.cck_current().is_some()) {
-            tracing::debug!("gssi={} has cipher {:?}, but no CCK is in use: call runs in clear", gssi, alg);
-            return None;
+        // The CCK is only in use in class 3
+        let has_cck = self.state.with_crypto_state(|cs| cs.cck_current().is_some());
+        let enabled = self.config.config().security.aie_enabled_algs.contains(&alg) && aie::is_compiled(alg);
+        if has_cck && enabled {
+            GroupCipher::Encrypted(alg)
+        } else {
+            GroupCipher::Unavailable(alg)
         }
-        Some(alg)
     }
 
     /// Tear down any group call to a GSSI that no longer has local listeners.
@@ -511,6 +508,7 @@ impl CcBsSubentity {
             origin_brew_uuid: None,
             floor: floor_holder,
             aie: None,
+            etee: pdu.basic_service_information.etee_encryption_flag,
         }) else {
             tracing::error!("Failed to allocate circuit for individual U-SETUP: no free timeslot");
             self.reject_setup(queue, &message, DisconnectCause::CongestionInInfrastructure);
@@ -583,20 +581,36 @@ impl CcBsSubentity {
             return;
         }
 
+        if !self
+            .state
+            .with_subscriber_provisioning(|p| p.may_attach(calling_party.ssi, dest_gssi))
+        {
+            tracing::warn!(
+                "CMCE: rejecting U-SETUP from issi={} to gssi={}: the caller may not use this group",
+                calling_party.ssi,
+                dest_gssi
+            );
+            self.reject_setup(queue, &message, DisconnectCause::NotAllowedTrafficCase);
+            return;
+        }
+
         // An encrypted group call protects its traffic channel with a single algorithm. The
         // caller's uplink uses its own DCK with the KSG it negotiated at registration
-        // (TS 100 392-7 clause 6.6.2.1.3), so a caller on another KSG can't take part.
-        let aie = self.group_aie(dest_gssi);
-        if let Some(alg) = aie {
+        // (TS 100 392-7 clause 6.6.2.1.3), so a caller on another KSG can't take part. A group
+        // whose algorithm this cell can't provide is never called in clear.
+        let group_cipher = self.group_cipher(dest_gssi);
+        let aie = group_cipher.alg();
+        if let Some(alg) = group_cipher.required() {
             let caller_alg = self
                 .state
                 .with_subscribers(|s| s.get_subscriber(calling_party.ssi).and_then(|s| s.get_cipher()));
-            if caller_alg != Some(alg) {
+            if aie.is_none() || caller_alg != Some(alg) {
                 tracing::warn!(
-                    "CMCE: rejecting U-SETUP from issi={} to gssi={}: group is encrypted with {:?}, caller negotiated {:?}",
+                    "CMCE: rejecting U-SETUP from issi={} to gssi={}: group requires {:?}{}, caller negotiated {:?}",
                     calling_party.ssi,
                     dest_gssi,
                     alg,
+                    if aie.is_none() { ", which this cell can't provide" } else { "" },
                     caller_alg
                 );
                 let cause = if caller_alg.is_none() {
@@ -607,6 +621,28 @@ impl CcBsSubentity {
                 self.reject_setup(queue, &message, cause);
                 return;
             }
+        }
+
+        // A group configured for end-to-end encryption only carries end-to-end encrypted calls,
+        // and any other group only clear ones (EN 300 392-2 clause 14.8.2, encryption flag).
+        let etee = pdu.basic_service_information.etee_encryption_flag;
+        if let Some(required) = self.state.with_subscriber_provisioning(|p| p.group_etee(dest_gssi))
+            && etee != required
+        {
+            tracing::warn!(
+                "CMCE: rejecting U-SETUP from issi={} to gssi={}: group requires {} end-to-end, call is {}",
+                calling_party.ssi,
+                dest_gssi,
+                if required { "encryption" } else { "clear" },
+                if etee { "encrypted" } else { "clear" },
+            );
+            let cause = if required {
+                DisconnectCause::CalledPartyRequiresEncryption
+            } else {
+                DisconnectCause::CalledPartyDoesNotSupportEncryption
+            };
+            self.reject_setup(queue, &message, cause);
+            return;
         }
         // Extract UL message routing info (handle, link_id, endpoint_id) for
         // individually-addressed responses. These are needed so MLE can route
@@ -634,6 +670,7 @@ impl CcBsSubentity {
             origin_brew_uuid: None,
             floor: Some(calling_party.ssi),
             aie,
+            etee,
         }) else {
             tracing::error!("Failed to allocate circuit for U-SETUP: no free timeslot");
             return;
@@ -828,6 +865,7 @@ impl CcBsSubentity {
             // SIMPLEX GRANTED/IDLE, so start with nobody holding it.
             floor: None,
             aie: None,
+            etee: pdu.basic_service_information.etee_encryption_flag,
         }) else {
             tracing::error!("Failed to allocate circuit for over-Brew U-SETUP: no free timeslot");
             self.reject_setup(queue, message, DisconnectCause::CongestionInInfrastructure);
@@ -1017,6 +1055,7 @@ impl CcBsSubentity {
             origin_brew_uuid: Some(brew_uuid),
             floor: None,
             aie: None,
+            etee: false,
         }) else {
             tracing::error!("Failed to allocate circuit for terminated over-Brew call: no free timeslot");
             self.reject_network_circuit(queue, brew_uuid, DisconnectCause::CongestionInInfrastructure);
@@ -2121,6 +2160,26 @@ impl CcBsSubentity {
     fn rx_network_call_start(&mut self, queue: &mut MessageQueue, brew_uuid: uuid::Uuid, source_issi: u32, dest_gssi: u32, _priority: u8) {
         assert!(net_brew::is_brew_gssi_routable(&self.config, dest_gssi));
 
+        if !self.state.with_subscriber_provisioning(|p| p.is_usable_group(dest_gssi)) {
+            tracing::warn!(
+                "CMCE: ignoring network call start uuid={} gssi={}: the subscriber provisioning does not allow the group",
+                brew_uuid,
+                dest_gssi
+            );
+            return;
+        }
+
+        let group_cipher = self.group_cipher(dest_gssi);
+        if let GroupCipher::Unavailable(alg) = group_cipher {
+            tracing::warn!(
+                "CMCE: ignoring network call start uuid={} gssi={}: group requires {:?}, which this cell can't provide",
+                brew_uuid,
+                dest_gssi,
+                alg
+            );
+            return;
+        }
+
         if !self.group_has_listener(dest_gssi) {
             tracing::info!(
                 "CMCE: ignoring network call start uuid={} gssi={} (no listeners)",
@@ -2176,7 +2235,12 @@ impl CcBsSubentity {
             return;
         }
 
-        // New network call: the backend holds the floor, so the media routes point at Brew.
+        // New network call: the backend holds the floor, so the media routes point at Brew. The
+        // call is signalled as end-to-end encrypted if the group requires it.
+        let etee = self
+            .state
+            .with_subscriber_provisioning(|p| p.group_etee(dest_gssi))
+            .unwrap_or(false);
         let Some(call_id) = self.circuits.allocate_circuit(CircuitRequest {
             caller: 0,
             callee: dest_gssi,
@@ -2190,7 +2254,8 @@ impl CcBsSubentity {
             is_mobile_terminated: false,
             origin_brew_uuid: Some(brew_uuid),
             floor: Some(source_issi),
-            aie: self.group_aie(dest_gssi),
+            aie: group_cipher.alg(),
+            etee,
         }) else {
             tracing::warn!("CMCE: failed to allocate circuit for network call: no free timeslot");
             return;
@@ -2226,7 +2291,7 @@ impl CcBsSubentity {
             simplex_duplex_selection: false, // Simplex
             basic_service_information: BasicServiceInformation {
                 circuit_mode_type: CircuitModeType::TchS,
-                etee_encryption_flag: false,
+                etee_encryption_flag: etee,
                 communication_type: CommunicationType::P2mp,
                 slots_per_frame: None,
                 speech_service: Some(0),
@@ -2406,5 +2471,33 @@ impl CcBsSubentity {
         let dest_addr = TetraAddress::new(dest_gssi, SsiType::Gssi);
         let msg = Self::build_sapmsg_stealing(sdu, dest_addr, ts, None);
         queue.push_back(msg);
+    }
+}
+/// Air interface encryption of a group call
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupCipher {
+    /// The group requires no encryption
+    Clear,
+    /// The group requires this algorithm, and the cell provides it
+    Encrypted(AieAlg),
+    /// The group requires this algorithm, but the cell can't provide it
+    Unavailable(AieAlg),
+}
+
+impl GroupCipher {
+    /// Algorithm the call runs with
+    fn alg(self) -> Option<AieAlg> {
+        match self {
+            GroupCipher::Encrypted(alg) => Some(alg),
+            GroupCipher::Clear | GroupCipher::Unavailable(_) => None,
+        }
+    }
+
+    /// Algorithm the group requires
+    fn required(self) -> Option<AieAlg> {
+        match self {
+            GroupCipher::Clear => None,
+            GroupCipher::Encrypted(alg) | GroupCipher::Unavailable(alg) => Some(alg),
+        }
     }
 }

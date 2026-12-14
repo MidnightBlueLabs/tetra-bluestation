@@ -14,6 +14,7 @@
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
+use super::subscriber_provisioning::{SubscriberProvisioningEdit, SubscriberProvisioningVersion};
 use super::telemetry::TelemetryEventType;
 
 /// A request from one node to its peer. `handle` is chosen by the sender and returned in the
@@ -83,14 +84,24 @@ pub enum NetcomRequest {
         rand2: Option<[u8; 10]>,
     },
 
-    /// Retrieve all groups known to the subscriber service
-    GetGroupStore { handle: u32 },
+    /// Retrieve the subscriber provisioning. If `known` is the current version, the answer
+    /// carries no snapshot.
+    GetSubscriberProvisioning {
+        handle: u32,
+        known: Option<SubscriberProvisioningVersion>,
+    },
 
-    /// Retrieve all CCKs known to the subscriber service
+    /// Make one edit to the subscriber provisioning
+    EditSubscriberProvisioning { handle: u32, edit: SubscriberProvisioningEdit },
+
+    /// Retrieve all CCKs known to the subscriber service, oldest first
     GetCcks { handle: u32 },
 
-    /// Retrieve all enabled subscribers known to the subscriber service
-    GetSubscribers { handle: u32 },
+    /// List the CCK identifiers known to the subscriber service, without their keys
+    ListCcks { handle: u32 },
+
+    /// Generate a new CCK, with the identifier following that of the newest one
+    GenerateCck { handle: u32 },
 
     // --- Extensions --------------------------------------------------------
     /// A request defined outside this crate, so a modified stack can add its own messages
@@ -127,12 +138,16 @@ pub enum NetcomRequestType {
     AuthAuthorizeMs,
     /// [`NetcomRequest::AuthVerifyMsResponse`]
     AuthVerifyMsResponse,
-    /// [`NetcomRequest::GetGroupStore`]
-    GetGroupStore,
+    /// [`NetcomRequest::GetSubscriberProvisioning`]
+    GetSubscriberProvisioning,
+    /// [`NetcomRequest::EditSubscriberProvisioning`]
+    EditSubscriberProvisioning,
     /// [`NetcomRequest::GetCcks`]
     GetCcks,
-    /// [`NetcomRequest::GetSubscribers`]
-    GetSubscribers,
+    /// [`NetcomRequest::ListCcks`]
+    ListCcks,
+    /// [`NetcomRequest::GenerateCck`]
+    GenerateCck,
     /// [`NetcomRequest::CustomRequest`], of any `kind`
     CustomRequest,
 }

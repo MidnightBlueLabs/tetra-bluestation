@@ -7,18 +7,21 @@ impl NetcomRequestType {
     pub fn authorization(self) -> Option<NetcomAuthorization> {
         match self {
             NetcomRequestType::GetCapabilities => None,
+            // Each telemetry kind needs its own authorization, checked when subscribing
             NetcomRequestType::TelemetrySubscribe
             | NetcomRequestType::TelemetryUnsubscribe
-            | NetcomRequestType::TelemetryUnsubscribeAll
-            | NetcomRequestType::GetCallStates
-            | NetcomRequestType::GetMsStates
-            | NetcomRequestType::GetConnectivity => Some(NetcomAuthorization::Telemetry),
+            | NetcomRequestType::TelemetryUnsubscribeAll => None,
+            NetcomRequestType::GetCallStates | NetcomRequestType::GetMsStates | NetcomRequestType::GetConnectivity => {
+                Some(NetcomAuthorization::Telemetry)
+            }
             NetcomRequestType::SendSds => Some(NetcomAuthorization::ControlSendSds),
             NetcomRequestType::ControlLst => Some(NetcomAuthorization::ControlLst),
             NetcomRequestType::AuthAuthorizeMs | NetcomRequestType::AuthVerifyMsResponse => Some(NetcomAuthorization::MsAuthQuery),
-            NetcomRequestType::GetGroupStore => Some(NetcomAuthorization::GroupStoreQuery),
+            NetcomRequestType::GetSubscriberProvisioning => Some(NetcomAuthorization::SubscriberProvisioningQuery),
+            NetcomRequestType::EditSubscriberProvisioning | NetcomRequestType::ListCcks | NetcomRequestType::GenerateCck => {
+                Some(NetcomAuthorization::SubscriberProvisioningManage)
+            }
             NetcomRequestType::GetCcks => Some(NetcomAuthorization::CckQuery),
-            NetcomRequestType::GetSubscribers => Some(NetcomAuthorization::SubscriberStoreQuery),
             NetcomRequestType::CustomRequest => Some(NetcomAuthorization::CustomRequest),
         }
     }
@@ -27,10 +30,10 @@ impl NetcomRequestType {
     /// station sends it this request. None if the request is not routed by usage.
     pub fn usage(self) -> Option<NetcomServiceUsage> {
         match self {
-            NetcomRequestType::AuthAuthorizeMs | NetcomRequestType::AuthVerifyMsResponse => Some(NetcomServiceUsage::MsAuthQuery),
-            NetcomRequestType::GetGroupStore => Some(NetcomServiceUsage::GroupStoreQuery),
-            NetcomRequestType::GetCcks => Some(NetcomServiceUsage::CckQuery),
-            NetcomRequestType::GetSubscribers => Some(NetcomServiceUsage::SubscriberStoreQuery),
+            NetcomRequestType::AuthAuthorizeMs
+            | NetcomRequestType::AuthVerifyMsResponse
+            | NetcomRequestType::GetSubscriberProvisioning
+            | NetcomRequestType::GetCcks => Some(NetcomServiceUsage::SubscriberService),
             _ => None,
         }
     }
@@ -38,10 +41,11 @@ impl NetcomRequestType {
     /// Request types the peer must allow to serve the given usage.
     pub fn for_usage(usage: NetcomServiceUsage) -> &'static [NetcomRequestType] {
         match usage {
-            NetcomServiceUsage::MsAuthQuery => &[NetcomRequestType::AuthAuthorizeMs, NetcomRequestType::AuthVerifyMsResponse],
-            NetcomServiceUsage::GroupStoreQuery => &[NetcomRequestType::GetGroupStore],
-            NetcomServiceUsage::CckQuery => &[NetcomRequestType::GetCcks],
-            NetcomServiceUsage::SubscriberStoreQuery => &[NetcomRequestType::GetSubscribers],
+            NetcomServiceUsage::SubscriberService => &[
+                NetcomRequestType::AuthAuthorizeMs,
+                NetcomRequestType::AuthVerifyMsResponse,
+                NetcomRequestType::GetSubscriberProvisioning,
+            ],
         }
     }
 }
@@ -61,9 +65,11 @@ impl NetcomRequest {
             NetcomRequest::GetConnectivity { .. } => NetcomRequestType::GetConnectivity,
             NetcomRequest::AuthAuthorizeMs { .. } => NetcomRequestType::AuthAuthorizeMs,
             NetcomRequest::AuthVerifyMsResponse { .. } => NetcomRequestType::AuthVerifyMsResponse,
-            NetcomRequest::GetGroupStore { .. } => NetcomRequestType::GetGroupStore,
+            NetcomRequest::GetSubscriberProvisioning { .. } => NetcomRequestType::GetSubscriberProvisioning,
+            NetcomRequest::EditSubscriberProvisioning { .. } => NetcomRequestType::EditSubscriberProvisioning,
             NetcomRequest::GetCcks { .. } => NetcomRequestType::GetCcks,
-            NetcomRequest::GetSubscribers { .. } => NetcomRequestType::GetSubscribers,
+            NetcomRequest::ListCcks { .. } => NetcomRequestType::ListCcks,
+            NetcomRequest::GenerateCck { .. } => NetcomRequestType::GenerateCck,
             NetcomRequest::CustomRequest { .. } => NetcomRequestType::CustomRequest,
         }
     }
@@ -83,9 +89,11 @@ impl NetcomRequest {
             | NetcomRequest::GetConnectivity { handle }
             | NetcomRequest::AuthAuthorizeMs { handle, .. }
             | NetcomRequest::AuthVerifyMsResponse { handle, .. }
-            | NetcomRequest::GetGroupStore { handle }
+            | NetcomRequest::GetSubscriberProvisioning { handle, .. }
+            | NetcomRequest::EditSubscriberProvisioning { handle, .. }
             | NetcomRequest::GetCcks { handle }
-            | NetcomRequest::GetSubscribers { handle }
+            | NetcomRequest::ListCcks { handle }
+            | NetcomRequest::GenerateCck { handle }
             | NetcomRequest::CustomRequest { handle, .. } => *handle,
         }
     }
@@ -109,9 +117,11 @@ impl NetcomRequest {
             | NetcomRequest::GetConnectivity { handle }
             | NetcomRequest::AuthAuthorizeMs { handle, .. }
             | NetcomRequest::AuthVerifyMsResponse { handle, .. }
-            | NetcomRequest::GetGroupStore { handle }
+            | NetcomRequest::GetSubscriberProvisioning { handle, .. }
+            | NetcomRequest::EditSubscriberProvisioning { handle, .. }
             | NetcomRequest::GetCcks { handle }
-            | NetcomRequest::GetSubscribers { handle }
+            | NetcomRequest::ListCcks { handle }
+            | NetcomRequest::GenerateCck { handle }
             | NetcomRequest::CustomRequest { handle, .. } => handle,
         }
     }
@@ -140,9 +150,15 @@ impl std::fmt::Debug for NetcomRequest {
             | NetcomRequest::GetCallStates { .. }
             | NetcomRequest::GetMsStates { .. }
             | NetcomRequest::GetConnectivity { .. }
-            | NetcomRequest::GetGroupStore { .. }
             | NetcomRequest::GetCcks { .. }
-            | NetcomRequest::GetSubscribers { .. } => {}
+            | NetcomRequest::ListCcks { .. }
+            | NetcomRequest::GenerateCck { .. } => {}
+            NetcomRequest::GetSubscriberProvisioning { known, .. } => {
+                s.field("known", known);
+            }
+            NetcomRequest::EditSubscriberProvisioning { edit, .. } => {
+                s.field("edit", edit);
+            }
             NetcomRequest::TelemetrySubscribe { kinds, .. } | NetcomRequest::TelemetryUnsubscribe { kinds, .. } => {
                 s.field("kinds", kinds);
             }

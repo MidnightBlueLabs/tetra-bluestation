@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use tetra_core::{SecurityClass, freqs::FreqInfo};
 use tetra_crypto::components::aie;
+use tetra_netcom::protocols::netcom::NetcomServiceUsage;
 
 use crate::bluestation_bs::{
     AieApprovalBinding, CfgCellInfo, CfgNetInfo, CfgNetcom, CfgPhyIo, CfgSecurity, PhyBackend, aie_alg_list, validate_node_id,
@@ -76,6 +77,11 @@ impl StackConfig {
     }
 
     /// One line describing the security configuration, logged at startup.
+    /// A `[[netcom]]` endpoint is configured as the subscriber service
+    pub fn uses_subscriber_service(&self) -> bool {
+        self.netcom.iter().any(|n| n.usage.contains(&NetcomServiceUsage::SubscriberService))
+    }
+
     pub fn security_summary(&self) -> String {
         if self.security.security_class == SecurityClass::Class3 {
             let node_id = self.node_id.as_deref().unwrap_or("?");
@@ -117,8 +123,12 @@ impl StackConfig {
         }
 
         if self.security.security_class == SecurityClass::Class3 {
-            if self.cell.cck.is_none() {
-                return Err("security.security_class = 3 needs a CCK (cell_info.cck_id and cell_info.cck)".to_string());
+            if !self.uses_subscriber_service() {
+                return Err(
+                    "security.security_class = 3 needs a subscriber service, for authentication and the CCK: \
+                     add a [[netcom]] endpoint with usage = [\"SubscriberService\"]"
+                        .to_string(),
+                );
             }
             if self.security.aie_enabled_algs.is_empty() {
                 return Err("security.security_class = 3 needs at least one algorithm in security.aie_enabled_algs".to_string());

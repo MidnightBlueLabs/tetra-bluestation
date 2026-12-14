@@ -17,6 +17,8 @@ pub enum ControlError {
     StoreUnavailable(String),
     Timeout,
     Disconnected,
+    /// No single subscriber service to manage the subscriber provisioning at
+    NoProvisioningAuthority(String),
 }
 
 impl std::fmt::Display for ControlError {
@@ -30,6 +32,7 @@ impl std::fmt::Display for ControlError {
             ControlError::StoreUnavailable(e) => write!(f, "command log unavailable, command not sent: {e}"),
             ControlError::Timeout => write!(f, "no response in time"),
             ControlError::Disconnected => write!(f, "the node disconnected"),
+            ControlError::NoProvisioningAuthority(reason) => f.write_str(reason),
         }
     }
 }

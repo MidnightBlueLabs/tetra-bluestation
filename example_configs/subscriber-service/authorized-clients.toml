@@ -11,11 +11,16 @@
 #                     infra_helper generate-credential --format client
 #   label           OPTIONAL: display name. Default: the username
 #   node_type       What the node is, normally "BaseStation" (required)
-#   authorizations  Queries the node may make (required), a subset of
-#                   ["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"].
-#                   Other queries are refused. CckQuery and SubscriberStoreQuery hand out
-#                   key material: grant them only to nodes that need them. A service
-#                   modified to answer custom requests also accepts "CustomRequest".
+#   authorizations  What the node may do (required), a subset of
+#                     "MsAuthQuery"                   authenticate radios
+#                     "SubscriberProvisioningQuery"   retrieve the subscriber provisioning
+#                                                     (without TEIs) and follow its changes
+#                     "CckQuery"                      retrieve the CCKs (key material)
+#                     "SubscriberProvisioningManage"  edit the provisioning, set keys, list
+#                                                     and generate CCKs (without their keys)
+#                   A base station needs the first two, and CckQuery in security class 3.
+#                   Other requests are refused. A service modified to answer custom
+#                   requests also accepts "CustomRequest".
 #
 # Credentials below are 1000001 / "secret-a". Do not use them in production.
 
@@ -24,4 +29,4 @@ username = "1000001"
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$uCljnK/fHC0nxmUdE5eLjg$kC/fDCGWxrXthoCLRdqHNZShIw1uIbKAUaxfYKmeYcY"
 label = "Site A"
 node_type = "BaseStation"
-authorizations = ["MsAuthQuery", "GroupStoreQuery", "CckQuery"]
+authorizations = ["MsAuthQuery", "SubscriberProvisioningQuery", "CckQuery"]

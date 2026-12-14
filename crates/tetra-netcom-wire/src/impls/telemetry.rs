@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use crate::authorization::NetcomAuthorization;
 use crate::telemetry::{TelemetryEvent, TelemetryEventType};
 
 impl TelemetryEventType {
@@ -16,6 +19,19 @@ impl TelemetryEventType {
             TelemetryEventType::CallState => 2,
             TelemetryEventType::Connectivity => 3,
             TelemetryEventType::Custom => 4,
+            TelemetryEventType::SubscriberProvisioning => 5,
+        }
+    }
+
+    /// Authorization a peer must hold to subscribe to this type.
+    pub fn authorization(self) -> NetcomAuthorization {
+        match self {
+            TelemetryEventType::MsState
+            | TelemetryEventType::SystemState
+            | TelemetryEventType::CallState
+            | TelemetryEventType::Connectivity
+            | TelemetryEventType::Custom => NetcomAuthorization::Telemetry,
+            TelemetryEventType::SubscriberProvisioning => NetcomAuthorization::SubscriberProvisioningQuery,
         }
     }
 }
@@ -34,6 +50,21 @@ impl TelemetryEvent {
             }
             TelemetryEvent::EndpointStateChanged { .. } | TelemetryEvent::InboundSessionChanged { .. } => TelemetryEventType::Connectivity,
             TelemetryEvent::Custom { .. } => TelemetryEventType::Custom,
+            TelemetryEvent::SubscriberProvisioning { .. } => TelemetryEventType::SubscriberProvisioning,
         }
+    }
+}
+
+impl TelemetryEvent {
+    /// This event as a peer holding `authorizations` may see it: TEIs are left out of the
+    /// subscriber provisioning unless the peer may manage it.
+    pub fn for_peer(&self, authorizations: &HashSet<NetcomAuthorization>) -> TelemetryEvent {
+        let mut event = self.clone();
+        if !authorizations.contains(&NetcomAuthorization::SubscriberProvisioningManage)
+            && let TelemetryEvent::SubscriberProvisioning { change: Some(change), .. } = &mut event
+        {
+            change.strip_teis();
+        }
+        event
     }
 }

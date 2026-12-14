@@ -30,7 +30,6 @@ impl NodeProfile {
     /// Capabilities as seen by a peer holding the given authorizations.
     pub fn capabilities_for(&self, peer_authorizations: &HashSet<NetcomAuthorization>) -> NodeCapabilities {
         let authorized = |auth: Option<NetcomAuthorization>| auth.is_none_or(|a| peer_authorizations.contains(&a));
-        let telemetry_allowed = peer_authorizations.contains(&NetcomAuthorization::Telemetry);
         NodeCapabilities {
             node_type: self.node_type,
             version: tetra_core::STACK_VERSION.to_string(),
@@ -41,11 +40,12 @@ impl NodeProfile {
                 .copied()
                 .filter(|r| authorized(r.authorization()))
                 .collect(),
-            allowed_telemetry: if telemetry_allowed {
-                self.supported_telemetry.clone()
-            } else {
-                Vec::new()
-            },
+            allowed_telemetry: self
+                .supported_telemetry
+                .iter()
+                .copied()
+                .filter(|t| peer_authorizations.contains(&t.authorization()))
+                .collect(),
         }
     }
 }

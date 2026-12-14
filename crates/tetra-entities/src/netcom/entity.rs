@@ -4,6 +4,8 @@
 //! - Receive [`NetcomRequest`]s, handle it, and send a [`NetcomResponse`] back to a networked component
 //! - Send [`NetcomRequest`] to request info from a networked component, and after a while, receive a [`NetcomResponse`].
 //! - Submit [`TelemetryEvent`]s for forwarding to a networked telemetry server.
+//! - Receive the [`TelemetryEvent`]s an endpoint pushes and the broker routes to the entity,
+//!   such as the subscriber provisioning updates for MM.
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::collections::HashMap;
@@ -11,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::netcom::telemetry::{SubscriptionRegistry, TelemetrySink, TelemetrySource};
+use tetra_config::bluestation_bs::SharedProvisioningVersion;
 use tetra_core::SharedTdmaTime;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_netcom::protocols::netcom::telemetry::TelemetryEvent;
@@ -24,6 +27,7 @@ pub struct NetcomEntityLink {
     query_resp_rx: Receiver<NetcomResponse>,
     telemetry_tx: Sender<TelemetryEvent>,
     telemetry_registry: Arc<SubscriptionRegistry>,
+    remote_telemetry_rx: Receiver<TelemetryEvent>,
 }
 
 impl NetcomEntityLink {
@@ -34,6 +38,7 @@ impl NetcomEntityLink {
         query_resp_rx: Receiver<NetcomResponse>,
         telemetry_tx: Sender<TelemetryEvent>,
         telemetry_registry: Arc<SubscriptionRegistry>,
+        remote_telemetry_rx: Receiver<TelemetryEvent>,
     ) -> Self {
         Self {
             cmd_rx,
@@ -42,7 +47,14 @@ impl NetcomEntityLink {
             query_resp_rx,
             telemetry_tx,
             telemetry_registry,
+            remote_telemetry_rx,
         }
+    }
+
+    /// Non-blocking: receive telemetry an endpoint pushed for this entity, if any.
+    #[inline]
+    pub fn try_recv_remote_telemetry(&self) -> Option<TelemetryEvent> {
+        self.remote_telemetry_rx.try_recv().ok()
     }
     /// Non-blocking: receive a pending command, if any.
     #[inline]
@@ -109,8 +121,11 @@ impl NetcomEntityLink {
 ///   to be provided in the TetraEntity constructor
 /// - `telemetry_source` is owned solely by the ControlManager; entities push
 ///   into the matching sinks held inside their `NetcomEntityLink`s.
+/// - `remote_telemetry_senders` deliver the telemetry endpoints push to the entity it is for.
 /// - `dl_time` is a mirror of the stack's downlink time, to be attached to the
 ///   stack state by the stack and read by the ControlManager.
+/// - `provisioning_version` is a mirror of the subscriber provisioning version the stack
+///   applied, likewise attached by the stack and reported in `SystemState`.
 pub struct NetcomEntityLinkCollection {
     pub endpoints: HashMap<TetraEntity, NetcomEntityLink>,
     pub cmd_senders: HashMap<TetraEntity, Sender<NetcomRequest>>,
@@ -118,7 +133,9 @@ pub struct NetcomEntityLinkCollection {
     pub query_receivers: HashMap<TetraEntity, Receiver<NetcomRequest>>,
     pub query_resp_senders: HashMap<TetraEntity, Sender<NetcomResponse>>,
     pub telemetry_source: TelemetrySource,
+    pub remote_telemetry_senders: HashMap<TetraEntity, Sender<TelemetryEvent>>,
     pub dl_time: SharedTdmaTime,
+    pub provisioning_version: SharedProvisioningVersion,
 }
 
 // ---------------------------------------------------------------------------

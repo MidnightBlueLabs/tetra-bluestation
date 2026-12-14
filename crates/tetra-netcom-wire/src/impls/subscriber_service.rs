@@ -7,7 +7,6 @@ impl std::fmt::Debug for CckRecord {
         f.debug_struct("CckRecord")
             .field("cck_id", &self.cck_id)
             .field("key", &Redacted)
-            .field("valid_from", &self.valid_from)
             .finish()
     }
 }

@@ -26,6 +26,8 @@
 //! -> AUC_REJECTED if AuC refused the ISSI
 //! -> AUC_FAILURE if AuC answered with an error
 //! -> AUC_TIMEOUT if AuC did not respond within T351
+//!    (for unavailable or timeout: WAIT_FOR_LOCATION_ACCEPT_ACK instead for a class 1
+//!    registration of an MS the subscriber provisioning admits and that has no key)
 //! -> WAIT_FOR_U_AUTH_RESPONSE (AUTH_PHASE1) if AuC sent KS/KS'/RS or Secure
 //!    - send D-AUTHENTICATION DEMAND (RAND1, RS), start T354
 //!
@@ -299,16 +301,14 @@ pub struct AuthFlows {
     state: StackState,
     /// Ciphers a class 3 MS may register with: the approved `security.aie_enabled_algs`
     aie_algs: Vec<AieAlg>,
-    allow_subscriber_service_unavailable: bool,
     flows: HashMap<u32, AuthFlow>,
 }
 
 impl AuthFlows {
-    pub fn new(state: StackState, aie_algs: Vec<AieAlg>, allow_subscriber_service_unavailable: bool) -> Self {
+    pub fn new(state: StackState, aie_algs: Vec<AieAlg>) -> Self {
         Self {
             state,
             aie_algs,
-            allow_subscriber_service_unavailable,
             flows: HashMap::new(),
         }
     }
@@ -668,16 +668,22 @@ impl AuthFlows {
             AuthFailure::AucFailure
         };
         tracing::warn!("ISSI {}: AuC query failed: {}", issi, error.description());
-        if matches!(error, NetErrorType::Unavailable(_) | NetErrorType::Timeout) && self.can_accept_without_auc(&flow) {
+        if matches!(error, NetErrorType::Unavailable(_) | NetErrorType::Timeout) && self.can_accept_without_auc(issi, &flow) {
             return vec![self.send_location_accept(issi, flow, None)];
         }
         vec![self.conclude_failed(issi, flow, failure)]
     }
 
-    fn can_accept_without_auc(&self, flow: &AuthFlow) -> bool {
+    /// With the AuC out of reach, the subscriber provisioning decides on a registration that
+    /// needs no authentication: an MS it admits and that has no key K.
+    fn can_accept_without_auc(&self, issi: u32, flow: &AuthFlow) -> bool {
         // TS 100 392-7 table 4.1 requires authentication for class 3. Never
         // bypass a challenge already issued to the MS or an explicit refusal.
-        self.allow_subscriber_service_unavailable && !flow.requires_dck && matches!(flow.state, AuthFlowState::WaitForAuc { .. })
+        !flow.requires_dck
+            && matches!(flow.state, AuthFlowState::WaitForAuc { .. })
+            && self
+                .state
+                .with_subscriber_provisioning(|p| p.may_register(issi) && !p.has_key(issi))
     }
 
     fn on_auc_unexpected_response(&mut self, response: NetcomResponse) -> Vec<AuthFlowAction> {
@@ -733,7 +739,7 @@ impl AuthFlows {
             if let Some(failure) = timeout {
                 let flow = self.flows.remove(&issi).expect("present");
                 tracing::warn!("ISSI {}: {:?} in {}", issi, failure, flow.state.name());
-                if self.can_accept_without_auc(&flow) {
+                if self.can_accept_without_auc(issi, &flow) {
                     actions.push(self.send_location_accept(issi, flow, None));
                 } else {
                     actions.push(self.conclude_failed(issi, flow, failure));
@@ -1009,11 +1015,38 @@ mod tests {
             let mut links = helpers::build_all_links();
             let state = StackState::new();
             Self {
-                flows: AuthFlows::new(state.clone(), aie::COMPILED_ALGS.to_vec(), false),
+                flows: AuthFlows::new(state.clone(), aie::COMPILED_ALGS.to_vec()),
                 state,
                 queries: MmQueries::new(links.endpoints.remove(&TetraEntity::Mm).unwrap()),
                 query_rx: links.query_receivers.remove(&TetraEntity::Mm).unwrap(),
             }
+        }
+
+        /// Provisions the subscriber service's data: ISSI enabled or not, with a key or not
+        fn provision(&self, enabled: bool, has_key: bool) {
+            use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+                Ms, MsProfile, SubscriberProvisioning, SubscriberProvisioningChange, SubscriberProvisioningVersion,
+            };
+            let mut p = SubscriberProvisioning::new(SubscriberProvisioningVersion {
+                generation: 1,
+                revision: 0,
+            });
+            let profile = MsProfile {
+                id: 1,
+                label: "All".into(),
+                groups: vec![(0, tetra_core::ssiset::MAX_SSI)],
+            };
+            p.apply(SubscriberProvisioningChange::PutMsProfile(profile)).unwrap();
+            let ms = Ms {
+                issi: ISSI,
+                label: None,
+                tei: None,
+                enabled,
+                has_key,
+                profiles: vec![1],
+            };
+            p.apply(SubscriberProvisioningChange::PutMs(ms)).unwrap();
+            self.state.with_subscriber_provisioning_mut(|s| s.replace(p));
         }
 
         fn class3_cell() -> Self {
@@ -1393,6 +1426,7 @@ mod tests {
     #[test]
     fn test_auc_error_is_a_network_failure() {
         let mut h = Harness::new();
+        h.provision(true, true);
         let handle = h.demand(demand(None));
         let actions = h.auc_answers(NetcomResponse::Error {
             handle,
@@ -1402,10 +1436,10 @@ mod tests {
     }
 
     #[test]
-    fn test_allow_unavailable_accepts_initial_query_outage_after_delivery() {
+    fn test_unreachable_auc_leaves_the_decision_to_the_provisioning() {
         for error in [NetErrorType::Unavailable("offline".into()), NetErrorType::Timeout] {
             let mut h = Harness::new();
-            h.flows.allow_subscriber_service_unavailable = true;
+            h.provision(true, false);
             let handle = h.demand(demand(None));
             let actions = h.auc_answers(NetcomResponse::Error { handle, error });
             assert!(!h.registered());
@@ -1423,28 +1457,38 @@ mod tests {
         }
 
         let mut h = Harness::new();
-        h.flows.allow_subscriber_service_unavailable = true;
+        h.provision(true, false);
         h.demand(demand(None));
         let actions = h.flows.on_timer_tick(Instant::now() + AUC_RESPONSE_TIME);
         complete_accept(&mut h, &actions[0]);
         assert!(h.registered());
+
+        // Not without the AuC: an MS that must authenticate, or one the provisioning refuses
+        for (enabled, has_key) in [(true, true), (false, false)] {
+            let mut h = Harness::new();
+            h.provision(enabled, has_key);
+            let handle = h.demand(demand(None));
+            let actions = h.auc_answers(NetcomResponse::Error {
+                handle,
+                error: NetErrorType::Timeout,
+            });
+            expect_reject(&actions[0], RejectCause::NetworkFailure);
+        }
     }
 
     #[test]
-    fn test_allow_unavailable_does_not_bypass_refusal_or_invalid_query() {
+    fn test_unreachable_auc_does_not_bypass_refusal_or_invalid_query() {
         for error in [
             NetErrorType::Unauthorized,
             NetErrorType::InvalidCommand("bad".into()),
             NetErrorType::InvalidArgument("bad".into()),
         ] {
             let mut h = Harness::new();
-            h.flows.allow_subscriber_service_unavailable = true;
             let handle = h.demand(demand(None));
             let actions = h.auc_answers(NetcomResponse::Error { handle, error });
             expect_reject(&actions[0], RejectCause::NetworkFailure);
         }
         let mut h = Harness::new();
-        h.flows.allow_subscriber_service_unavailable = true;
         let handle = h.demand(demand(None));
         let actions = h.auc_answers(NetcomResponse::AuthAuthorizeMs {
             handle,
@@ -1455,10 +1499,9 @@ mod tests {
     }
 
     #[test]
-    fn test_allow_unavailable_does_not_bypass_class3() {
+    fn test_unreachable_auc_does_not_bypass_class3() {
         tetra_crypto::require_aie!(Tea2);
         let mut h = Harness::class3_cell();
-        h.flows.allow_subscriber_service_unavailable = true;
         let handle = h.demand(demand(Some(class3_params())));
         let actions = h.auc_answers(NetcomResponse::Error {
             handle,
@@ -1468,9 +1511,8 @@ mod tests {
     }
 
     #[test]
-    fn test_allow_unavailable_does_not_bypass_started_authentication() {
+    fn test_unreachable_auc_does_not_bypass_started_authentication() {
         let mut h = Harness::new();
-        h.flows.allow_subscriber_service_unavailable = true;
         h.challenged();
         let actions = h.flows.on_timer_tick(Instant::now() + Duration::from_secs(60));
         expect_reject(&actions[0], RejectCause::AuthenticationFailure);
@@ -1478,7 +1520,6 @@ mod tests {
 
         for error in [Some(NetErrorType::Unavailable("offline".into())), Some(NetErrorType::Timeout), None] {
             let mut h = Harness::new();
-            h.flows.allow_subscriber_service_unavailable = true;
             h.auc_authorizes(Some(AuthData::Secure {
                 rs: [1; 10],
                 rand1: [2; 10],
@@ -1498,6 +1539,7 @@ mod tests {
     #[test]
     fn test_auc_timeout_drops_flow_immediately() {
         let mut h = Harness::new();
+        h.provision(true, true);
         h.demand(demand(None));
         let now = Instant::now();
         assert!(h.flows.on_timer_tick(now).is_empty());
@@ -1570,7 +1612,6 @@ mod tests {
     #[test]
     fn test_wrong_res1_fails_authentication() {
         let mut h = Harness::new();
-        h.flows.allow_subscriber_service_unavailable = true;
         let ms = h.challenged();
 
         let actions = h
@@ -1949,7 +1990,7 @@ mod tests {
         for allowed in [AieAlg::Tea1, AieAlg::Tea2, AieAlg::Tea3] {
             for ksg_number in 0..=15 {
                 let mut h = Harness::class3_cell();
-                h.flows = AuthFlows::new(h.state.clone(), vec![allowed], false);
+                h.flows = AuthFlows::new(h.state.clone(), vec![allowed]);
                 let mut cp = class3_params();
                 cp.ksg_number = ksg_number;
                 if ksg_number == allowed.to_pdu_ksg_number() {
@@ -1992,7 +2033,7 @@ mod tests {
         let enabled = [AieAlg::Tea1, AieAlg::Tea3];
         for alg in [AieAlg::Tea1, AieAlg::Tea2, AieAlg::Tea3] {
             let mut h = Harness::class3_cell();
-            h.flows = AuthFlows::new(h.state.clone(), enabled.to_vec(), false);
+            h.flows = AuthFlows::new(h.state.clone(), enabled.to_vec());
             let mut cp = class3_params();
             cp.ksg_number = alg.to_pdu_ksg_number();
             if enabled.contains(&alg) {

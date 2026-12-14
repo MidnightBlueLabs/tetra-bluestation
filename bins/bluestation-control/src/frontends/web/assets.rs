@@ -52,6 +52,7 @@ pub const ASSETS: &[Asset] = &[
     asset!("/assets/components/connectivity.js", "components/connectivity.js", JS, false),
     asset!("/assets/components/graph.js", "components/graph.js", JS, false),
     asset!("/assets/components/event_summary.js", "components/event_summary.js", JS, false),
+    asset!("/assets/components/provisioning.js", "components/provisioning.js", JS, false),
     asset!("/assets/views/registry.js", "views/registry.js", JS, false),
     asset!("/assets/views/overview.js", "views/overview.js", JS, false),
     asset!("/assets/views/node.js", "views/node.js", JS, false),
@@ -61,6 +62,7 @@ pub const ASSETS: &[Asset] = &[
     asset!("/assets/views/generic.js", "views/generic.js", JS, false),
     asset!("/assets/views/history.js", "views/history.js", JS, false),
     asset!("/assets/views/calls.js", "views/calls.js", JS, false),
+    asset!("/assets/views/provisioning.js", "views/provisioning.js", JS, false),
 ];
 
 pub const LOGIN_PAGE: &str = include_str!("static/login.html");

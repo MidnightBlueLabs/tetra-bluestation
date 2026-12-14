@@ -2,8 +2,10 @@
 //!
 //! On connect it asks for the node's capabilities; once identified, it subscribes to every
 //! telemetry kind the node allows and fetches the snapshots that seed the node's state, then
-//! marks the node live. Afterwards it relays core requests to the node and feeds responses and
-//! telemetry back into the core.
+//! marks the node live. From a subscriber service it also retrieves the subscriber provisioning,
+//! again whenever its telemetry shows the core's mirror fell behind, and the CCK list.
+//! Afterwards it relays core requests to the node and feeds responses and telemetry back into
+//! the core.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,11 +23,13 @@ use tracing::{debug, warn};
 
 use crate::core::link::{LinkRx, next_handle};
 use crate::core::state::AspectKind;
+use crate::core::state::provisioning::ProvisioningFetch;
 use crate::core::{ControlCore, SessionHandle};
 
 enum BootstrapStep {
     Subscribe(Vec<TelemetryEventType>),
     Snapshot,
+    Provisioning,
 }
 
 pub struct NodeSession {
@@ -37,6 +41,8 @@ pub struct NodeSession {
     capabilities_sent: bool,
     /// Outstanding bootstrap requests; bounded by the number of bootstrap steps
     bootstrap: HashMap<u32, BootstrapStep>,
+    /// Handle of the subscriber provisioning fetch in flight after the bootstrap
+    provisioning_fetch: Option<u32>,
     live: bool,
 }
 
@@ -50,6 +56,7 @@ impl NodeSession {
             capabilities_handle: None,
             capabilities_sent: false,
             bootstrap: HashMap::new(),
+            provisioning_fetch: None,
             live: false,
         }
     }
@@ -94,7 +101,35 @@ impl NodeSession {
             self.bootstrap.insert(h, BootstrapStep::Snapshot);
             out.push(NetcomMessage::Request(request));
         }
+        if let Some(fetch) = plan.provisioning {
+            let h = next_handle();
+            self.bootstrap.insert(h, BootstrapStep::Provisioning);
+            out.push(NetcomMessage::Request(NetcomRequest::GetSubscriberProvisioning {
+                handle: h,
+                known: fetch.known,
+            }));
+        }
+        if plan.list_ccks {
+            let h = next_handle();
+            self.bootstrap.insert(h, BootstrapStep::Snapshot);
+            out.push(NetcomMessage::Request(NetcomRequest::ListCcks { handle: h }));
+        }
         self.check_live(handle);
+    }
+
+    fn on_provisioning(&mut self, handle: &SessionHandle, resp: NetcomResponse, out: &mut Vec<NetcomMessage>) {
+        if let Some(fetch) = self.core.on_provisioning(handle, resp) {
+            self.fetch_provisioning(fetch, out);
+        }
+    }
+
+    fn fetch_provisioning(&mut self, fetch: ProvisioningFetch, out: &mut Vec<NetcomMessage>) {
+        let h = next_handle();
+        self.provisioning_fetch = Some(h);
+        out.push(NetcomMessage::Request(NetcomRequest::GetSubscriberProvisioning {
+            handle: h,
+            known: fetch.known,
+        }));
     }
 
     fn check_live(&mut self, handle: &SessionHandle) {
@@ -146,16 +181,21 @@ impl ConnectionHandler for NodeSession {
                     self.capabilities_handle = None;
                     return self.on_capabilities(&handle, resp, out);
                 }
+                if self.provisioning_fetch == Some(h) {
+                    self.provisioning_fetch = None;
+                    return self.on_provisioning(&handle, resp, out);
+                }
                 if let Some(step) = self.bootstrap.remove(&h) {
-                    match (step, &resp) {
-                        (BootstrapStep::Subscribe(kinds), NetcomResponse::Ok { .. }) => self.core.subscribed(&handle, &kinds),
-                        (BootstrapStep::Subscribe(_), other) => {
-                            self.core.alert(&handle, format!("telemetry subscription refused: {other:?}"))
-                        }
-                        (BootstrapStep::Snapshot, NetcomResponse::Error { error, .. }) => {
-                            self.core.alert(&handle, format!("snapshot refused: {error:?}"))
-                        }
-                        (BootstrapStep::Snapshot, _) => self.core.on_response(&handle, &resp),
+                    match step {
+                        BootstrapStep::Provisioning => self.on_provisioning(&handle, resp, out),
+                        BootstrapStep::Subscribe(kinds) => match resp {
+                            NetcomResponse::Ok { .. } => self.core.subscribed(&handle, &kinds),
+                            other => self.core.alert(&handle, format!("telemetry subscription refused: {other:?}")),
+                        },
+                        BootstrapStep::Snapshot => match resp {
+                            NetcomResponse::Error { error, .. } => self.core.alert(&handle, format!("snapshot refused: {error:?}")),
+                            resp => self.core.on_response(&handle, &resp),
+                        },
                     }
                     return self.check_live(&handle);
                 }
@@ -178,7 +218,11 @@ impl ConnectionHandler for NodeSession {
                     error: NetErrorType::InvalidCommand(format!("{:?} is not supported by this node", req.get_type())),
                 }));
             }
-            NetcomMessage::Telemetry(event) => self.core.on_telemetry(&handle, event),
+            NetcomMessage::Telemetry(event) => {
+                if let Some(fetch) = self.core.on_telemetry(&handle, event) {
+                    self.fetch_provisioning(fetch, out);
+                }
+            }
         }
     }
 
@@ -212,12 +256,19 @@ mod tests {
     use std::sync::Arc;
 
     use tetra_netcom::protocols::netcom::node::NodeCapabilities;
+    use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+        SubscriberProvisioning, SubscriberProvisioningChange, SubscriberProvisioningEdit, SubscriberProvisioningSnapshot,
+        SubscriberProvisioningVersion, TgProfile,
+    };
+    use tetra_netcom::protocols::netcom::subscriber_service::CckInfo;
     use tetra_netcom::protocols::netcom::telemetry::{SystemState, TelemetryEvent};
+    use tetra_netcom::protocols::netcom::tetra::AieAlg;
 
     use super::*;
     use crate::core::action::{Action, Origin};
     use crate::core::error::ControlError;
     use crate::core::event::{BusItem, CommandStatus, EventKind};
+    use crate::core::provisioning::SyncState;
     use crate::core::registry::{Freshness, NodeStatus, SessionPhase};
     use crate::core::store::testing::RecordingStore;
     use crate::core::store::{StoredNode, WriteOp};
@@ -246,6 +297,10 @@ mod tests {
     }
 
     fn system_state() -> TelemetryEvent {
+        system_state_applying(None)
+    }
+
+    fn system_state_applying(subscriber_provisioning: Option<SubscriberProvisioningVersion>) -> TelemetryEvent {
         TelemetryEvent::SystemState(SystemState {
             ts_unix_ms: 0,
             tdma_time: None,
@@ -257,7 +312,83 @@ mod tests {
             proc_rss_bytes: 0,
             mem_total_bytes: 0,
             mem_available_bytes: 0,
+            subscriber_provisioning,
         })
+    }
+
+    fn v(revision: u64) -> SubscriberProvisioningVersion {
+        SubscriberProvisioningVersion { generation: 1, revision }
+    }
+
+    fn provisioning_snapshot(version: SubscriberProvisioningVersion) -> SubscriberProvisioningSnapshot {
+        SubscriberProvisioning::new(version).to_snapshot()
+    }
+
+    fn put_tg(gssi: u32) -> Option<SubscriberProvisioningChange> {
+        Some(SubscriberProvisioningChange::PutTgProfile(TgProfile {
+            gssi,
+            label: format!("TG{gssi}"),
+            encryption: None,
+            etee: false,
+            enabled: true,
+        }))
+    }
+
+    fn provisioning_telemetry(version: SubscriberProvisioningVersion, change: Option<SubscriberProvisioningChange>) -> NetcomMessage {
+        NetcomMessage::Telemetry(TelemetryEvent::SubscriberProvisioning { version, change })
+    }
+
+    /// A subscriber service that grants the control service what its remote-servers entry should.
+    fn ss_caps(boot_id: u64) -> NodeCapabilities {
+        NodeCapabilities {
+            node_type: NodeType::SubscriberService,
+            version: "0.7.0".into(),
+            boot_id,
+            allowed_requests: vec![
+                NetcomRequestType::GetCapabilities,
+                NetcomRequestType::TelemetrySubscribe,
+                NetcomRequestType::GetConnectivity,
+                NetcomRequestType::GetSubscriberProvisioning,
+                NetcomRequestType::EditSubscriberProvisioning,
+                NetcomRequestType::ListCcks,
+                NetcomRequestType::GenerateCck,
+            ],
+            allowed_telemetry: vec![
+                TelemetryEventType::SystemState,
+                TelemetryEventType::Connectivity,
+                TelemetryEventType::SubscriberProvisioning,
+            ],
+        }
+    }
+
+    fn provisioning_fetch(out: Vec<NetcomMessage>) -> (u32, Option<SubscriberProvisioningVersion>) {
+        match out.as_slice() {
+            [NetcomMessage::Request(NetcomRequest::GetSubscriberProvisioning { handle, known })] => (*handle, *known),
+            other => panic!("expected one provisioning fetch, got {other:?}"),
+        }
+    }
+
+    fn provisioning_answer(handle: u32, version: SubscriberProvisioningVersion) -> NetcomMessage {
+        NetcomMessage::Response(NetcomResponse::SubscriberProvisioning {
+            handle,
+            snapshot: Some(provisioning_snapshot(version)),
+            aie_algs: vec![AieAlg::Tea2],
+        })
+    }
+
+    fn sync(core: &ControlCore, key: &str) -> SyncState {
+        core.node(key).unwrap().summary.provisioning.unwrap().state
+    }
+
+    /// Waits for the request the session sends for an action executed on another thread.
+    fn next_request(peer: &mut Peer) -> NetcomRequest {
+        for _ in 0..200 {
+            if let Some(NetcomMessage::Request(req)) = peer.poll().pop() {
+                return req;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no request sent");
     }
 
     /// Drives a session the way the netcom server would.
@@ -305,6 +436,18 @@ mod tests {
                         brew: None,
                         netcom: vec![],
                         inbound: vec![],
+                    },
+                    NetcomRequest::GetSubscriberProvisioning { known: None, .. } => NetcomResponse::SubscriberProvisioning {
+                        handle,
+                        snapshot: Some(provisioning_snapshot(v(0))),
+                        aie_algs: vec![AieAlg::Tea2],
+                    },
+                    NetcomRequest::ListCcks { .. } => NetcomResponse::CckList {
+                        handle,
+                        ccks: vec![CckInfo {
+                            cck_id: 7,
+                            created_unix_ms: 1,
+                        }],
                     },
                     other => panic!("unexpected bootstrap request {other:?}"),
                 };
@@ -381,7 +524,7 @@ mod tests {
         let detail = core.node("sub").unwrap();
         assert_eq!(detail.summary.status, NodeStatus::Online { phase: SessionPhase::Live });
         assert_eq!(detail.connectivity.freshness, Freshness::Live);
-        assert!(matches!(detail.kind, KindView::SubscriberService));
+        assert!(matches!(detail.kind, KindView::SubscriberService { provisioning: None, .. }));
     }
 
     #[test]
@@ -725,5 +868,159 @@ mod tests {
             peer.send(NetcomMessage::Request(NetcomRequest::GetMsStates { handle: 4 })).pop(),
             Some(NetcomMessage::Response(NetcomResponse::Error { handle: 4, .. }))
         ));
+    }
+
+    #[test]
+    fn subscriber_provisioning_is_mirrored_followed_and_compared() {
+        let core = core_with(
+            Arc::default(),
+            &[declared("sub", NodeType::SubscriberService), declared("bs1", NodeType::BaseStation)],
+        );
+        let mut sub = Peer::connect(&core, Some("sub"));
+        sub.bootstrap(ss_caps(1));
+        assert_eq!(status(&core, "sub"), NodeStatus::Online { phase: SessionPhase::Live });
+        let view = core.provisioning();
+        assert_eq!((view.source.as_deref(), view.version, view.error), (Some("sub"), Some(v(0)), None));
+        assert_eq!(view.ccks.map(|c| c[0].cck_id), Some(7));
+        assert!(view.edit_error.is_none() && view.can_generate_cck);
+
+        assert!(sub.send(provisioning_telemetry(v(1), put_tg(100))).is_empty(), "applied in order");
+        assert_eq!(core.provisioning().tg_profiles.len(), 1);
+
+        // A gap: fetch again from what the mirror holds; a newer announcement meanwhile makes
+        // the answer outdated, so it is fetched once more.
+        let (handle, known) = provisioning_fetch(sub.send(provisioning_telemetry(v(3), put_tg(300))));
+        assert_eq!(known, Some(v(1)));
+        assert!(sub.send(provisioning_telemetry(v(4), None)).is_empty(), "one fetch at a time");
+        let (handle, known) = provisioning_fetch(sub.send(provisioning_answer(handle, v(3))));
+        assert_eq!(known, Some(v(3)));
+        assert!(sub.send(provisioning_answer(handle, v(4))).is_empty());
+        assert_eq!(core.provisioning().version, Some(v(4)));
+
+        let mut bs = Peer::connect(&core, Some("bs1"));
+        bs.bootstrap(bs_caps(2));
+        assert_eq!(sync(&core, "bs1"), SyncState::Unknown, "no SystemState yet");
+        bs.send(NetcomMessage::Telemetry(system_state_applying(Some(v(4)))));
+        assert_eq!(sync(&core, "bs1"), SyncState::InSync);
+        bs.send(NetcomMessage::Telemetry(system_state_applying(Some(v(2)))));
+        assert_eq!(sync(&core, "bs1"), SyncState::Behind);
+        assert_eq!(core.provisioning().base_stations[0].sync.applied, Some(v(2)));
+        bs.send(NetcomMessage::Telemetry(system_state_applying(None)));
+        assert_eq!(sync(&core, "bs1"), SyncState::NotProvisioned);
+        bs.send(NetcomMessage::Telemetry(system_state_applying(Some(v(4)))));
+
+        // The mirror lives only as long as the session.
+        sub.session.on_disconnected(&SessionEnd::ClosedByPeer);
+        let view = core.provisioning();
+        assert!(view.version.is_none() && view.ccks.is_none() && view.error.is_some());
+        assert_eq!(sync(&core, "bs1"), SyncState::Unknown, "nothing to compare with");
+    }
+
+    #[test]
+    fn provisioning_actions_go_to_the_single_authority_without_logging_keys() {
+        let store = Arc::new(RecordingStore::default());
+        let core = core_with(
+            store.clone(),
+            &[
+                declared("sub1", NodeType::SubscriberService),
+                declared("sub2", NodeType::SubscriberService),
+            ],
+        );
+        let set_key = Action::EditSubscriberProvisioning {
+            edit: SubscriberProvisioningEdit::SetMsKey {
+                issi: 1001,
+                key: Some([0x5A; 16]),
+            },
+        };
+        assert!(matches!(
+            core.execute_provisioning(set_key.clone(), web_origin()),
+            Err(ControlError::NoProvisioningAuthority(_))
+        ));
+
+        let mut sub1 = Peer::connect(&core, Some("sub1"));
+        sub1.bootstrap(ss_caps(1));
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || worker_core.execute_provisioning(set_key, web_origin()));
+        let request = next_request(&mut sub1);
+        assert!(matches!(
+            request,
+            NetcomRequest::EditSubscriberProvisioning {
+                edit: SubscriberProvisioningEdit::SetMsKey { key: Some(_), .. },
+                ..
+            }
+        ));
+        sub1.send(NetcomMessage::Response(NetcomResponse::SubscriberProvisioningEdited {
+            handle: request.get_handle(),
+            version: v(1),
+        }));
+        assert_eq!(worker.join().unwrap().unwrap().status, CommandStatus::Ok);
+        assert_eq!(
+            store.commands.lock().unwrap()[0].action,
+            r#"{"type":"edit_subscriber_provisioning","edit":{"SetMsKey":{"issi":1001,"key_set":true}}}"#
+        );
+
+        // GenerateCck answers with the new list, which replaces the one shown.
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || worker_core.execute_provisioning(Action::GenerateCck, web_origin()));
+        let request = next_request(&mut sub1);
+        assert!(matches!(request, NetcomRequest::GenerateCck { .. }));
+        let ccks = (7..=8).map(|cck_id| CckInfo {
+            cck_id,
+            created_unix_ms: 1,
+        });
+        sub1.send(NetcomMessage::Response(NetcomResponse::CckList {
+            handle: request.get_handle(),
+            ccks: ccks.collect(),
+        }));
+        worker.join().unwrap().unwrap();
+        assert_eq!(core.provisioning().ccks.unwrap().len(), 2);
+
+        // A second subscriber service that allows editing: nothing goes anywhere.
+        let mut sub2 = Peer::connect(&core, Some("sub2"));
+        sub2.bootstrap(ss_caps(2));
+        let refused = core.execute_provisioning(Action::GenerateCck, web_origin()).unwrap_err();
+        assert!(refused.to_string().contains("sub1, sub2"), "{refused}");
+        assert!(matches!(
+            core.execute("sub1", Action::GenerateCck, web_origin()),
+            Err(ControlError::NoProvisioningAuthority(_))
+        ));
+        assert!(sub1.poll().is_empty() && sub2.poll().is_empty());
+        let view = core.provisioning();
+        assert!(view.edit_error.is_some() && view.error.is_some() && view.version.is_none());
+        assert!(!view.can_generate_cck);
+        let refusals: Vec<(String, String)> = store
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Command(r) if r.status == CommandStatus::Rejected => Some((r.node_key.clone(), r.request_type.clone())),
+                _ => None,
+            })
+            .collect();
+        let refusal = |key: &str, request: &str| (key.to_string(), request.to_string());
+        assert_eq!(
+            refusals,
+            [
+                // Without a connected subscriber service: at every known one
+                refusal("sub1", "EditSubscriberProvisioning"),
+                refusal("sub2", "EditSubscriberProvisioning"),
+                // With two: at both contenders, and at the node asked directly
+                refusal("sub1", "GenerateCck"),
+                refusal("sub2", "GenerateCck"),
+                refusal("sub1", "GenerateCck"),
+            ]
+        );
+        let logged: String = store
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Command(r) => Some(r.action.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(logged.contains(r#""key_set":true"#) && !logged.contains("90,"), "{logged}");
     }
 }

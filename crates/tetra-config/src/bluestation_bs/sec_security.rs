@@ -227,34 +227,6 @@ pub fn write_aie_approval_to_file(path: &Path, binding: &AieApprovalBinding) -> 
     fs::write(path, doc.to_string()).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
-/// Remove `[security] aie_approval` from the base station config file at `path`, keeping its other
-/// contents and comments. Returns whether there was an approval to remove.
-pub fn revoke_aie_approval_in_file(path: &Path) -> Result<bool, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut doc: DocumentMut = text.parse().map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))?;
-    let removed = doc
-        .get_mut("security")
-        .and_then(Item::as_table_mut)
-        .is_some_and(|security| security.remove("aie_approval").is_some());
-    if removed {
-        fs::write(path, doc.to_string()).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-    }
-    Ok(removed)
-}
-
-/// Set `[security] security_class` in the base station config file at `path`, keeping its other
-/// contents and comments. Returns whether the file changed.
-pub fn set_security_class_in_file(path: &Path, class: u8) -> Result<bool, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut doc: DocumentMut = text.parse().map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))?;
-    write_security_class(&mut doc, class);
-    let changed = doc.to_string() != text;
-    if changed {
-        fs::write(path, doc.to_string()).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-    }
-    Ok(changed)
-}
-
 /// Set `[security] security_class` in a base station config.
 pub fn write_security_class(doc: &mut DocumentMut, class: u8) {
     if !doc.get("security").is_some_and(Item::is_table) {

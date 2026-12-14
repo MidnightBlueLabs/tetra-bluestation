@@ -1,17 +1,17 @@
 mod common;
 
-use tetra_config::bluestation_bs::{GroupStore, StackMode};
+use tetra_config::bluestation_bs::{StackMode, StackState};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{AieAlg, BitBuffer, SecurityClass, SsiType, TdmaTime, TetraAddress, debug};
 use tetra_crypto::components::aie::keys::{Cck, Dck};
 use tetra_entities::cmce::components::circuit_mgr::{CircuitMgr, CircuitRequest};
 use tetra_netcom::protocols::netcom::convert::ToWire;
-use tetra_netcom::protocols::netcom::subscriber_service::GroupRecord;
 use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
 use tetra_pdus::cmce::enums::party_type_identifier::PartyTypeIdentifier;
 use tetra_pdus::cmce::enums::transmission_grant::TransmissionGrant;
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
 use tetra_pdus::cmce::pdus::d_release::DRelease;
+use tetra_pdus::cmce::pdus::d_setup::DSetup;
 use tetra_pdus::cmce::pdus::d_tx_granted::DTxGranted;
 use tetra_pdus::cmce::pdus::u_disconnect::UDisconnect;
 use tetra_pdus::cmce::pdus::u_setup::USetup;
@@ -77,6 +77,7 @@ fn test_private_release_waits_for_both_radios() {
                 origin_brew_uuid: None,
                 floor: (!duplex).then_some(TEST_ISSI),
                 aie: None,
+                etee: false,
             })
             .unwrap();
         let call = circuits.get_circuit_by_callid(call_id).unwrap();
@@ -171,13 +172,18 @@ fn register_subscriber(test: &mut ComponentTest, issi: u32, gssi: u32) {
 
 /// Helper: build a U-SETUP SAP message for a group call.
 fn build_u_setup_msg(calling_issi: u32, dest_gssi: u32) -> SapMsg {
+    build_u_setup_msg_etee(calling_issi, dest_gssi, false)
+}
+
+/// A U-SETUP to a group, end-to-end encrypted if `etee`
+fn build_u_setup_msg_etee(calling_issi: u32, dest_gssi: u32, etee: bool) -> SapMsg {
     let u_setup = USetup {
         area_selection: 0,
         hook_method_selection: false,
         simplex_duplex_selection: false,
         basic_service_information: BasicServiceInformation {
             circuit_mode_type: CircuitModeType::TchS,
-            etee_encryption_flag: false,
+            etee_encryption_flag: etee,
             communication_type: CommunicationType::P2mp,
             slots_per_frame: None,
             speech_service: Some(0),
@@ -430,11 +436,47 @@ fn setup_class3_group(test: &ComponentTest, group_alg: Option<AieAlg>) {
         });
         cs.class_switch(SecurityClass::Class3).unwrap();
     });
-    test.state.set_groups(GroupStore::from_records(vec![GroupRecord {
-        gssi: TEST_GSSI,
+    provision_group(&test.state, TEST_GSSI, group_alg);
+}
+
+/// Gives the stack the provisioning of the subscriber service, with a talkgroup profile for
+/// `gssi` requiring `alg`, an unknown-MS profile for every group, and every ISSI admitted
+fn provision_group(state: &StackState, gssi: u32, alg: Option<AieAlg>) {
+    provision_group_etee(state, gssi, alg, false);
+}
+
+/// As [`provision_group`], with the group end-to-end encrypted if `etee`
+fn provision_group_etee(state: &StackState, gssi: u32, alg: Option<AieAlg>, etee: bool) {
+    use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+        MsProfile, SubscriberProvisioning, SubscriberProvisioningChange, SubscriberProvisioningVersion, TgEncryption, TgProfile,
+    };
+    let mut p = SubscriberProvisioning::new(SubscriberProvisioningVersion {
+        generation: 1,
+        revision: 0,
+    });
+    let profile = TgProfile {
+        gssi,
         label: "test".to_string(),
-        aie_alg: group_alg.to_wire(),
-    }]));
+        encryption: alg.map(|alg| TgEncryption {
+            alg: alg.to_wire(),
+            gck_n: None,
+        }),
+        etee,
+        enabled: true,
+    };
+    let everything = MsProfile {
+        id: 1,
+        label: "All".to_string(),
+        groups: vec![(0, tetra_core::ssiset::MAX_SSI)],
+    };
+    for change in [
+        SubscriberProvisioningChange::PutTgProfile(profile),
+        SubscriberProvisioningChange::PutMsProfile(everything),
+        SubscriberProvisioningChange::SetUnknownMsProfile { id: Some(1) },
+    ] {
+        p.apply(change).unwrap();
+    }
+    state.with_subscriber_provisioning_mut(|s| s.replace(p));
 }
 
 /// Registers an MS with the given negotiated cipher and attaches it to TEST_GSSI.
@@ -511,8 +553,7 @@ fn test_group_call_rejected_on_cipher_mismatch() {
     }
 }
 
-/// A group without a cipher, an unknown group, a group with an unimplemented cipher, or a group in
-/// a cell without CCK, is called in clear.
+/// A group without a cipher is called in clear, as is any group without a subscriber service.
 #[test]
 fn test_group_call_in_clear() {
     // Group without cipher
@@ -521,21 +562,180 @@ fn test_group_call_in_clear() {
     seed_encrypted_group_member(&test, TEST_ISSI, Some(AieAlg::Tea2));
     assert_eq!(start_group_call(&mut test, TEST_ISSI).0, Some(None));
 
-    // Group unknown to the group store
+    // No subscriber service: every group is clear
     let mut test = new_cmce_test();
     seed_encrypted_group_member(&test, TEST_ISSI, None);
     assert_eq!(start_group_call(&mut test, TEST_ISSI).0, Some(None));
+}
 
+/// A group whose cipher the cell can't provide, because it is not implemented or the cell is not
+/// in class 3, is never called in clear: the setup is rejected.
+#[test]
+fn test_group_call_rejected_when_the_cell_lacks_the_cipher() {
     // Group with a cipher that is not implemented
     let mut test = new_cmce_test();
     setup_class3_group(&test, Some(AieAlg::Tea4));
     seed_encrypted_group_member(&test, TEST_ISSI, Some(AieAlg::Tea2));
-    assert_eq!(start_group_call(&mut test, TEST_ISSI).0, Some(None));
+    let (aie, releases) = start_group_call(&mut test, TEST_ISSI);
+    assert_eq!(aie, None);
+    assert_eq!(releases[0].disconnect_cause, DisconnectCause::RequestedServiceNotAvailable);
 
-    // Group with a cipher, but no CCK in use outside class 3
+    // Group with a cipher in a class 1 cell
     let mut test = new_cmce_test();
     setup_class3_group(&test, Some(AieAlg::Tea2));
     test.state.with_crypto_state(|cs| cs.class_switch(SecurityClass::Class1).unwrap());
     seed_encrypted_group_member(&test, TEST_ISSI, None);
-    assert_eq!(start_group_call(&mut test, TEST_ISSI).0, Some(None));
+    let (aie, releases) = start_group_call(&mut test, TEST_ISSI);
+    assert_eq!(aie, None);
+    assert_eq!(releases[0].disconnect_cause, DisconnectCause::CalledPartyRequiresEncryption);
+}
+
+/// A caller may only call groups the subscriber provisioning allows it.
+#[test]
+fn test_group_call_rejected_for_a_group_the_caller_may_not_use() {
+    let mut test = new_cmce_test();
+    provision_group(&test.state, TEST_GSSI + 1, None);
+    seed_encrypted_group_member(&test, TEST_ISSI, None);
+    let (aie, releases) = start_group_call(&mut test, TEST_ISSI);
+    assert_eq!(aie, None, "TEST_GSSI has no talkgroup profile");
+    assert_eq!(releases[0].disconnect_cause, DisconnectCause::NotAllowedTrafficCase);
+}
+
+/// Starts an end-to-end encrypted (`etee`) or clear group call from TEST_ISSI to TEST_GSSI.
+/// Returns whether a call was set up and, if so, whether it and its group D-SETUP are end-to-end
+/// encrypted, and the D-RELEASE PDUs sent to the caller.
+fn start_etee_group_call(test: &mut ComponentTest, etee: bool) -> (Option<(bool, bool)>, Vec<DRelease>) {
+    seed_encrypted_group_member(test, TEST_ISSI, None);
+    test.submit_message(build_u_setup_msg_etee(TEST_ISSI, TEST_GSSI, etee));
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+    let pdus = |ssi: u32| -> Vec<BitBuffer> {
+        msgs.iter()
+            .filter_map(|msg| match &msg.msg {
+                SapMsgInner::LcmcMleUnitdataReq(prim) if msg.dest == TetraEntity::Mle && prim.main_address.ssi == ssi => {
+                    let mut sdu = prim.sdu.clone();
+                    sdu.seek(0);
+                    Some(sdu)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let releases = pdus(TEST_ISSI)
+        .iter_mut()
+        .filter_map(|sdu| DRelease::from_bitbuf(sdu).ok())
+        .collect();
+    let d_setup = pdus(TEST_GSSI).iter_mut().find_map(|sdu| DSetup::from_bitbuf(sdu).ok());
+    let call = test.state.with_circuits(|c| {
+        c.get_circuits()
+            .values()
+            .find(|x| x.callee == TEST_GSSI)
+            .map(|x| x.is_etee_encrypted)
+    });
+    let call = call.map(|circuit_etee| {
+        let setup_etee = d_setup.expect("group D-SETUP").basic_service_information.etee_encryption_flag;
+        (circuit_etee, setup_etee)
+    });
+    (call, releases)
+}
+
+/// A group configured for end-to-end encryption takes only end-to-end encrypted calls, signalled
+/// as such in the group D-SETUP; any other group takes only clear ones.
+#[test]
+fn test_group_call_end_to_end_encryption_follows_the_group() {
+    for (group_etee, call_etee, expected) in [
+        (true, true, Ok(())),
+        (false, false, Ok(())),
+        (true, false, Err(DisconnectCause::CalledPartyRequiresEncryption)),
+        (false, true, Err(DisconnectCause::CalledPartyDoesNotSupportEncryption)),
+    ] {
+        let mut test = new_cmce_test();
+        provision_group_etee(&test.state, TEST_GSSI, None, group_etee);
+        let (call, releases) = start_etee_group_call(&mut test, call_etee);
+        match expected {
+            Ok(()) => {
+                assert_eq!(call, Some((call_etee, call_etee)), "group etee {group_etee}, call etee {call_etee}");
+                assert!(releases.is_empty());
+            }
+            Err(cause) => {
+                assert_eq!(call, None, "group etee {group_etee}, call etee {call_etee}");
+                assert_eq!(releases.len(), 1);
+                assert_eq!(releases[0].disconnect_cause, cause);
+            }
+        }
+    }
+
+    // Without a subscriber service, the caller decides
+    for etee in [false, true] {
+        let mut test = new_cmce_test();
+        assert_eq!(start_etee_group_call(&mut test, etee).0, Some((etee, etee)));
+    }
+}
+
+/// A group call from the network to a group configured for end-to-end encryption is signalled
+/// as end-to-end encrypted in its D-SETUP.
+#[test]
+fn test_network_group_call_signals_end_to_end_encryption() {
+    use tetra_config::bluestation_bs::{CfgBrew, NetworkCallRequest};
+    use tetra_saps::control::call_signal::BrewEvent;
+
+    for etee in [false, true] {
+        let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+        config.brew = Some(CfgBrew {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            tls: false,
+            ca_cert: None,
+            username: None,
+            password: None,
+            use_digest_auth: false,
+            reconnect_delay: std::time::Duration::from_secs(15),
+            jitter_initial_latency_frames: 0,
+            feature_sds_enabled: true,
+            whitelisted_ssis: None,
+        });
+        let mut test = ComponentTest::from_config(config, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+        test.populate_entities(
+            vec![TetraEntity::Cmce],
+            vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew],
+        );
+        provision_group_etee(&test.state, TEST_GSSI, None, etee);
+        seed_encrypted_group_member(&test, TEST_ISSI, None);
+
+        let brew_uuid = uuid::Uuid::new_v4();
+        let request = NetworkCallRequest {
+            source: 2000001,
+            destination: TEST_GSSI,
+            ..Default::default()
+        };
+        test.state.with_circuits(|c| c.put_network_request(brew_uuid, request));
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::BrewCallEvent(BrewEvent::TxStart { brew_uuid }),
+        });
+        test.run_stack(Some(1));
+
+        let d_setup = test
+            .dump_sinks()
+            .iter()
+            .find_map(|msg| match &msg.msg {
+                SapMsgInner::LcmcMleUnitdataReq(prim) if prim.main_address.ssi == TEST_GSSI => {
+                    let mut sdu = prim.sdu.clone();
+                    sdu.seek(0);
+                    DSetup::from_bitbuf(&mut sdu).ok()
+                }
+                _ => None,
+            })
+            .expect("group D-SETUP");
+        assert_eq!(d_setup.basic_service_information.etee_encryption_flag, etee);
+        let circuit_etee = test.state.with_circuits(|c| {
+            c.get_circuits()
+                .values()
+                .find(|x| x.callee == TEST_GSSI)
+                .map(|x| x.is_etee_encrypted)
+        });
+        assert_eq!(circuit_etee, Some(etee));
+    }
 }

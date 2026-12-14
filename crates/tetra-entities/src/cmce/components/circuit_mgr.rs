@@ -72,6 +72,8 @@ pub struct CircuitRequest {
     pub floor: Option<u32>,
     /// Air interface encryption algorithm of the call, None for a call in clear.
     pub aie: Option<AieAlg>,
+    /// The call is end-to-end encrypted, as signalled in its basic service information.
+    pub etee: bool,
 }
 
 // Read/write interface for modifying circuits, only to be used by CMCE.
@@ -419,7 +421,7 @@ impl CircuitMgr {
             is_local_origin: req.is_local_origin,
             is_mobile_terminated: req.is_mobile_terminated,
             brew_origin_uuid: req.origin_brew_uuid,
-            is_etee_encrypted: false,
+            is_etee_encrypted: req.etee,
             aie: req.aie,
             t_start: self.dltime,
         };
@@ -598,6 +600,7 @@ mod tests {
             origin_brew_uuid: None,
             floor: Some(1001),
             aie: None,
+            etee: false,
         }
     }
 

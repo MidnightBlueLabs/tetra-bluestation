@@ -4,7 +4,6 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use tetra_crypto::components::aie::keys::Cck;
 
 use tetra_core::ssiset::SsiSet;
 use toml::Value;
@@ -63,11 +62,6 @@ pub struct CfgCellInfo {
     /// IANA timezone name (e.g. "Europe/Amsterdam"). When set, enables D-NWRK-BROADCAST
     /// time broadcasting so MSs can synchronize their clocks.
     pub timezone: Option<String>,
-
-    /// Accept class 1 registrations when the initial subscriber-service query is unavailable or times out.
-    pub allow_subscriber_service_unavailable: bool,
-    /// Common Cipher Key, required for security class 3
-    pub cck: Option<Cck>,
 }
 
 #[derive(Default, Deserialize)]
@@ -108,33 +102,11 @@ pub struct CellInfoDto {
 
     pub timezone: Option<String>,
 
-    pub allow_subscriber_service_unavailable: Option<bool>,
-    pub cck_id: Option<u16>,
-    pub cck: Option<String>,
-
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
 
 pub fn cell_dto_to_cfg(ci: CellInfoDto) -> Result<CfgCellInfo, String> {
-    let cck = match (ci.cck_id, ci.cck) {
-        (None, None) => None,
-        (None, Some(_)) | (Some(_), None) => {
-            return Err("cell: need to specify both cck_id and cck".to_string());
-        }
-        (Some(cck_id), Some(cck)) => {
-            if cck.len() != 20 || !cck.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("cell: cck must be exactly 20 hex digits (10 bytes)".to_string());
-            }
-            let mut key = [0u8; 10];
-            for (i, byte) in key.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&cck[2 * i..2 * i + 2], 16)
-                    .map_err(|_| "cell: cck must be exactly 20 hex digits (10 bytes)".to_string())?;
-            }
-            Some(Cck { cck_id, key })
-        }
-    };
-
     Ok(CfgCellInfo {
         main_carrier: ci.main_carrier,
         freq_band: ci.freq_band,
@@ -168,8 +140,6 @@ pub fn cell_dto_to_cfg(ci: CellInfoDto) -> Result<CfgCellInfo, String> {
             .map(SsiSet::from_ranges)
             .unwrap_or(default_tetrapack_local_ranges()),
         timezone: ci.timezone,
-        allow_subscriber_service_unavailable: ci.allow_subscriber_service_unavailable.unwrap_or(false),
-        cck,
     })
 }
 

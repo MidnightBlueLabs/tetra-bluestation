@@ -27,7 +27,7 @@ pub mod typed_pdu_fields;
 pub use address::*;
 pub use bitbuffer::BitBuffer;
 pub use pdu_parse_error::PduParseErr;
-pub use security::{AieAlg, SecurityClass};
+pub use security::{AieAlg, GckN, SecurityClass};
 pub use tdma_time::{SharedTdmaTime, TdmaTime};
 
 /// Git version string, set at compile time

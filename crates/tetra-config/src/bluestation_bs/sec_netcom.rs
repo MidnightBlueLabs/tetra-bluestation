@@ -31,15 +31,10 @@ location_area = 2
 [[netcom]]
 host = "127.0.0.1"
 port = 9003
-usage = ["MsAuthQuery", "GroupStoreQuery"]
+usage = ["SubscriberService"]
 "#;
         let cfg = from_toml_str(config).unwrap();
-        assert_eq!(
-            cfg.netcom[0].usage,
-            [NetcomServiceUsage::MsAuthQuery, NetcomServiceUsage::GroupStoreQuery]
-                .into_iter()
-                .collect()
-        );
+        assert_eq!(cfg.netcom[0].usage, [NetcomServiceUsage::SubscriberService].into_iter().collect());
     }
 
     fn config_with_netcom(netcom: &str) -> String {

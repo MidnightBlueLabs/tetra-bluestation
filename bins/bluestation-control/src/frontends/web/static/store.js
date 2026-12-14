@@ -14,12 +14,15 @@ const LINK_EVENTS = new Set(['endpoint_state_changed', 'inbound_session_changed'
 // Telemetry and snapshots the call overview is built from.
 const CALL_TELEMETRY = new Set(['CallStarted', 'CallUpdated', 'CallEnded', 'MsRegistration', 'MsDeregistration', 'MsGroupAttach', 'MsGroupDetach']);
 const CALL_SNAPSHOTS = new Set(['calls', 'mses']);
+// Notifications that change the subscriber provisioning, its CCKs or a base station's sync badge.
+const PROVISIONING_EVENTS = new Set(['provisioning_changed', 'ccks_changed', 'provisioning_applied']);
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
 
 const state = {
   overview: null,
   calls: null, // call overview, while watched
+  provisioning: null, // subscriber provisioning, while watched
   nodes: new Map(), // key -> node detail, for watched nodes only
   missing: new Set(), // watched keys the server does not know
   stream: 'connecting', // connecting | live | reconnecting
@@ -28,6 +31,7 @@ const state = {
 const listeners = new Set();
 const watched = new Map(); // key -> number of watchers
 let callWatchers = 0;
+let provisioningWatchers = 0;
 const historyListeners = new Set(); // called on anything that may change the stored history
 const timers = new Map(); // target -> debounce timer
 const inFlight = new Map(); // target -> { again: bool }
@@ -41,7 +45,13 @@ function notify() {
 function topics() {
   const history = historyListeners.size > 0 ? ['history'] : [];
   const calls = callWatchers > 0 ? ['calls'] : [];
-  return ['overview', ...calls, ...history, ...[...watched.keys()].map((key) => `node:${key}`)];
+  const provisioning = provisioningWatchers > 0 ? ['provisioning'] : [];
+  return ['overview', ...calls, ...provisioning, ...history, ...[...watched.keys()].map((key) => `node:${key}`)];
+}
+
+function changesProvisioning(event) {
+  if (PROVISIONING_EVENTS.has(event.kind)) return true;
+  return event.kind === 'telemetry' && Object.keys(event.data?.event ?? {})[0] === 'SubscriberProvisioning';
 }
 
 function affectsCalls(event) {
@@ -70,6 +80,9 @@ async function fetchTarget(target) {
     } else if (target === 'calls') {
       const calls = await api.calls();
       if (callWatchers > 0 && (!state.calls || calls.seq >= state.calls.seq)) state.calls = calls;
+    } else if (target === 'provisioning') {
+      const provisioning = await api.provisioning();
+      if (provisioningWatchers > 0 && (!state.provisioning || provisioning.seq >= state.provisioning.seq)) state.provisioning = provisioning;
     } else {
       const key = target.slice('node:'.length);
       const detail = await api.node(key);
@@ -100,6 +113,7 @@ function schedule(target) {
 function refreshAll() {
   schedule('overview');
   if (callWatchers > 0) schedule('calls');
+  if (provisioningWatchers > 0) schedule('provisioning');
   for (const key of watched.keys()) schedule(`node:${key}`);
 }
 
@@ -126,6 +140,12 @@ function onMessage(message) {
     if (event.kind.startsWith('node_') || event.kind === 'alert' || LINK_EVENTS.has(event.kind)) schedule('overview');
     if (callWatchers > 0 && affectsCalls(event)) schedule('calls');
     if (event.node && watched.has(event.node)) schedule(`node:${event.node}`);
+    if (changesProvisioning(event)) {
+      // Every base station's sync badge compares with the provisioning.
+      schedule('overview');
+      for (const key of watched.keys()) schedule(`node:${key}`);
+    }
+    if (provisioningWatchers > 0 && (changesProvisioning(event) || event.kind.startsWith('node_'))) schedule('provisioning');
   }
 }
 
@@ -181,6 +201,25 @@ export const store = {
       state.calls = null;
       sendTopics();
     };
+  },
+
+  // Keep the subscriber provisioning loaded and current while a view shows it. Returns the
+  // unwatch function.
+  watchProvisioning() {
+    provisioningWatchers += 1;
+    sendTopics();
+    schedule('provisioning');
+    return () => {
+      provisioningWatchers -= 1;
+      if (provisioningWatchers > 0) return;
+      state.provisioning = null;
+      sendTopics();
+    };
+  },
+
+  // Re-read the subscriber provisioning, e.g. after an action changed it.
+  refreshProvisioning() {
+    if (provisioningWatchers > 0) schedule('provisioning');
   },
 
   // Keep a node's detail loaded and current while a view shows it. Returns the unwatch function.

@@ -154,14 +154,12 @@
 //! ```no_run
 //! use tetra_netcom::client::config::RemoteServers;
 //! use tetra_netcom::client::runtime::NetcomClient;
-//! use tetra_netcom::protocols::netcom::custom::CustomHandlers;
 //! use tetra_netcom::protocols::netcom::node::NodeType;
 //! use tetra_netcom::protocols::netcom::telemetry::{TelemetryEvent, TelemetryEventType};
 //!
 //! let servers = RemoteServers::load("remote_servers.toml").unwrap();
-//! // None if the file lists no endpoints.
-//! let Some(client) = NetcomClient::start_service(&servers.netcom, NodeType::SubscriberService, CustomHandlers::new())
-//! else {
+//! // None if the file lists no endpoints. The service answers no requests of its own.
+//! let Some(client) = NetcomClient::start_service(&servers.netcom, NodeType::SubscriberService, Vec::new()) else {
 //!     return;
 //! };
 //!

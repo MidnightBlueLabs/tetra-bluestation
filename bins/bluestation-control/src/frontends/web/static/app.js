@@ -10,6 +10,7 @@ import * as overview from './views/overview.js';
 import * as node from './views/node.js';
 import * as history from './views/history.js';
 import * as calls from './views/calls.js';
+import * as provisioning from './views/provisioning.js';
 
 const STREAM_TEXT = { connecting: 'connecting…', live: 'live', reconnecting: 'reconnecting…' };
 
@@ -54,11 +55,14 @@ function renderSidebar(sidebar) {
   const overviewActive = current === '#/' || current === '';
   const historyActive = current.startsWith('#/history');
   const callsActive = current.startsWith('#/calls');
+  const provisioningActive = current.startsWith('#/provisioning');
   sidebar.replaceChildren(
     h('a', { href: '#/', class: overviewActive ? 'nav-item active' : 'nav-item', 'aria-current': overviewActive ? 'page' : null },
       h('span', { class: 'nav-label' }, 'Network overview')),
     h('a', { href: '#/calls', class: callsActive ? 'nav-item active' : 'nav-item', 'aria-current': callsActive ? 'page' : null },
       h('span', { class: 'nav-label' }, 'Call overview')),
+    h('a', { href: '#/provisioning', class: provisioningActive ? 'nav-item active' : 'nav-item', 'aria-current': provisioningActive ? 'page' : null },
+      h('span', { class: 'nav-label' }, 'Subscribers and groups')),
     h('a', { href: '#/history', class: historyActive ? 'nav-item active' : 'nav-item', 'aria-current': historyActive ? 'page' : null },
       h('span', { class: 'nav-label' }, 'Event history')),
     ...groups.filter(Boolean),
@@ -107,6 +111,7 @@ async function main() {
   route(/^\/nodes\/([^/]+)$/, node.render);
   route(/^\/history(?:\?.*)?$/, history.render);
   route(/^\/calls(?:\?.*)?$/, calls.render);
+  route(/^\/provisioning$/, provisioning.render);
   start(document.getElementById('view'), { api, store });
 }
 

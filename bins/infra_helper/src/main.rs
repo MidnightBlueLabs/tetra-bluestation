@@ -7,11 +7,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tetra_netcom::hash_password;
 
 mod aie;
+mod bootstrap;
 mod certificates;
 mod configs;
 mod infra;
+mod network;
 mod radio;
-mod subscribers;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -30,7 +31,10 @@ struct Args {
 enum Command {
     /// Generate the CA and choose the infrastructure services.
     Init,
-    /// Add one node: a base station (SDR and frequencies) or a server, with its service credentials.
+    /// Set or change the network settings shared by all base stations: MCC/MNC, frequency band,
+    /// carrier offset, duplex spacing and reverse operation. Updates existing base station configs.
+    Network,
+    /// Add one node: a base station (SDR and main carrier) or a server, with its service credentials.
     Add {
         /// What to add.
         #[arg(value_enum)]
@@ -42,25 +46,21 @@ enum Command {
         id: String,
     },
     /// Approve air interface encryption (TEA) for all base stations, also those added later: shows
-    /// the notice, asks for confirmation, and records the approval and writes it into their configs.
+    /// the notice, asks for confirmation, and records the approval in secrets.toml. Run
+    /// generate-configs afterwards to write it into the configs.
     #[command(name = "approve-aie")]
     ApproveAie {
         /// Algorithms to approve and enable, e.g. TEA1,TEA3 (default: as approved before, or asked).
         #[arg(long, value_delimiter = ',')]
         aie_algs: Option<Vec<String>>,
     },
-    /// Add one mobile station's subscriber-service record.
-    #[command(name = "add-ms")]
-    AddMs,
     /// Create or update per-node configs, CA certificates and server keys, writing only what changed.
+    /// Asks before overwriting an existing main config.
     #[command(name = "generate-configs")]
     GenerateConfigs {
         /// Directory containing the per-service example config folders.
         #[arg(long, default_value = "./example_configs")]
         example_config: PathBuf,
-        /// Also regenerate existing main configs and databases from the examples, replacing local edits.
-        #[arg(long)]
-        overwrite: bool,
     },
     /// List nodes without printing secrets.
     Show,
@@ -103,12 +103,12 @@ fn run() -> Result<()> {
     println!("[*] BlueStation infrastructure helper");
     match args.command {
         Command::Init => infra::init(&directory),
+        Command::Network => network::configure(&directory),
         Command::Add { kind } => infra::add(&directory, kind),
         Command::Remove { id } => infra::remove(&directory, &id),
-        Command::AddMs => subscribers::add_ms(&directory),
         Command::ApproveAie { aie_algs } => aie::approve(&directory, aie_algs),
         Command::Show => infra::show(&directory),
-        Command::GenerateConfigs { example_config, overwrite } => configs::generate(&directory, &example_config, overwrite),
+        Command::GenerateConfigs { example_config } => configs::generate(&directory, &example_config),
         Command::GenerateCredential { .. } => unreachable!(),
     }
 }
@@ -117,6 +117,18 @@ fn ask(prompt: &str, default: &str) -> Result<String> {
     let reply = read_reply(prompt)?;
     let reply = reply.trim();
     Ok(if reply.is_empty() { default } else { reply }.to_string())
+}
+
+fn ask_number(label: &str, default: i64, minimum: i64, maximum: i64) -> Result<i64> {
+    loop {
+        let reply = ask(&format!("{label} [{default}]:"), &default.to_string())?;
+        if let Ok(value) = reply.parse::<i64>()
+            && (minimum..=maximum).contains(&value)
+        {
+            return Ok(value);
+        }
+        println!("[i] Enter an integer from {minimum} to {maximum}.");
+    }
 }
 
 fn read_reply(prompt: &str) -> Result<String> {

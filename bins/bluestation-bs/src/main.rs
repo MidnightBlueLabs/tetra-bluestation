@@ -3,15 +3,15 @@ mod approve;
 use clap::Parser;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_entities::netcom::CustomRoutes;
 use tetra_entities::netcom::datastores::{self, Datastores};
 use tetra_entities::netcom::entity::NetcomEntityLink;
 use tetra_entities::netcom::helpers::{self, NetcomShutdown};
 
-use tetra_config::bluestation_bs::{PhyBackend, SharedConfig, StackState, parsing};
-use tetra_core::{SharedTdmaTime, TdmaTime, debug};
+use tetra_config::bluestation_bs::{PhyBackend, SharedConfig, SharedProvisioningVersion, StackState, parsing};
+use tetra_core::{SharedTdmaTime, debug};
 use tetra_entities::MessageRouter;
 use tetra_entities::net_brew::entity::BrewEntity;
 use tetra_entities::net_brew::new_websocket_transport;
@@ -26,9 +26,9 @@ use tetra_entities::{
     umac::umac_bs::UmacBs,
 };
 
-/// Total time startup waits for the remote services (data stores, Brew) before building the stack
-/// without them. What is still missing is retrieved or connected at runtime.
-const STARTUP_MAX_WAIT: Duration = Duration::from_secs(2);
+/// Time startup waits for Brew to connect before building the stack without it. It keeps
+/// connecting at runtime.
+const BREW_STARTUP_MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// Load configuration file
 fn load_config_from_toml(cfg_path: &str) -> SharedConfig {
@@ -48,6 +48,8 @@ struct EntityLinks {
     brew: Option<NetcomEntityLink>,
     /// Mirror of the stack's downlink time, read by the netcom broker
     dl_time: Option<SharedTdmaTime>,
+    /// Mirror of the applied subscriber provisioning version, read by the netcom broker
+    provisioning_version: Option<SharedProvisioningVersion>,
     /// Closes the netcom connections at shutdown
     shutdown: NetcomShutdown,
 }
@@ -66,23 +68,25 @@ fn start_netcom(cfg: &SharedConfig) -> EntityLinks {
         cmce: links.take(TetraEntity::Cmce),
         brew: links.take(TetraEntity::Brew),
         dl_time: links.dl_time,
+        provisioning_version: links.provisioning_version,
         shutdown: links.shutdown,
     }
 }
 
-/// Start base station stack, with the data stores retrieved at startup in its state
-fn build_bs_stack(cfg: &mut SharedConfig, links: EntityLinks, datastores: Datastores, startup_deadline: Instant) -> MessageRouter {
+/// Start base station stack, with the data retrieved from the subscriber service, if any, in its state
+fn build_bs_stack(cfg: &mut SharedConfig, links: EntityLinks, datastores: Option<Datastores>) -> MessageRouter {
     let state = StackState::from_config(cfg.clone());
     if let Some(mirror) = links.dl_time {
         state.with_global_state(|s| s.dl_time_mirror = Some(mirror));
     }
     let mut router = MessageRouter::new(cfg.clone(), state.clone());
 
-    if let Some(cck) = &cfg.config().cell.cck {
-        state.with_crypto_state(|cs| cs.cck_set_current(cck.clone()));
+    if let Some(datastores) = datastores {
+        datastores.store_in(&state);
     }
-    // A retrieved CCK replaces the one from the config. The stack starts at TdmaTime::default()
-    datastores.store_in(&state, TdmaTime::default());
+    if let Some(mirror) = links.provisioning_version {
+        state.with_subscriber_provisioning_mut(|s| s.set_mirror(mirror));
+    }
     let class = cfg.config().security.security_class;
     state.with_crypto_state(|cs| cs.class_switch(class).expect("class switch failed"));
 
@@ -98,7 +102,7 @@ fn build_bs_stack(cfg: &mut SharedConfig, links: EntityLinks, datastores: Datast
         }
         let transport = new_websocket_transport(brew_cfg);
         let mut brew_entity = BrewEntity::new(cfg.clone(), state.clone(), links.brew, transport);
-        if !brew_entity.wait_for_initial_connection(startup_deadline.saturating_duration_since(Instant::now())) {
+        if !brew_entity.wait_for_initial_connection(BREW_STARTUP_MAX_WAIT) {
             tracing::warn!(
                 "brew {}:{}: not connected at startup; starting in local-service mode while it keeps retrying",
                 brew_cfg.host,
@@ -201,17 +205,20 @@ fn main() {
     .expect("failed to set Ctrl+C handler");
 
     // Start the merged control+telemetry subsystem first, if enabled. The stack is built after,
-    // as building it starts the SDR streams. Before that, the data stores are retrieved, so that
-    // the entities start out with them.
-    let startup_deadline = Instant::now() + STARTUP_MAX_WAIT;
+    // as building it starts the SDR streams. With a subscriber service, the stack is only built
+    // once its data is retrieved, so that the entities start out with it.
     let links = start_netcom(&cfg);
+    let netcom_shutdown = links.shutdown.clone();
     let datastores = links
         .mm
         .as_ref()
-        .map(|link| datastores::fetch_datastores(&cfg, link, startup_deadline.saturating_duration_since(Instant::now())))
-        .unwrap_or_default();
-    let netcom_shutdown = links.shutdown.clone();
-    let mut router = build_bs_stack(&mut cfg, links, datastores, startup_deadline);
+        .and_then(|link| datastores::fetch_datastores(&cfg, link, &is_running));
+    if datastores.is_none() && cfg.config().uses_subscriber_service() {
+        // Stopped while waiting for the subscriber service
+        netcom_shutdown.close();
+        return;
+    }
+    let mut router = build_bs_stack(&mut cfg, links, datastores);
 
     // Start the stack
     router.run_stack(None, Some(is_running));

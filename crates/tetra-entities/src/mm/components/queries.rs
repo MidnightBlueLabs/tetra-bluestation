@@ -15,9 +15,7 @@ use crate::netcom::entity::NetcomEntityLink;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryOwner {
     Auth,
-    GroupStore,
-    Ccks,
-    SubscriberStore,
+    Provisioning,
 }
 
 pub struct MmQueries {
@@ -86,7 +84,10 @@ pub(crate) mod tests {
     fn test_answers_reach_their_sender() {
         let (mut queries, query_rx, resp_tx) = mm_queries();
         let auth = queries.send(QueryOwner::Auth, |handle| NetcomRequest::AuthAuthorizeMs { handle, issi: 1 });
-        let groups = queries.send(QueryOwner::GroupStore, |handle| NetcomRequest::GetGroupStore { handle });
+        let groups = queries.send(QueryOwner::Provisioning, |handle| NetcomRequest::GetSubscriberProvisioning {
+            handle,
+            known: None,
+        });
         assert_ne!(auth, groups);
         assert_eq!(query_rx.try_recv().unwrap().get_handle(), auth);
         assert_eq!(query_rx.try_recv().unwrap().get_handle(), groups);
@@ -95,7 +96,7 @@ pub(crate) mod tests {
         resp_tx.send(ok(auth)).unwrap();
         assert_eq!(
             queries.recv().map(|(owner, r)| (owner, r.get_handle())),
-            Some((QueryOwner::GroupStore, groups))
+            Some((QueryOwner::Provisioning, groups))
         );
         assert_eq!(
             queries.recv().map(|(owner, r)| (owner, r.get_handle())),

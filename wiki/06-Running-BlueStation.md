@@ -53,7 +53,8 @@ On a healthy start the base station:
 
 1. prints its banner and version (include the version in bug reports),
 2. loads its config and starts the SDR,
-3. connects to its servers and to Brew (if configured),
+3. connects to its servers and to Brew (if configured); with a subscriber service, it waits
+   until it has retrieved the subscriber provisioning (and, in class 3, the CCKs),
 4. starts transmitting, and shows radios registering and calls as they happen.
 
 Check the transmission with a second receiver (an RTL-SDR and SDR++ on the downlink frequency
@@ -216,6 +217,7 @@ addresses or firewall rules.
 | --- | --- |
 | `bluestation-bs` exits at startup with a config error | Read the message: `config_version`, unknown fields, frequencies that do not match `[cell_info]`. |
 | No SDR found | `SoapySDRUtil --find` as the same user; udev rules and groups (`plugdev`); the driver module is in `SoapySDRUtil --info`; for several SDRs set `device`; use Raspberry Pi OS Lite (no desktop) with SX/µCell. |
+| The base station does not start transmitting | With a subscriber service it waits, retrying, until it has the subscriber provisioning: is the subscriber service running and reachable, and does it grant the base station `SubscriberProvisioningQuery` (and `CckQuery` in class 3)? |
 | A radio does not register | See [the radio troubleshooting table](04-Configuring-your-mobile-radios.md#checking-registration-and-troubleshooting). |
 | TLS errors or `certificate` messages in a client log | The hostname does not match the one in the server's certificate, the name does not resolve, or `ca-cert.pem` of the node is invalid. See [the hosts file](05-Configuring-BlueStation.md#making-hostnames-resolve-the-hosts-file). |
 | Connection refused / timeout to a server | The server runs; its `listen` is not loopback only; the firewall; `nc -vz host port`. |

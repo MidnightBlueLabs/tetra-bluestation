@@ -112,7 +112,9 @@ pub fn routes(theme: &Theme) -> RouteTable {
         .get("/api/v1/events", Access::Protected, events::events)
         .get("/api/v1/history", Access::Protected, api::get_history)
         .get("/api/v1/history/facets", Access::Protected, api::get_history_facets)
-        .post("/api/v1/nodes/{key}/actions", Access::Protected, api::post_action);
+        .post("/api/v1/nodes/{key}/actions", Access::Protected, api::post_action)
+        .get("/api/v1/provisioning", Access::Protected, api::get_provisioning)
+        .post("/api/v1/provisioning/actions", Access::Protected, api::post_provisioning_action);
     for asset in assets::ASSETS {
         let access = if asset.public { Access::Public } else { Access::Protected };
         table = table.get(asset.path, access, move || async move { asset.response() });
@@ -289,7 +291,13 @@ mod tests {
 
     fn harness(idle_timeout: Duration) -> Harness {
         let store = Arc::new(RecordingStore::default());
-        let core = core_with(store.clone(), &[declared("bs1", NodeType::BaseStation)]);
+        let core = core_with(
+            store.clone(),
+            &[
+                declared("bs1", NodeType::BaseStation),
+                declared("sub1", NodeType::SubscriberService),
+            ],
+        );
         let users = WebUsers(BTreeMap::from([("alice".to_string(), hash_password("correct horse"))]));
         let auth = Arc::new(Auth::new(users, idle_timeout, Duration::from_secs(3600), false));
         Harness {
@@ -601,7 +609,7 @@ mod tests {
         .await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
-        let netcom = send(&h.app, action("/api/v1/nodes/bs1/actions", r#"{"GetSubscribers":{"handle":1}}"#)).await;
+        let netcom = send(&h.app, action("/api/v1/nodes/bs1/actions", r#"{"GetCcks":{"handle":1}}"#)).await;
         assert_eq!(netcom.status(), StatusCode::BAD_REQUEST);
         let extra = send(
             &h.app,
@@ -634,6 +642,57 @@ mod tests {
                 .iter()
                 .all(|(op, origin)| op.as_deref() == Some("alice") && *origin == "web")
         );
+    }
+
+    #[tokio::test]
+    async fn provisioning_actions_are_validated_and_logged_without_keys() {
+        let h = harness(Duration::from_secs(60));
+        let cookie = login(&h.app).await;
+        let post = |body: &str| post_json("/api/v1/provisioning/actions", body, Some(&cookie));
+        let key = "00112233445566778899aabbccddeeff";
+
+        let view: serde_json::Value =
+            serde_json::from_str(&body_text(send(&h.app, get("/api/v1/provisioning", Some(&cookie))).await).await).unwrap();
+        assert!(view["error"].is_string() && view["edit_error"].is_string());
+        assert_eq!(view["base_stations"][0]["sync"]["state"], "unknown");
+
+        let set_key = format!(r#"{{"action":"set_ms_key","issi":1001,"key":"{key}"}}"#);
+        let no_authority = send(&h.app, post(&set_key)).await;
+        assert_eq!(no_authority.status(), StatusCode::CONFLICT);
+        assert!(body_text(no_authority).await.contains("no connected subscriber service"));
+        let short_key = send(&h.app, post(r#"{"action":"set_ms_key","issi":1001,"key":"0011"}"#)).await;
+        assert_eq!(short_key.status(), StatusCode::BAD_REQUEST);
+        let key_as_issi = format!(r#"{{"action":"set_ms_key","issi":"{key}","key":"{key}"}}"#);
+        assert_eq!(send(&h.app, post(&key_as_issi)).await.status(), StatusCode::BAD_REQUEST);
+        let node_action = send(&h.app, post(r#"{"action":"control_lst","enter_lst":true}"#)).await;
+        assert_eq!(node_action.status(), StatusCode::BAD_REQUEST);
+        // Provisioning actions sent to a node are refused unless it is the authority.
+        let at_node = send(
+            &h.app,
+            post_json("/api/v1/nodes/sub1/actions", r#"{"action":"generate_cck"}"#, Some(&cookie)),
+        )
+        .await;
+        assert_eq!(at_node.status(), StatusCode::CONFLICT);
+
+        let ops = h.store.ops.lock().unwrap();
+        let logged: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Command(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(logged.len(), 5, "every refusal is logged at the subscriber service");
+        assert!(
+            logged
+                .iter()
+                .all(|r| r.node_key == "sub1" && r.operator.as_deref() == Some("alice"))
+        );
+        assert!(logged[0].action.contains(r#""key_set":true"#));
+        for r in logged {
+            let text = format!("{} {:?}", r.action, r.error);
+            assert!(!text.contains(key) && !text.contains("0011\""), "{text}");
+        }
     }
 
     #[tokio::test]

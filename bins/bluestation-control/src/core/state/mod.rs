@@ -6,6 +6,7 @@
 mod call_map;
 mod connectivity_map;
 mod ms_map;
+pub mod provisioning;
 
 use std::collections::VecDeque;
 
@@ -18,6 +19,7 @@ use tetra_netcom::protocols::netcom::telemetry::{EndpointStatus, InboundSession,
 pub use call_map::CallMap;
 pub use connectivity_map::ConnectivityMap;
 pub use ms_map::MsMap;
+pub use provisioning::SubscriberServiceState;
 
 use crate::core::identity::SessionId;
 
@@ -66,7 +68,7 @@ impl AspectKind {
     pub const BOOTSTRAP_SNAPSHOTS: [AspectKind; 3] = [AspectKind::Mses, AspectKind::Calls, AspectKind::Connectivity];
 
     /// The aspect a telemetry event updates. None for custom telemetry, which only goes into
-    /// the event history.
+    /// the event history, and for the subscriber provisioning, which the core mirrors itself.
     pub fn of_telemetry(event: &TelemetryEvent) -> Option<AspectKind> {
         Some(match event {
             TelemetryEvent::MsRegistration { .. }
@@ -76,7 +78,7 @@ impl AspectKind {
             TelemetryEvent::SystemState(_) => AspectKind::System,
             TelemetryEvent::CallStarted { .. } | TelemetryEvent::CallUpdated { .. } | TelemetryEvent::CallEnded { .. } => AspectKind::Calls,
             TelemetryEvent::EndpointStateChanged { .. } | TelemetryEvent::InboundSessionChanged { .. } => AspectKind::Connectivity,
-            TelemetryEvent::Custom { .. } => return None,
+            TelemetryEvent::Custom { .. } | TelemetryEvent::SubscriberProvisioning { .. } => return None,
         })
     }
 }
@@ -143,7 +145,7 @@ pub enum KindState {
     #[default]
     Unknown,
     BaseStation(Box<BaseStationState>),
-    SubscriberService,
+    SubscriberService(Box<SubscriberServiceState>),
     NetworkCore,
 }
 
@@ -151,7 +153,7 @@ impl KindState {
     fn for_type(node_type: NodeType) -> Self {
         match node_type {
             NodeType::BaseStation => KindState::BaseStation(Box::default()),
-            NodeType::SubscriberService => KindState::SubscriberService,
+            NodeType::SubscriberService => KindState::SubscriberService(Box::default()),
             NodeType::NetworkCore => KindState::NetworkCore,
             NodeType::Control => KindState::Unknown,
         }
@@ -161,7 +163,7 @@ impl KindState {
         matches!(
             (self, node_type),
             (KindState::BaseStation(_), NodeType::BaseStation)
-                | (KindState::SubscriberService, NodeType::SubscriberService)
+                | (KindState::SubscriberService(_), NodeType::SubscriberService)
                 | (KindState::NetworkCore, NodeType::NetworkCore)
         )
     }
@@ -290,6 +292,20 @@ impl NodeState {
         true
     }
 
+    pub fn subscriber_service(&self) -> Option<&SubscriberServiceState> {
+        match &self.kind {
+            KindState::SubscriberService(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn subscriber_service_mut(&mut self) -> Option<&mut SubscriberServiceState> {
+        match &mut self.kind {
+            KindState::SubscriberService(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn meta(&self, aspect: AspectKind) -> Option<&AspectMeta> {
         match (aspect, &self.kind) {
             (AspectKind::Capabilities, _) => Some(&self.capabilities_meta),
@@ -318,6 +334,7 @@ mod tests {
             proc_rss_bytes: 0,
             mem_total_bytes: 0,
             mem_available_bytes: 0,
+            subscriber_provisioning: None,
         }
     }
 

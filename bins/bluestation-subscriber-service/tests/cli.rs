@@ -19,7 +19,7 @@ impl Drop for Service {
 }
 
 #[test]
-fn one_config_loads_databases_from_another_working_directory() {
+fn database_is_created_next_to_the_config_from_another_working_directory() {
     let directory = Directory(std::env::temp_dir().join(format!(
         "subscriber-cli-{}-{}",
         std::process::id(),
@@ -27,9 +27,6 @@ fn one_config_loads_databases_from_another_working_directory() {
     )));
     let configs = directory.0.join("config");
     fs::create_dir_all(&configs).unwrap();
-    fs::write(configs.join("subscribers.toml"), "[[record]]\nssi = 1000001\n").unwrap();
-    fs::write(configs.join("groups.toml"), "[[group]]\ngssi = 91\nlabel = 'Test'\n").unwrap();
-    fs::write(configs.join("keys.toml"), "").unwrap();
     fs::write(
         configs.join("authorized-clients.toml"),
         format!(
@@ -40,7 +37,8 @@ fn one_config_loads_databases_from_another_working_directory() {
     .unwrap();
     fs::write(
         configs.join("main.toml"),
-        "listen = '127.0.0.1:0'\ndatabase = 'subscribers.toml'\ngroups = 'groups.toml'\nkeys = 'keys.toml'\nauthorized_clients_file = 'authorized-clients.toml'\n",
+        "listen = '127.0.0.1:0'\ndatabase = 'subscribers.sqlite'\nauthorized_clients_file = 'authorized-clients.toml'\n\
+         [bootstrap]\nunknown_ms_groups = 'all'\n",
     )
     .unwrap();
     let log = directory.0.join("service.log");
@@ -59,9 +57,12 @@ fn one_config_loads_databases_from_another_working_directory() {
     loop {
         let text = fs::read_to_string(&log).unwrap();
         if text.contains("listening on") {
-            assert!(text.contains("Loaded 1 subscriber record(s)"), "{text}");
-            assert!(text.contains("Loaded 1 group(s)"), "{text}");
-            assert!(text.contains("Loaded 0 CCK(s)"), "{text}");
+            assert!(text.contains("created database"), "{text}");
+            assert!(
+                text.contains("1 MS profile(s), 0 MS(es), 1 CCK(s); unknown MSes admitted"),
+                "{text}"
+            );
+            assert!(configs.join("subscribers.sqlite").exists());
             break;
         }
         assert!(service.0.try_wait().unwrap().is_none(), "service exited: {text}");

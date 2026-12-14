@@ -9,8 +9,11 @@
 //!   connection changes as `EndpointStateChanged` telemetry;
 //! - answers the requests that reach it. The workers answer `GetCapabilities`
 //!   and the subscription requests themselves and reject requests the node does
-//!   not support or the peer is not authorized for. The runtime answers custom
-//!   requests with the node's [`CustomHandlers`] and refuses anything else.
+//!   not support or the peer is not authorized for. The runtime answers the rest
+//!   with the node's [`RequestHandler`]s, such as its [`CustomHandlers`], and
+//!   refuses anything they don't answer.
+//!
+//! Telemetry the peers push is not used by such nodes and is dropped.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,9 +52,39 @@ pub struct NetcomClient {
     shutdown: NetcomShutdown,
 }
 
+/// Answers requests a node handles itself on its [`NetcomClient`] connections. Runs on the
+/// client's thread, so it must answer without blocking for long.
+pub trait RequestHandler: Send + Sync {
+    /// Requests this handler answers, added to the node's profile.
+    fn supported_requests(&self) -> Vec<NetcomRequestType>;
+
+    /// Telemetry the node pushes into [`NetcomClient::telemetry`] for this handler, added to
+    /// the node's profile.
+    fn supported_telemetry(&self) -> Vec<TelemetryEventType> {
+        Vec::new()
+    }
+
+    /// The answer to `request` from a peer granted `authorizations`, or None if this handler
+    /// does not answer it. The peer's authorization for the request was already checked.
+    fn answer(&self, request: &NetcomRequest, authorizations: &HashSet<NetcomAuthorization>) -> Option<NetcomResponse>;
+}
+
+impl RequestHandler for CustomHandlers {
+    fn supported_requests(&self) -> Vec<NetcomRequestType> {
+        match self.is_empty() {
+            true => Vec::new(),
+            false => vec![NetcomRequestType::CustomRequest],
+        }
+    }
+
+    fn answer(&self, request: &NetcomRequest, _authorizations: &HashSet<NetcomAuthorization>) -> Option<NetcomResponse> {
+        CustomHandlers::answer(self, request)
+    }
+}
+
 /// Profile of a node whose netcom connections only serve capabilities, connectivity,
-/// `SystemState` and the node's custom telemetry. Starting the client with custom handlers adds
-/// custom requests.
+/// `SystemState` and the node's custom telemetry. The client adds what its
+/// [`RequestHandler`]s support.
 pub fn service_profile(node_type: NodeType) -> NodeProfile {
     NodeProfile {
         node_type,
@@ -83,9 +116,9 @@ pub struct ClientEndpoint<T> {
 impl NetcomClient {
     /// Start a client with [`service_profile`] for a service's `[[netcom]]` endpoints, or None
     /// if there are none. Such a service sends no queries, so a configured `usage` is ignored.
-    /// `custom` answers the custom requests of peers authorized for them; pass
-    /// [`CustomHandlers::new`] if the service has none.
-    pub fn start_service(endpoints: &[CfgNetcom], node_type: NodeType, custom: CustomHandlers) -> Option<Self> {
+    /// `handlers` answer the requests of peers authorized for them, e.g. the service's
+    /// [`CustomHandlers`]; pass none if the service has none.
+    pub fn start_service(endpoints: &[CfgNetcom], node_type: NodeType, handlers: Vec<Arc<dyn RequestHandler>>) -> Option<Self> {
         if endpoints.is_empty() {
             return None;
         }
@@ -99,13 +132,12 @@ impl NetcomClient {
         }
         let addresses: Vec<String> = endpoints.iter().map(|ep| format!("{}:{}", ep.host, ep.port)).collect();
         tracing::info!("netcom: connecting to {}", addresses.join(", "));
-        Some(Self::start(endpoints, service_profile(node_type), custom))
+        Some(Self::start(endpoints, service_profile(node_type), handlers))
     }
 
-    /// Connect to the given endpoints on behalf of a node with the given profile, answering
-    /// custom requests with `custom`. The node advertises custom requests if `custom` has a
-    /// handler.
-    pub fn start(endpoints: &[CfgNetcom], profile: NodeProfile, custom: CustomHandlers) -> Self {
+    /// Connect to the given endpoints on behalf of a node with the given profile, extended with
+    /// what `handlers` support, answering requests with `handlers`.
+    pub fn start(endpoints: &[CfgNetcom], profile: NodeProfile, handlers: Vec<Arc<dyn RequestHandler>>) -> Self {
         let transports = endpoints
             .iter()
             .map(|ep| ClientEndpoint {
@@ -115,16 +147,29 @@ impl NetcomClient {
                 authorizations: ep.authorizations.clone(),
             })
             .collect();
-        Self::start_with_transports(transports, profile, custom)
+        Self::start_with_transports(transports, profile, handlers)
     }
 
     /// Like [`Self::start`], with the given transports.
-    pub fn start_with_transports<T>(transports: Vec<ClientEndpoint<T>>, mut profile: NodeProfile, custom: CustomHandlers) -> Self
+    pub fn start_with_transports<T>(
+        transports: Vec<ClientEndpoint<T>>,
+        mut profile: NodeProfile,
+        handlers: Vec<Arc<dyn RequestHandler>>,
+    ) -> Self
     where
         T: NetworkTransport + 'static,
     {
-        if !custom.is_empty() && !profile.supports(NetcomRequestType::CustomRequest) {
-            profile.supported_requests.push(NetcomRequestType::CustomRequest);
+        for handler in &handlers {
+            for request in handler.supported_requests() {
+                if !profile.supports(request) {
+                    profile.supported_requests.push(request);
+                }
+            }
+            for kind in handler.supported_telemetry() {
+                if !profile.supports_telemetry(kind) {
+                    profile.supported_telemetry.push(kind);
+                }
+            }
         }
         let (telemetry, telemetry_source) = telemetry_channel();
         let registry = telemetry_source.registry();
@@ -149,6 +194,7 @@ impl NetcomClient {
                 &HashSet::new(),
                 &authorizations,
             );
+            let peer_authorizations = authorizations.clone();
             let (outbound_tx, outbound_rx) = unbounded::<NetcomMessage>();
             let (telemetry_tx, telemetry_rx) = bounded::<TelemetryEvent>(TELEMETRY_QUEUE_CAPACITY);
             let inbound_tx = worker_tx.clone();
@@ -170,6 +216,7 @@ impl NetcomClient {
                 .run();
             }));
             contexts.push(PeerCtx {
+                authorizations: peer_authorizations,
                 outbound_tx,
                 telemetry_tx,
                 connected: false,
@@ -186,7 +233,7 @@ impl NetcomClient {
             telemetry_source,
             system_state: SystemStateTimer::new(TELEMETRY_SYSINFO_INTERVAL),
             inbound: inbound.clone(),
-            custom,
+            handlers,
         };
         let thread = thread::spawn(move || runtime.run());
         Self {
@@ -219,6 +266,8 @@ impl NetcomClient {
 
 /// Runtime-side view of one transport worker.
 struct PeerCtx {
+    /// What the peer is authorized for
+    authorizations: HashSet<NetcomAuthorization>,
     outbound_tx: Sender<NetcomMessage>,
     telemetry_tx: Sender<TelemetryEvent>,
     connected: bool,
@@ -236,7 +285,7 @@ struct ClientRuntime {
     telemetry_source: TelemetrySource,
     system_state: SystemStateTimer,
     inbound: InboundSessions,
-    custom: CustomHandlers,
+    handlers: Vec<Arc<dyn RequestHandler>>,
 }
 
 /// How long a new connection waits for the peer's capabilities before it is reported without.
@@ -313,7 +362,9 @@ impl ClientRuntime {
                 self.send_to(transport, NetcomMessage::Response(resp));
             }
             WorkerEvent::Request(req) => {
-                if let Some(resp) = self.custom.answer(&req) {
+                let authorizations = self.peers.get(transport).map(|p| &p.authorizations);
+                let answer = authorizations.and_then(|a| self.handlers.iter().find_map(|h| h.answer(&req, a)));
+                if let Some(resp) = answer {
                     self.send_to(transport, NetcomMessage::Response(resp));
                     return;
                 }
@@ -329,6 +380,9 @@ impl ClientRuntime {
                 self.send_to(transport, NetcomMessage::Response(resp));
             }
             WorkerEvent::Response(resp) => self.on_response(transport, resp),
+            WorkerEvent::Telemetry(event) => {
+                tracing::debug!("{}: ignoring {:?} telemetry", self.label(transport), event.get_type());
+            }
         }
     }
 
@@ -440,6 +494,7 @@ mod tests {
         );
         connectivity::transition(&mut status, EndpointState::Connected);
         let ctx = PeerCtx {
+            authorizations: HashSet::new(),
             outbound_tx,
             telemetry_tx,
             connected: true,
@@ -469,7 +524,7 @@ mod tests {
                 telemetry_source,
                 system_state: SystemStateTimer::new(TELEMETRY_SYSINFO_INTERVAL),
                 inbound: InboundSessions::new(telemetry),
-                custom: CustomHandlers::new(),
+                handlers: Vec::new(),
             },
             outbound_rx,
             telemetry_rx,
@@ -573,7 +628,9 @@ mod tests {
     #[test]
     fn test_custom_requests_are_answered_by_the_handlers() {
         let mut f = fixture();
-        f.runtime.custom.register_raw("test.echo/1", |raw_data| Ok(raw_data.to_uppercase()));
+        let mut custom = CustomHandlers::new();
+        custom.register_raw("test.echo/1", |raw_data| Ok(raw_data.to_uppercase()));
+        f.runtime.handlers.push(Arc::new(custom));
         for (handle, kind) in [(3, "test.echo/1"), (4, "test.other/1")] {
             let req = NetcomRequest::CustomRequest {
                 handle,

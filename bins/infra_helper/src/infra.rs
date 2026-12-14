@@ -59,9 +59,9 @@ impl NodeType {
         match self {
             NodeType::SubscriberService => &[
                 "MsAuthQuery",
-                "GroupStoreQuery",
+                "SubscriberProvisioningQuery",
+                "SubscriberProvisioningManage",
                 "CckQuery",
-                "SubscriberStoreQuery",
                 "Telemetry",
                 "ControlSendSds",
                 "ControlLst",
@@ -74,7 +74,7 @@ impl NodeType {
     /// What a server of this type grants a new client: only what the client's role needs.
     fn default_authorizations(self, client: NodeType) -> Vec<String> {
         let names: &[&str] = match (self, client) {
-            (NodeType::SubscriberService, NodeType::BaseStation) => &["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"],
+            (NodeType::SubscriberService, NodeType::BaseStation) => &["MsAuthQuery", "SubscriberProvisioningQuery", "CckQuery"],
             (NodeType::NetworkCore, NodeType::BaseStation) => &["GroupCall", "IndividualCall", "Sds"],
             _ => &[],
         };
@@ -124,18 +124,6 @@ pub(crate) struct TetraPack {
     pub password: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub(crate) struct NetworkSettings {
-    pub mcc: u16,
-    pub mnc: u16,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub(crate) struct SubscriberServiceSettings {
-    pub allow_when_unavailable: bool,
-    pub allow_unknown: bool,
-}
-
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Secrets {
     version: u32,
@@ -144,19 +132,14 @@ pub(crate) struct Secrets {
     pub nodes: BTreeMap<String, Node>,
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network: Option<NetworkSettings>,
+    pub network: Option<crate::network::NetworkSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subscriber_service: Option<SubscriberServiceSettings>,
+    pub subscriber_service: Option<crate::bootstrap::SubscriberServiceSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tetrapack: Option<TetraPack>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subscribers: Vec<crate::subscribers::Subscriber>,
     /// The operator's approval of air interface encryption for all base stations, also those added later
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aie: Option<crate::aie::AieConsent>,
-    /// The CCKs generated when air interface encryption was approved
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cck: Option<crate::aie::Ccks>,
 }
 
 impl Secrets {
@@ -256,18 +239,6 @@ impl Drop for Lock {
     }
 }
 
-fn prompt_number(name: &str, default: u16, maximum: u16) -> Result<u16> {
-    loop {
-        let reply = ask(&format!("{name} (0-{maximum}) [{default}]:"), &default.to_string())?;
-        if let Ok(number) = reply.parse::<u16>() {
-            if number <= maximum {
-                return Ok(number);
-            }
-        }
-        println!("[i] Enter a number between 0 and {maximum}.");
-    }
-}
-
 pub fn init(directory: &Path) -> Result<()> {
     private_dir(directory)?;
     let _lock = Lock::acquire(directory)?;
@@ -282,9 +253,7 @@ pub fn init(directory: &Path) -> Result<()> {
             network: None,
             subscriber_service: None,
             tetrapack: None,
-            subscribers: Vec::new(),
             aie: None,
-            cck: None,
         }
     };
     if secrets.ca.is_some() {
@@ -296,11 +265,6 @@ pub fn init(directory: &Path) -> Result<()> {
     }
     println!("    Generating your Certificate Authority..");
     secrets.ca = Some(generate_ca()?);
-
-    secrets.network = Some(NetworkSettings {
-        mcc: prompt_number("Mobile Country Code (MCC)", 204, 1023)?,
-        mnc: prompt_number("Mobile Network Code (MNC)", 1337, 16383)?,
-    });
 
     for (kind, extra) in [
         (NodeType::SubscriberService, ""),
@@ -328,6 +292,7 @@ pub fn init(directory: &Path) -> Result<()> {
     create_missing_links(&mut secrets)?;
     secrets.save(directory)?;
     println!("[+] Updated {}", directory.join("secrets.toml").display());
+    println!("[i] Next, set MCC/MNC and the frequency plan with 'infra_helper network'.");
     Ok(())
 }
 
@@ -346,8 +311,9 @@ pub fn add(directory: &Path, kind: NodeType) -> Result<()> {
     if secrets.ca.is_none() {
         return Err("secrets.toml has no CA; run 'infra_helper init' first".into());
     }
+    let network = secrets.network.ok_or(crate::network::MISSING)?;
     if kind == NodeType::BaseStation {
-        add_bs(&mut secrets)?;
+        add_bs(&mut secrets, &network)?;
     } else {
         if let Some((existing, _)) = secrets.nodes.iter().find(|(_, node)| node.kind == kind) {
             return Err(format!("{existing} is already a {}; at most one is supported.", service_label(kind)).into());
@@ -391,10 +357,7 @@ fn add_service(secrets: &mut Secrets, kind: NodeType) -> Result<()> {
     println!("    Generating privkey and signing with CA for {id}..");
     let mut node = generate_server(ca, id, kind, host)?;
     if kind == NodeType::SubscriberService {
-        secrets.subscriber_service = Some(SubscriberServiceSettings {
-            allow_when_unavailable: ask_yes_no("Do you want a base station to allow clients if it can't connect to subscriber-service?")?,
-            allow_unknown: ask_yes_no("Do you want the subscriber-service to allow unknown radios on the network?")?,
-        });
+        secrets.subscriber_service = Some(crate::bootstrap::prompt(&crate::aie::approved_algs(secrets))?);
     }
     if kind == NodeType::Control {
         let password = read_reply("Password for web user admin (leave empty to disable web access):")?;
@@ -408,7 +371,7 @@ fn add_service(secrets: &mut Secrets, kind: NodeType) -> Result<()> {
     Ok(())
 }
 
-fn add_bs(secrets: &mut Secrets) -> Result<()> {
+fn add_bs(secrets: &mut Secrets, network: &crate::network::NetworkSettings) -> Result<()> {
     if secrets.nodes.values().filter(|node| node.kind == NodeType::BaseStation).count() >= 99 {
         return Err("At most 99 base stations are supported.".into());
     }
@@ -418,7 +381,7 @@ fn add_bs(secrets: &mut Secrets) -> Result<()> {
         .find(|id| !secrets.nodes.contains_key(id))
         .ok_or("No free base station IDs remain.")?;
     println!("    Generating node {id}..");
-    let radio = crate::radio::prompt()?;
+    let radio = crate::radio::prompt(network)?;
     let aie = crate::aie::report_for_new(secrets, &id);
     secrets.nodes.insert(
         id,
@@ -502,27 +465,14 @@ fn create_missing_links(secrets: &mut Secrets) -> Result<()> {
 pub fn show(directory: &Path) -> Result<()> {
     let secrets = Secrets::load(directory)?;
     println!("[i] You now have:");
-    for subscriber in &secrets.subscribers {
-        println!(
-            "Mobile station: {} ({})",
-            subscriber.ssi,
-            if subscriber.enabled { "enabled" } else { "disabled" }
-        );
-    }
     if secrets.tetrapack.is_some() {
         println!("Brew backend: TetraPack");
-    }
-    if let Some(ccks) = &secrets.cck {
-        println!(
-            "Air interface encryption CCK-ids: {} (base stations), {} (subscriber service)",
-            ccks.base_id,
-            ccks.subscriber_service_id()
-        );
     }
     println!(
         "Certificate Authority: {}",
         if secrets.ca.is_some() { "yes" } else { "no (run init)" }
     );
+    println!("{}", crate::network::describe(secrets.network));
     for (kind, label) in [
         (NodeType::BaseStation, "Base stations"),
         (NodeType::SubscriberService, "Subscriber Services"),
@@ -541,6 +491,12 @@ pub fn show(directory: &Path) -> Result<()> {
                     "  (host {host}, certificate expires {})",
                     node.not_after.as_deref().unwrap_or("unknown")
                 );
+            }
+            if let (Some(radio), Some(network)) = (&node.radio, &secrets.network) {
+                match network.frequencies(radio.main_carrier) {
+                    Ok((downlink, uplink)) => print!("  (carrier {}: downlink {downlink} Hz, uplink {uplink} Hz)", radio.main_carrier),
+                    Err(error) => print!("  (carrier {}: {error})", radio.main_carrier),
+                }
             }
             if let Some(web) = &node.web_certificate {
                 print!("  (web dashboard certificate expires {})", web.not_after);

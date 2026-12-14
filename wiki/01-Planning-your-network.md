@@ -63,8 +63,10 @@ Standard duplex spacings in the 400 MHz band (band 4):
 | 4 | 5 MHz |
 | 5 | 9.5 MHz |
 
-`infra_helper add bs` prints the table for the band you pick and shows the resulting
-frequencies for confirmation.
+All base stations of a network share the band, carrier offset, duplex spacing and reverse
+operation, set with `infra_helper network`, which prints the table for the band you pick.
+Each base station has its own carrier, asked by `infra_helper add bs`, which shows how the
+resulting frequencies are derived for confirmation.
 
 **Worked example** (the default of the examples): band 4, carrier 1521, offset 0, duplex
 index 4:
@@ -136,7 +138,17 @@ Brew section, and radios only talk to each other through that one base station.
 ### Subscriber service
 
 Add the subscriber service when you want to **control which radios may use the cell**, or
-keep subscriber data in one place for several base stations. 
+keep subscriber data in one place for several base stations. It decides which radios may
+register, which groups they may use and which groups must be encrypted, holds the radios'
+authentication keys, and generates the Common Cipher Keys that encryption (class 3) needs.
+You manage all of this in the control service dashboard. Without a subscriber service, every
+radio may register and use every group, all in clear, and encryption is not possible.
+
+When you set it up, `infra_helper` asks for the starting admission policy: whether radios
+without an MS record (unknown radios) are admitted and to which groups, and whether groups
+without a talkgroup profile of their own may be used (a default talkgroup profile), with or
+without encryption. A group can only be used if it has a talkgroup profile, its own or the
+default one. See the [subscriber service README](../bins/bluestation-subscriber-service/README.md).
 
 ### Control service and web dashboard
 
@@ -163,7 +175,8 @@ are 24-bit numbers (0–16777215). Decide them in advance:
 
 - **Which ISSIs do your radios get?** On TetraPack, use your BrandMeister DMR ID(s)
 - **Which groups exist?** Group numbers must be programmed in radios and, if you use a
-  subscriber service, may also need to be allowed there
+  subscriber service, need a talkgroup profile there (or a default one) and must be in an
+  MS profile of the radio
 - **What stays local?** By default SSIs 0–90 are *local*: traffic for them never leaves the
   cell over Brew, and Brew traffic for them is dropped. Change this with `local_ssi_ranges` in
   `[cell_info]` of `bs.toml` for your base stations. 
@@ -177,12 +190,12 @@ Write down these answers; you will need them in the next chapters.
 | Downlink and uplink frequencies (band, carrier, offset, duplex index) | |
 | MCC / MNC | |
 | Brew backend: TetraPack (with account) / own network core / none | |
-| Subscriber service? Allow unknown radios? | |
+| Subscriber service? Admit unknown radios, and to which groups? Default talkgroup profile, encrypted or not? | |
 | Control service and dashboard? | |
 | Number of base stations, and the SDR and host of each | |
 | Hostname or IP address of each server, and which host runs it | |
 | ISSIs and GSSIs to program in the radios | |
-| Encryption wanted? (Needs your own network core, licensed use, and approval) | |
+| Encryption wanted? (Needs your own network core, a subscriber service, licensed use, and approval) | |
 
 Continue with [Hardware selection](02-Hardware-selection.md).
 

@@ -13,6 +13,11 @@ backend = "None"
 mcc = 204
 mnc = 1337
 
+[[netcom]]
+host = "127.0.0.1"
+port = 9003
+usage = ["SubscriberService"]
+
 [cell_info]
 main_carrier = 1521
 freq_band = 4
@@ -20,8 +25,6 @@ freq_offset = 0
 duplex_spacing = 4
 reverse_operation = false
 location_area = 2
-cck_id = 1
-cck = "00010203040506070809"
 "#;
 
 fn approval(node_id: &str, algs: &[AieAlg]) -> String {
@@ -143,8 +146,19 @@ fn invalid_security_settings_rejected() {
     assert!(SharedConfig::try_from_parts(cfg).err().unwrap().contains("node_id"));
 
     let cfg = parse(
-        &BASE.replace("cck_id = 1\ncck = \"00010203040506070809\"\n", ""),
-        "security_class = 3",
+        &BASE.replace(
+            "[[netcom]]\nhost = \"127.0.0.1\"\nport = 9003\nusage = [\"SubscriberService\"]\n",
+            "",
+        ),
+        &format!(
+            "security_class = 3\naie_approval = \"{}\"",
+            approval("bs01", &[AieAlg::Tea1, AieAlg::Tea3])
+        ),
     );
-    assert!(SharedConfig::try_from_parts(cfg).err().unwrap().contains("needs a CCK"));
+    assert!(
+        SharedConfig::try_from_parts(cfg)
+            .err()
+            .unwrap()
+            .contains("needs a subscriber service")
+    );
 }

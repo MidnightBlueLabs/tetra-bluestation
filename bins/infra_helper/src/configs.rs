@@ -2,11 +2,13 @@
 //!
 //! A node folder holds two kinds of files:
 //! - owned files, derived entirely from secrets.toml: the remote servers and authorized clients
-//!   files, certificates, keys and `RUN.txt`, the subscriber database once subscribers were added
-//!   and the CCK database once encryption was approved. They are rewritten whenever their content
-//!   would change, so adding or removing a node updates exactly the nodes linked to it.
+//!   files, certificates, keys and `RUN.txt`. They are rewritten whenever their content would
+//!   change, so adding or removing a node updates exactly the nodes linked to it.
 //! - seeded files, created once from the examples and then left to the operator: the main
-//!   configs and the subscriber service databases. `--overwrite` regenerates them.
+//!   configs. When a regenerated main config differs from the existing one, for example after
+//!   `network` or because of local edits, the operator is asked before it is overwritten.
+//!
+//! Databases, such as the subscriber service's SQLite database, are never touched.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -17,16 +19,16 @@ use tetra_config::bluestation_bs::{write_aie_approval, write_security_class};
 use tetra_netcom::validate_password_hash;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::Result;
-use crate::aie::SUBSCRIBER_KEYS;
 use crate::certificates::{expires_within, generate_web_server, private_dir, private_file, valid_host, validate_certificate};
 use crate::infra::{Link, NodeType, OWNED_LOCK, Secrets};
+use crate::{Result, ask_yes_no_default};
 
 /// Servers a node connects to, referenced by `remote_servers_file`.
 const REMOTE_SERVERS: &str = "remote-servers.toml";
 /// Nodes allowed to connect to a server, referenced by `authorized_clients_file`.
 const AUTHORIZED_CLIENTS: &str = "authorized-clients.toml";
-const SUBSCRIBER_DATABASE: &str = "subscriber-service-db.toml";
+/// The subscriber service's SQLite database, which it creates itself.
+const SUBSCRIBER_DATABASE: &str = "subscriber-service.sqlite";
 
 /// Renew the dashboard certificate once it has less than this much validity left.
 const WEB_CERT_RENEWAL_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -107,12 +109,8 @@ fn read_examples(root: &Path, kind: NodeType) -> Result<BTreeMap<String, Documen
 }
 
 fn validate(secrets: &Secrets) -> Result<()> {
-    let mut ssis = HashSet::new();
-    for subscriber in &secrets.subscribers {
-        subscriber.validate()?;
-        if !ssis.insert(subscriber.ssi) {
-            return Err(format!("Duplicate subscriber SSI {}", subscriber.ssi).into());
-        }
+    if let Some(settings) = &secrets.subscriber_service {
+        settings.validate()?;
     }
     if let Some(tetrapack) = &secrets.tetrapack {
         if secrets.nodes.values().any(|node| node.kind == NodeType::NetworkCore) {
@@ -126,6 +124,8 @@ fn validate(secrets: &Secrets) -> Result<()> {
             return Err("Invalid TetraPack credentials in secrets.toml".into());
         }
     }
+    let network = secrets.network.ok_or(crate::network::MISSING)?;
+    network.validate()?;
     if secrets.nodes.is_empty() {
         return Err("No nodes defined; run 'infra_helper add bs' first".into());
     }
@@ -134,10 +134,13 @@ fn validate(secrets: &Secrets) -> Result<()> {
             return Err("Invalid node ID in secrets.toml (use letters, digits, underscores or hyphens)".into());
         }
         if node.kind == NodeType::BaseStation {
-            node.radio
+            let radio = node
+                .radio
                 .as_ref()
-                .ok_or_else(|| format!("Base station {id} is missing radio settings"))?
-                .frequencies()?;
+                .ok_or_else(|| format!("Base station {id} is missing radio settings"))?;
+            network
+                .frequencies(radio.main_carrier)
+                .map_err(|e| format!("Base station {id}: {e}; see 'infra_helper network'"))?;
         } else {
             if secrets.nodes.values().filter(|other| other.kind == node.kind).count() > 1 {
                 return Err("Config generation supports one server of each type".into());
@@ -222,15 +225,15 @@ fn remote_servers(id: &str, secrets: &Secrets, ports: &BTreeMap<String, u16>) ->
             }
             NodeType::SubscriberService => {
                 entry["use_tls"] = value(true);
-                entry["usage"] = strings(&["MsAuthQuery", "GroupStoreQuery", "CckQuery", "SubscriberStoreQuery"]);
+                entry["usage"] = strings(&["SubscriberService"]);
                 push_table(&mut netcom, entry);
             }
             NodeType::Control => {
                 entry["use_tls"] = value(true);
-                entry["authorizations"] = if node.kind == NodeType::BaseStation {
-                    strings(&["Telemetry", "ControlSendSds", "ControlLst"])
-                } else {
-                    strings(&["Telemetry"])
+                entry["authorizations"] = match node.kind {
+                    NodeType::BaseStation => strings(&["Telemetry", "ControlSendSds", "ControlLst"]),
+                    NodeType::SubscriberService => strings(&["Telemetry", "SubscriberProvisioningQuery", "SubscriberProvisioningManage"]),
+                    NodeType::NetworkCore | NodeType::Control => strings(&["Telemetry"]),
                 };
                 push_table(&mut netcom, entry);
             }
@@ -280,7 +283,7 @@ fn check_destination(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Result<()> {
+pub(crate) fn generate(directory: &Path, examples: &Path) -> Result<()> {
     let (_lock, mut secrets) = Secrets::load_for_update(directory)?;
     validate(&secrets)?;
     let ca = secrets.ca.as_ref().ok_or("No CA; run 'infra_helper init' first")?;
@@ -325,14 +328,10 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
         }
         templates.insert(id.clone(), documents);
     }
-    let network = secrets
-        .network
-        .ok_or("Missing network settings in secrets.toml; initialize MCC/MNC with 'infra_helper init'")?;
-    if network.mcc > 1023 || network.mnc > 16383 {
-        return Err("Invalid network settings: MCC must be 0-1023 and MNC must be 0-16383".into());
-    }
+    let network = secrets.network.expect("network settings validated above");
     let ca = secrets.ca.as_ref().unwrap();
     let mut output: BTreeMap<String, Files> = BTreeMap::new();
+    let mut approved = false;
     for (id, node) in &secrets.nodes {
         let mut documents = templates.remove(id).unwrap();
         let (_, config, _) = service(node.kind);
@@ -353,18 +352,13 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
             );
         }
         if node.kind == NodeType::BaseStation {
-            if let Some(settings) = secrets.subscriber_service {
-                doc["cell_info"]["allow_subscriber_service_unavailable"] = value(settings.allow_when_unavailable);
-            }
-            doc["net_info"]["mcc"] = value(i64::from(network.mcc));
-            doc["net_info"]["mnc"] = value(i64::from(network.mnc));
             doc["node_id"] = value(id.as_str());
             if let Some(consent) = &node.aie {
                 match consent.binding(id, network)? {
                     Some(binding) => {
                         write_aie_approval(doc, &binding);
                         write_security_class(doc, 3);
-                        crate::aie::write_bs_cck(doc, secrets.cck.as_ref());
+                        approved = true;
                     }
                     None => println!(
                         "[!] The approval of air interface encryption for {id} no longer matches its settings; \
@@ -373,24 +367,12 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
                 }
             }
             let radio = node.radio.as_ref().expect("radio settings validated above");
-            let (downlink, uplink) = radio.frequencies()?;
+            crate::network::write_bs_config(doc, &network, radio.main_carrier)?;
             doc["phy_io"]["backend"] = value("SoapySdr");
-            doc["phy_io"]["soapysdr"]["tx_freq"] = value(i64::from(downlink));
-            doc["phy_io"]["soapysdr"]["rx_freq"] = value(i64::from(uplink));
             if let Some(device) = &radio.device {
                 doc["phy_io"]["soapysdr"]["device"] = value(device);
             } else if let Some(soapy) = doc["phy_io"]["soapysdr"].as_table_mut() {
                 soapy.remove("device");
-            }
-            doc["cell_info"]["freq_band"] = value(i64::from(radio.freq_band));
-            doc["cell_info"]["main_carrier"] = value(i64::from(radio.main_carrier));
-            doc["cell_info"]["freq_offset"] = value(i64::from(radio.freq_offset));
-            doc["cell_info"]["duplex_spacing"] = value(i64::from(radio.duplex_spacing));
-            doc["cell_info"]["reverse_operation"] = value(radio.reverse_operation);
-            if let Some(delta) = radio.custom_duplex_spacing {
-                doc["cell_info"]["custom_duplex_spacing"] = value(i64::from(delta));
-            } else if let Some(cell) = doc["cell_info"].as_table_mut() {
-                cell.remove("custom_duplex_spacing");
             }
         } else {
             let bind = if node.host.as_deref().unwrap().parse::<std::net::Ipv6Addr>().is_ok() {
@@ -413,50 +395,10 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
         }
         match node.kind {
             NodeType::SubscriberService => {
-                if let Some(settings) = secrets.subscriber_service {
-                    doc["allow_unknown"] = value(settings.allow_unknown);
-                }
+                let algs = crate::aie::approved_algs(&secrets);
+                secrets.subscriber_service.clone().unwrap_or_default().write_bootstrap(doc, &algs)?;
+                crate::bootstrap::write_aie_enabled_algs(doc, &algs);
                 doc["database"] = value(format!("./{SUBSCRIBER_DATABASE}"));
-                doc["groups"] = value("./subscriber-service-groups.toml");
-                doc["keys"] = value(format!("./{SUBSCRIBER_KEYS}"));
-                for name in [SUBSCRIBER_DATABASE, "subscriber-service-groups.toml", SUBSCRIBER_KEYS] {
-                    if !documents.contains_key(name) {
-                        return Err(format!("Missing example subscriber-service/{name}").into());
-                    }
-                }
-                // With encryption approved, the CCK database holds the generated subscriber service CCK.
-                if let Some(ccks) = &secrets.cck {
-                    documents.remove(SUBSCRIBER_KEYS);
-                    files.insert(SUBSCRIBER_KEYS.into(), owned(crate::aie::subscriber_service_keys(ccks)));
-                }
-                // Records saved with add-ms are kept up to date; without any, the database starts
-                // empty, with the example's format comments, for the operator to fill in.
-                let mut database = documents.remove(SUBSCRIBER_DATABASE).unwrap();
-                // The comments before the first example record document the format.
-                let header = database
-                    .get("record")
-                    .and_then(Item::as_array_of_tables)
-                    .and_then(|records| records.get(0))
-                    .and_then(|record| record.decor().prefix())
-                    .and_then(|prefix| prefix.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                database.remove("record");
-                if secrets.subscribers.is_empty() {
-                    database.set_trailing(header);
-                    files.insert(SUBSCRIBER_DATABASE.into(), seeded(database.to_string()));
-                } else {
-                    let mut records = ArrayOfTables::new();
-                    for subscriber in &secrets.subscribers {
-                        let record = toml::to_string(subscriber)?.parse::<DocumentMut>()?;
-                        push_table(&mut records, record.as_table().clone());
-                    }
-                    if let Some(first) = records.get_mut(0) {
-                        first.decor_mut().set_prefix(header);
-                    }
-                    database["record"] = Item::ArrayOfTables(records);
-                    files.insert(SUBSCRIBER_DATABASE.into(), owned(database.to_string()));
-                }
             }
             NodeType::Control => {
                 if let Some(hash) = &node.web_admin_password_hash {
@@ -506,8 +448,13 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
             NodeType::Control => "bluestation-control-service control.toml",
         };
         let mut run = format!(
-            "Run from this node's directory (all paths are relative):\n\n{command}\n\nReview example radio, subscriber and group settings before use. Server hostnames must resolve from their clients.\n"
+            "Run from this node's directory (all paths are relative):\n\n{command}\n\nReview the example settings before use. Server hostnames must resolve from their clients.\n"
         );
+        if node.kind == NodeType::SubscriberService {
+            run.push_str(&format!(
+                "\nOn its first start the service creates its database {SUBSCRIBER_DATABASE} from [bootstrap] in subscriber-service.toml, with a random CCK. Manage radios, profiles and CCKs in the control service dashboard.\n"
+            ));
+        }
         if let Some(url) = dashboard {
             run.push_str(&format!(
                 "\nThe web dashboard is served at {url}. Its certificate is signed by the private CA: import ca-cert.pem into your browser's trusted authorities.\n"
@@ -517,8 +464,13 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
         output.insert(id.clone(), files);
     }
 
+    if approved {
+        crate::aie::warn_without_subscriber_service(&secrets);
+    }
+
     // Preflight every destination and decide what to write before touching any file.
     let mut changes: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+    let mut differing = Vec::new();
     for (id, files) in &output {
         let node_dir = directory.join(id);
         check_destination(&node_dir, true)?;
@@ -527,16 +479,28 @@ pub(crate) fn generate(directory: &Path, examples: &Path, overwrite: bool) -> Re
         for (name, file) in files {
             let path = node_dir.join(name);
             check_destination(&path, false)?;
-            let write = match fs::read(&path) {
-                Ok(existing) => existing != file.contents && (file.owned || overwrite),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            match fs::read(&path) {
+                Ok(existing) if existing == file.contents => {}
+                Ok(_) if !file.owned => differing.push((id.clone(), name.clone(), path)),
+                Ok(_) => written.push(name.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => written.push(name.clone()),
                 Err(e) => return Err(format!("Cannot read {}: {e}", path.display()).into()),
-            };
-            if write {
-                written.push(name.clone());
             }
         }
         changes.insert(id.clone(), (new_node, written));
+    }
+    if !differing.is_empty() {
+        println!("[i] These existing configs differ from what the examples and secrets.toml give:");
+        for (_, _, path) in &differing {
+            println!("      {}", path.display());
+        }
+        if ask_yes_no_default("Overwrite them, discarding their local edits?", false)? {
+            for (id, name, _) in differing {
+                changes.get_mut(&id).expect("listed above").1.push(name);
+            }
+        } else {
+            println!("[i] Kept them unchanged.");
+        }
     }
     if issued_web_certificate {
         secrets.save(directory)?;

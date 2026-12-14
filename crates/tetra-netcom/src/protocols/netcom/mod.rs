@@ -8,6 +8,7 @@ pub use tetra_netcom_wire::{NETCOM_SUBPROTOCOL, custom, request, response, telem
 pub mod codec;
 pub mod convert;
 pub mod node;
+pub mod subscriber_provisioning;
 pub mod subscriber_service;
 
 /// HTTP path on which a Netcom client authenticates and is handed its WebSocket endpoint

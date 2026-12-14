@@ -1,8 +1,6 @@
 mod common;
 
-use tetra_config::bluestation_bs::{
-    CircuitState, CircuitStreamDest, CircuitStreamSrc, GroupStore, SharedConfig, StackMode, StackState, TetraCircuit,
-};
+use tetra_config::bluestation_bs::{CircuitState, CircuitStreamDest, CircuitStreamSrc, SharedConfig, StackMode, StackState, TetraCircuit};
 use tetra_core::{
     AieAlg, BitBuffer, SecurityClass, TdmaTime,
     address::{SsiType, TetraAddress},
@@ -15,7 +13,6 @@ use tetra_entities::umac::{
     umac_bs::UmacBs,
 };
 use tetra_netcom::protocols::netcom::convert::ToWire;
-use tetra_netcom::protocols::netcom::subscriber_service::GroupRecord;
 use tetra_pdus::umac::{
     enums::{
         access_assign_dl_usage::AccessAssignDlUsage, basic_slotgrant_cap_alloc::BasicSlotgrantCapAlloc,
@@ -37,7 +34,7 @@ fn get_testing_slotter() -> (BsChannelScheduler, StackState) {
     let _guard = setup_logging_default(None);
     let config = SharedConfig::from_parts(ComponentTest::get_default_test_config(StackMode::Bs));
     let state = StackState::from_config(config.clone());
-    let precomps = UmacBs::generate_precomps(&config, true);
+    let precomps = UmacBs::generate_precomps(&config, true, None);
     let mut sched = BsChannelScheduler::new(config, state.clone(), precomps);
     sched.set_dl_time(TdmaTime::default().add_timeslots(2));
     (sched, state)
@@ -131,11 +128,42 @@ fn setup_class3_group(state: &StackState, alg: AieAlg) {
         cs.cck_set_current(Cck { cck_id: 1, key: CCK });
         cs.class_switch(SecurityClass::Class3).unwrap();
     });
-    state.set_groups(GroupStore::from_records(vec![GroupRecord {
-        gssi: 4321,
+    provision_group(state, 4321, Some(alg));
+}
+
+/// Gives the stack the provisioning of the subscriber service, with a talkgroup profile for
+/// `gssi` requiring `alg`, an unknown-MS profile for every group, and every ISSI admitted
+fn provision_group(state: &StackState, gssi: u32, alg: Option<AieAlg>) {
+    use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+        MsProfile, SubscriberProvisioning, SubscriberProvisioningChange, SubscriberProvisioningVersion, TgEncryption, TgProfile,
+    };
+    let mut p = SubscriberProvisioning::new(SubscriberProvisioningVersion {
+        generation: 1,
+        revision: 0,
+    });
+    let profile = TgProfile {
+        gssi,
         label: "test".to_string(),
-        aie_alg: Some(alg.to_wire()),
-    }]));
+        encryption: alg.map(|alg| TgEncryption {
+            alg: alg.to_wire(),
+            gck_n: None,
+        }),
+        etee: false,
+        enabled: true,
+    };
+    let everything = MsProfile {
+        id: 1,
+        label: "All".to_string(),
+        groups: vec![(0, tetra_core::ssiset::MAX_SSI)],
+    };
+    for change in [
+        SubscriberProvisioningChange::PutTgProfile(profile),
+        SubscriberProvisioningChange::PutMsProfile(everything),
+        SubscriberProvisioningChange::SetUnknownMsProfile { id: Some(1) },
+    ] {
+        p.apply(change).unwrap();
+    }
+    state.with_subscriber_provisioning_mut(|s| s.replace(p));
 }
 
 /// Steals a half slot on the test circuit on ts 2 for a group addressed SDU. Returns the parsed

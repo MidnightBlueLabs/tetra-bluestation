@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::error::NetErrorType;
 use super::node::NodeCapabilities;
-use super::subscriber_service::{AuthData, CckRecord, GroupRecord, SubscriberRecord};
+use super::subscriber_provisioning::{SubscriberProvisioningSnapshot, SubscriberProvisioningVersion};
+use super::subscriber_service::{AuthData, CckInfo, CckRecord};
 use super::telemetry::{CallInfo, EndpointStatus, InboundSession, MsInfo};
+use super::tetra::AieAlg;
 
 /// Response to a request. Always carries the originating request's `handle`. Every
 /// request produces exactly one response: a generic [`Ok`](NetcomResponse::Ok)
@@ -65,14 +67,27 @@ pub enum NetcomResponse {
         dck: Option<[u8; 10]>,
     },
 
-    /// Response to `GetGroupStore`.
-    GroupStore { handle: u32, groups: Vec<GroupRecord> },
+    /// Response to `GetSubscriberProvisioning`: the current provisioning, or None if the
+    /// requester already knows the current version, and the air interface encryption algorithms
+    /// talkgroups may require. With none, encryption is disabled: no talkgroup may require air
+    /// interface or end-to-end encryption.
+    SubscriberProvisioning {
+        handle: u32,
+        snapshot: Option<SubscriberProvisioningSnapshot>,
+        aie_algs: Vec<AieAlg>,
+    },
 
-    /// Response to `GetCcks`.
+    /// Response to `EditSubscriberProvisioning`: the version the edit resulted in.
+    SubscriberProvisioningEdited {
+        handle: u32,
+        version: SubscriberProvisioningVersion,
+    },
+
+    /// Response to `GetCcks`, oldest first.
     Ccks { handle: u32, ccks: Vec<CckRecord> },
 
-    /// Response to `GetSubscribers`. Disabled subscribers are left out.
-    Subscribers { handle: u32, subscribers: Vec<SubscriberRecord> },
+    /// Response to `ListCcks` and `GenerateCck`: every CCK without its key, oldest first.
+    CckList { handle: u32, ccks: Vec<CckInfo> },
 
     /// Response to `CustomRequest`. `kind` repeats the request's kind, and `raw_data` is the
     /// answer in the encoding the extension chooses.

@@ -14,7 +14,7 @@ use crate::netcom::{
     telemetry::{telemetry_channel, unix_time_ms},
 };
 use crossbeam_channel::unbounded;
-use tetra_config::bluestation_bs::{CfgBrew, SharedConfig};
+use tetra_config::bluestation_bs::{CfgBrew, SharedConfig, SharedProvisioningVersion};
 use tetra_core::SharedTdmaTime;
 use tetra_core::tetra_entities::TetraEntity;
 pub use tetra_netcom::client::NetcomShutdown;
@@ -39,6 +39,7 @@ pub fn build_all_links() -> NetcomEntityLinkCollection {
     let mut cmd_resp_receivers = HashMap::new();
     let mut query_receivers = HashMap::new();
     let mut query_resp_senders = HashMap::new();
+    let mut remote_telemetry_senders = HashMap::new();
 
     let entities = [
         TetraEntity::Phy,
@@ -56,6 +57,7 @@ pub fn build_all_links() -> NetcomEntityLinkCollection {
         let (cmd_resp_tx, cmd_resp_rx) = unbounded();
         let (query_tx, query_rx) = unbounded();
         let (query_resp_tx, query_resp_rx) = unbounded();
+        let (remote_telemetry_tx, remote_telemetry_rx) = unbounded();
 
         let endpoint = NetcomEntityLink::new(
             cmd_rx,
@@ -64,12 +66,14 @@ pub fn build_all_links() -> NetcomEntityLinkCollection {
             query_resp_rx,
             tele_sink.sender().clone(),
             Arc::clone(&registry),
+            remote_telemetry_rx,
         );
         endpoints.insert(e, endpoint);
         cmd_senders.insert(e, cmd_tx);
         cmd_resp_receivers.insert(e, cmd_resp_rx);
         query_receivers.insert(e, query_rx);
         query_resp_senders.insert(e, query_resp_tx);
+        remote_telemetry_senders.insert(e, remote_telemetry_tx);
     }
 
     NetcomEntityLinkCollection {
@@ -79,7 +83,9 @@ pub fn build_all_links() -> NetcomEntityLinkCollection {
         query_receivers,
         query_resp_senders,
         telemetry_source: tele_source,
+        remote_telemetry_senders,
         dl_time: SharedTdmaTime::default(),
+        provisioning_version: SharedProvisioningVersion::default(),
     }
 }
 
@@ -93,6 +99,8 @@ pub struct StackNetcomLinks {
     entities: HashMap<TetraEntity, NetcomEntityLink>,
     /// Mirror of the stack's downlink time, read by the netcom broker
     pub dl_time: Option<SharedTdmaTime>,
+    /// Mirror of the applied subscriber provisioning version, read by the netcom broker
+    pub provisioning_version: Option<SharedProvisioningVersion>,
     /// Close at shutdown, so that the endpoints see the connections closed rather than dropped
     pub shutdown: NetcomShutdown,
 }
@@ -132,6 +140,7 @@ pub fn start_netcom_with_profile(
     let mut stack_links = StackNetcomLinks {
         entities: HashMap::new(),
         dl_time: Some(links.dl_time.clone()),
+        provisioning_version: Some(links.provisioning_version.clone()),
         shutdown: NetcomShutdown::default(),
     };
     for entity in entities {
@@ -147,6 +156,7 @@ pub fn start_netcom_with_profile(
         links.cmd_resp_receivers.remove(&entity);
         links.query_receivers.remove(&entity);
         links.query_resp_senders.remove(&entity);
+        links.remote_telemetry_senders.remove(&entity);
     }
 
     if !custom.is_empty() && !profile.supports(NetcomRequestType::CustomRequest) {

@@ -140,11 +140,6 @@ voice_service = true
 # System code (0-15) - identifies the TETRA system version. 3 = ETSI EN 300 392-2 V3.1.1
 # system_code = 3
 
-# Accept class 1 registrations if the initial subscriber-service query cannot
-# be answered (unavailable or timeout). Explicit refusals and authentication
-# failures still reject the radio; class 3 still requires authentication.
-# allow_subscriber_service_unavailable = false
-
 # Sharing mode for the main control channel
 # sharing_mode = 0
 
@@ -174,27 +169,22 @@ local_ssi_ranges = [
     [0, 90],
 ]
 
-# Common Cipher Key (CCK), required for security class 3: an ID and 20 hex digits.
-# A CCK retrieved from the subscriber service replaces it. 'infra_helper approve-aie'
-# sets a randomly generated one.
-# cck_id = 1
-# cck = "00112233445566778899"
-
 ###############################################################################
 
 # Security
 [security]
 
 # 1: authentication only, no air interface encryption (default).
-# 3: air interface encryption with the TEA algorithms in aie_enabled_algs, using a CCK
-#    (cell_info.cck) and per-radio DCKs. Requires the approval below.
+# 3: air interface encryption with the TEA algorithms in aie_enabled_algs, using the newest
+#    CCK of the subscriber service and per-radio DCKs. Requires a [[netcom]] endpoint with
+#    usage ["SubscriberService"] and the approval below.
 security_class = 1
 
 # Air interface encryption (TEA) may only be used by licensed parties, so class 3 requires
 # an explicit approval. Run once:
 #     bluestation-bs --approve-aie bs.toml [--aie-algs TEA1,TEA3]
 # (or 'infra_helper approve-aie' for all base stations of an infrastructure, which also sets
-# security_class = 3 and a generated CCK). It shows the notice, asks for confirmation and
+# security_class = 3). It shows the notice, asks for confirmation and
 # writes node_id, aie_enabled_algs and aie_approval into this file. The approval survives
 # updates and moving this file to another machine, but changing node_id, net_info.mcc,
 # net_info.mnc or aie_enabled_algs revokes it.
@@ -272,13 +262,17 @@ use_tls = false
 # ca_cert = "./ca-cert.pem"
 authorizations = ["Telemetry", "ControlSendSds", "ControlLst"]
 
-# Subscriber service — answers authentication, group-store, CCK and subscriber-store queries.
-# See example_configs/subscriber-service/subscriber-service.toml.
-# usage selects which queries this BS sends; the service must authorize them for this BS.
-# Also available: "SubscriberStoreQuery" (the subscriber list).
+# Subscriber service — authenticates radios and provides the subscriber provisioning
+# (which radios may register, which groups they may use and how those are encrypted) and
+# the CCKs. See example_configs/subscriber-service/subscriber-service.toml.
+# With an endpoint of usage ["SubscriberService"], the BS only starts its radio once it has
+# retrieved the provisioning (and, in class 3, the CCKs), retrying until it can; it then
+# follows the changes the service pushes. The service must grant this BS MsAuthQuery and
+# SubscriberProvisioningQuery, and CckQuery in class 3.
+# Without such an endpoint, every radio may register and use every group, all in clear.
 [[netcom]]
 host = "localhost"
 port = 9003
 use_tls = false
 # ca_cert = "./ca-cert.pem"
-usage = ["MsAuthQuery", "GroupStoreQuery", "CckQuery"]
+usage = ["SubscriberService"]

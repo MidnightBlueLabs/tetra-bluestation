@@ -844,7 +844,5 @@ impl TetraEntityTrait for Llc {
 
         // Step 4 / 4: Send any U-DATA messages
         _had_activity |= self.submit_udata_msgs_to_umac(queue);
-
-
     }
 }

@@ -52,7 +52,11 @@ impl UmacAieHelper {
                 Some((dck.key, cipher))
             })?,
             SsiType::Gssi => {
-                let alg = self.state.with_groups(|g| g?.aie_alg(addr.ssi))?;
+                let alg = self
+                    .state
+                    .with_subscriber_provisioning(|p| p.group_encryption(addr.ssi))
+                    .map(|e| e.alg)
+                    .filter(|alg| aie::is_compiled(*alg))?;
                 (self.get_cck()?.0, alg)
             }
             _ => return None,
@@ -246,19 +250,28 @@ location_area = 2
     /// Configures GSSI as an encrypted group, an unencrypted group GSSI + 1, and GSSI + 3 with an
     /// algorithm that is not implemented.
     pub(crate) fn set_test_groups(state: &StackState) {
-        use tetra_config::bluestation_bs::GroupStore;
         use tetra_netcom::protocols::netcom::convert::ToWire;
-        use tetra_netcom::protocols::netcom::subscriber_service::GroupRecord;
-        let group = |gssi, aie_alg: Option<AieAlg>| GroupRecord {
-            gssi,
-            label: String::new(),
-            aie_alg: aie_alg.to_wire(),
+        use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+            SubscriberProvisioning, SubscriberProvisioningChange, SubscriberProvisioningVersion, TgEncryption, TgProfile,
         };
-        state.set_groups(GroupStore::from_records(vec![
-            group(GSSI, Some(GROUP_ALG)),
-            group(GSSI + 1, None),
-            group(GSSI + 3, Some(AieAlg::Tea4)),
-        ]));
+        let mut p = SubscriberProvisioning::new(SubscriberProvisioningVersion {
+            generation: 1,
+            revision: 0,
+        });
+        for (gssi, alg) in [(GSSI, Some(GROUP_ALG)), (GSSI + 1, None), (GSSI + 3, Some(AieAlg::Tea4))] {
+            let profile = TgProfile {
+                gssi,
+                label: String::new(),
+                encryption: alg.map(|alg: AieAlg| TgEncryption {
+                    alg: alg.to_wire(),
+                    gck_n: None,
+                }),
+                etee: false,
+                enabled: true,
+            };
+            p.apply(SubscriberProvisioningChange::PutTgProfile(profile)).unwrap();
+        }
+        state.with_subscriber_provisioning_mut(|s| s.replace(p));
     }
 
     /// Puts a group call to GSSI on a traffic timeslot, encrypted with `aie` if set.

@@ -4,6 +4,7 @@
 mod error;
 mod request;
 mod response;
+mod subscriber_provisioning;
 mod subscriber_service;
 mod telemetry;
 

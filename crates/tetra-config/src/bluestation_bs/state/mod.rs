@@ -9,18 +9,17 @@
 //!   component out for the duration of the closure, so other components can be accessed inside
 //!   it, but taking the same component again panics. `take_*` and `put_*` do the same in two
 //!   steps.
-//! - [`GroupStore`], [`FullSubscriberDb`]: retrieved from the subscriber service, `None` until
-//!   then. Their `with_*` accessors hold a shared borrow of the whole state, as does
-//!   [`StackState::read`], so the accessors of the other components panic inside them.
+//! - [`SubscriberProvisioningStore`]: what radios and groups may do on the cell. Its `with_*`
+//!   accessors borrow the whole state, as does [`StackState::read`], so the accessors of the
+//!   other components panic inside them.
 
 use std::{cell::RefCell, rc::Rc};
 
 use tetra_core::TdmaTime;
 
 pub use circuits::*;
-pub use full_subscriber_db::FullSubscriberDb;
 pub use global_state::GlobalState;
-pub use groups::GroupStore;
+pub use subscriber_provisioning::{GroupEncryption, SharedProvisioningVersion, SubscriberProvisioningStore};
 pub use subscribers::{Subscriber, SubscriberStore};
 pub use timeslot_alloc::*;
 
@@ -28,9 +27,8 @@ use crate::bluestation_bs::{SharedConfig, crypto::CryptoState};
 
 pub mod circuits;
 pub mod crypto;
-pub mod full_subscriber_db;
 pub mod global_state;
-pub mod groups;
+pub mod subscriber_provisioning;
 pub mod subscribers;
 pub mod timeslot_alloc;
 
@@ -49,13 +47,9 @@ pub struct InternalStateInner {
     /// Subscribers and attached groups
     pub subscribers: Option<SubscriberStore>,
 
-    /// Groups retrieved from the subscriber service. Unlike the other components, None means
-    /// not (yet) retrieved, so this one is accessed through `set_groups` and `with_groups`.
-    pub groups: Option<GroupStore>,
-
-    /// All subscribers known to the subscriber service. Like `groups`, None means not (yet)
-    /// retrieved; accessed through `set_full_subscriber_db` and `with_full_subscriber_db`.
-    pub full_subscriber_db: Option<FullSubscriberDb>,
+    /// Which radios may register and which groups they may use; open until the stack is given
+    /// the subscriber service's provisioning
+    pub subscriber_provisioning: SubscriberProvisioningStore,
 }
 
 impl Default for InternalStateInner {
@@ -65,8 +59,7 @@ impl Default for InternalStateInner {
             crypto: Some(CryptoState::default()),
             circuits: Some(CircuitStore::default()),
             subscribers: Some(SubscriberStore::default()),
-            groups: None,
-            full_subscriber_db: None,
+            subscriber_provisioning: SubscriberProvisioningStore::open(),
         }
     }
 }
@@ -233,31 +226,23 @@ impl StackState {
         out
     }
 
-    pub fn set_groups(&self, groups: GroupStore) {
-        self.shared.borrow_mut().groups = Some(groups);
-    }
-
-    /// Read access to the groups, None if not (yet) retrieved. Other state components
-    /// can't be accessed from within `f`.
-    pub fn with_groups<R, F>(&self, f: F) -> R
+    /// Read access to the subscriber provisioning. Other state components can't be accessed
+    /// from within `f`.
+    pub fn with_subscriber_provisioning<R, F>(&self, f: F) -> R
     where
-        F: FnOnce(Option<&GroupStore>) -> R,
+        F: FnOnce(&SubscriberProvisioningStore) -> R,
     {
         let state = self.shared.borrow();
-        f(state.groups.as_ref())
+        f(&state.subscriber_provisioning)
     }
 
-    pub fn set_full_subscriber_db(&self, db: FullSubscriberDb) {
-        self.shared.borrow_mut().full_subscriber_db = Some(db);
-    }
-
-    /// Read access to the full subscriber database, None if not (yet) retrieved. Other state
-    /// components can't be accessed from within `f`.
-    pub fn with_full_subscriber_db<R, F>(&self, f: F) -> R
+    /// Write access to the subscriber provisioning. Other state components can't be accessed
+    /// from within `f`.
+    pub fn with_subscriber_provisioning_mut<R, F>(&self, f: F) -> R
     where
-        F: FnOnce(Option<&FullSubscriberDb>) -> R,
+        F: FnOnce(&mut SubscriberProvisioningStore) -> R,
     {
-        let state = self.shared.borrow();
-        f(state.full_subscriber_db.as_ref())
+        let mut state = self.shared.borrow_mut();
+        f(&mut state.subscriber_provisioning)
     }
 }

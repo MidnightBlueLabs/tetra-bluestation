@@ -11,6 +11,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use serde::Serialize;
 use tetra_netcom::protocols::netcom::node::NodeCapabilities;
+use tetra_netcom::protocols::netcom::subscriber_provisioning::SubscriberProvisioningVersion;
 use tetra_netcom::protocols::netcom::telemetry::TelemetryEvent;
 
 use crate::core::identity::{NodeKey, SessionId};
@@ -105,6 +106,21 @@ pub enum EventKind {
     Snapshot {
         snapshot: Snapshot,
     },
+    /// The provisioning mirrored from this subscriber service was fetched or dropped. Changes
+    /// it follows arrive as `SubscriberProvisioning` telemetry.
+    ProvisioningChanged {
+        #[serde(serialize_with = "crate::core::provisioning::serialize_version")]
+        version: Option<SubscriberProvisioningVersion>,
+    },
+    /// The CCK list of this subscriber service changed
+    CcksChanged {
+        count: usize,
+    },
+    /// This base station reports another applied subscriber provisioning version
+    ProvisioningApplied {
+        #[serde(serialize_with = "crate::core::provisioning::serialize_version")]
+        version: Option<SubscriberProvisioningVersion>,
+    },
     ActionCompleted {
         cmd_id: String,
         action: String,
@@ -131,6 +147,7 @@ pub struct Persisted {
 impl EventKind {
     /// Storage form of the event, or None if it is not stored as an event row.
     /// `SystemState` telemetry goes to its own table, and command outcomes to `commands`.
+    /// Provisioning notifications only tell frontends to re-read the provisioning.
     pub fn persisted(&self) -> Option<Persisted> {
         let (category, kind, payload) = match self {
             EventKind::NodeConnected { .. } => ("lifecycle", "connected", json(self)),
@@ -144,7 +161,10 @@ impl EventKind {
                 other => ("telemetry", telemetry_kind(other), json(other)),
             },
             EventKind::Snapshot { snapshot } => ("snapshot", snapshot_kind(snapshot), json(snapshot)),
-            EventKind::ActionCompleted { .. } => return None,
+            EventKind::ActionCompleted { .. }
+            | EventKind::ProvisioningChanged { .. }
+            | EventKind::CcksChanged { .. }
+            | EventKind::ProvisioningApplied { .. } => return None,
             EventKind::Alert { .. } => ("alert", "alert", json(self)),
             EventKind::Auth { event, .. } => ("auth", event.as_str(), json(self)),
         };
@@ -164,6 +184,7 @@ impl EventKind {
             } => "system",
             EventKind::Telemetry { .. } => "telemetry",
             EventKind::Snapshot { .. } => "snapshot",
+            EventKind::ProvisioningChanged { .. } | EventKind::CcksChanged { .. } | EventKind::ProvisioningApplied { .. } => "provisioning",
             EventKind::ActionCompleted { .. } => "actions",
             EventKind::NodeRejected { .. } | EventKind::Alert { .. } => "alerts",
             EventKind::Auth { .. } => "auth",
@@ -188,6 +209,7 @@ pub fn telemetry_kind(event: &TelemetryEvent) -> &'static str {
         TelemetryEvent::EndpointStateChanged { .. } => "endpoint_state_changed",
         TelemetryEvent::InboundSessionChanged { .. } => "inbound_session_changed",
         TelemetryEvent::Custom { .. } => "custom",
+        TelemetryEvent::SubscriberProvisioning { .. } => "subscriber_provisioning",
     }
 }
 
@@ -330,6 +352,7 @@ mod tests {
             proc_rss_bytes: 0,
             mem_total_bytes: 0,
             mem_available_bytes: 0,
+            subscriber_provisioning: None,
         };
         assert!(
             EventKind::Telemetry {

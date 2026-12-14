@@ -4,6 +4,8 @@
 //! them into an encryption cipher key (ECK). The identity encryption mechanism (TA61) uses
 //! the CCK or SCK directly.
 
+pub use tetra_core::GckN;
+
 /// Static cipher key (SCK), used in security class 2 cells, in class 3 cells in fallback mode
 /// and in direct mode (clause 4.2.4).
 #[derive(Debug)]

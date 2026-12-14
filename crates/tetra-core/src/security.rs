@@ -1,5 +1,5 @@
-//! Air interface security identifiers: encryption algorithms ([`AieAlg`]) and security
-//! classes ([`SecurityClass`]), see ETSI TS 100 392-7.
+//! Air interface security identifiers: encryption algorithms ([`AieAlg`]), security
+//! classes ([`SecurityClass`]) and group cipher key numbers ([`GckN`]), see ETSI TS 100 392-7.
 
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,11 @@ impl AieAlg {
         matches!(self, Self::Tea1 | Self::Tea2 | Self::Tea3)
     }
 }
+
+/// Group cipher key number (GCKN), identifying a GCK within the network
+/// (TS 100 392-7 clause A.8.28)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GckN(pub u16);
 
 /// Air interface security class of a cell or subscriber (class 1 = no air interface encryption).
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -12,15 +12,23 @@ use tetra_netcom_wire::error::NetErrorType;
 use tetra_netcom_wire::node::{NodeCapabilities, NodeType};
 use tetra_netcom_wire::request::{NetcomRequest, NetcomRequestType};
 use tetra_netcom_wire::response::NetcomResponse;
-use tetra_netcom_wire::subscriber_service::{AuthData, CckRecord, GroupRecord, SubscriberRecord};
+use tetra_netcom_wire::subscriber_provisioning::{
+    DefaultTgProfile, Ms, MsProfile, SubscriberProvisioningChange, SubscriberProvisioningEdit, SubscriberProvisioningSnapshot,
+    SubscriberProvisioningVersion, TgEncryption, TgProfile,
+};
+use tetra_netcom_wire::subscriber_service::{AuthData, CckInfo, CckRecord};
 use tetra_netcom_wire::telemetry::{
     CallInfo, CallKind, CallPhase, EndpointKind, EndpointState, EndpointStatus, InboundSession, MsInfo, SystemState, TelemetryEvent,
     TelemetryEventType,
 };
-use tetra_netcom_wire::tetra::{AieAlg, TdmaTime};
+use tetra_netcom_wire::tetra::AieAlg;
 
 fn samples() -> Vec<(&'static str, NetcomMessage)> {
     use NetcomMessage::{Request, Response, Telemetry};
+    let version = SubscriberProvisioningVersion {
+        generation: 0x1122_3344_5566_7788,
+        revision: 42,
+    };
     let call = CallInfo {
         call_id: 12,
         kind: CallKind::Individual,
@@ -114,7 +122,7 @@ fn samples() -> Vec<(&'static str, NetcomMessage)> {
                     address: "10.0.0.1:9003".into(),
                     username: Some("bs1".into()),
                     tls: true,
-                    usage: vec![NetcomServiceUsage::MsAuthQuery],
+                    usage: vec![NetcomServiceUsage::SubscriberService],
                     authorizations: vec![NetcomAuthorization::Telemetry, NetcomAuthorization::CustomRequest],
                     state: EndpointState::ProtocolMismatch,
                     since_unix_ms: 1_700_000_000_000,
@@ -135,29 +143,73 @@ fn samples() -> Vec<(&'static str, NetcomMessage)> {
                 ccks: vec![CckRecord {
                     cck_id: 3,
                     key: [0x44; 10],
-                    valid_from: Some(TdmaTime { t: 2, f: 5, m: 40, h: 7 }),
                 }],
             }),
         ),
         (
-            "group_store",
-            Response(NetcomResponse::GroupStore {
+            "cck_list",
+            Response(NetcomResponse::CckList {
                 handle: 9,
-                groups: vec![GroupRecord {
-                    gssi: 870000,
-                    label: "Ops".into(),
-                    aie_alg: Some(AieAlg::Tea3),
+                ccks: vec![CckInfo {
+                    cck_id: 3,
+                    created_unix_ms: 1_700_000_000_000,
                 }],
             }),
         ),
         (
-            "subscribers",
-            Response(NetcomResponse::Subscribers {
+            "subscriber_provisioning",
+            Response(NetcomResponse::SubscriberProvisioning {
                 handle: 10,
-                subscribers: vec![SubscriberRecord {
+                snapshot: Some(SubscriberProvisioningSnapshot {
+                    version,
+                    unknown_ms_profile: Some(1),
+                    default_tg_profile: Some(DefaultTgProfile {
+                        label: "Default".into(),
+                        encryption: None,
+                        etee: false,
+                    }),
+                    tg_profiles: vec![TgProfile {
+                        gssi: 870000,
+                        label: "Ops".into(),
+                        encryption: Some(TgEncryption {
+                            alg: AieAlg::Tea3,
+                            gck_n: Some(7),
+                        }),
+                        etee: true,
+                        enabled: true,
+                    }],
+                    ms_profiles: vec![MsProfile {
+                        id: 1,
+                        label: "Field".into(),
+                        groups: vec![(100, 199), (500, 500)],
+                    }],
+                    mses: vec![Ms {
+                        issi: 30,
+                        label: Some("Unit 30".into()),
+                        tei: Some(0x0123_4567_89ab_cdef),
+                        enabled: true,
+                        has_key: true,
+                        profiles: vec![1],
+                    }],
+                }),
+                aie_algs: vec![AieAlg::Tea1, AieAlg::Tea3],
+            }),
+        ),
+        (
+            "edit_subscriber_provisioning",
+            Request(NetcomRequest::EditSubscriberProvisioning {
+                handle: 13,
+                edit: SubscriberProvisioningEdit::SetMsKey {
                     issi: 30,
-                    groups: vec![(100, 199), (500, 500)],
-                }],
+                    key: Some([0x55; 16]),
+                },
+            }),
+        ),
+        (
+            "subscriber_provisioning_telemetry",
+            Telemetry(TelemetryEvent::SubscriberProvisioning {
+                version,
+                change: Some(SubscriberProvisioningChange::DeleteMs { issi: 30 }),
             }),
         ),
         (
@@ -216,6 +268,7 @@ fn samples() -> Vec<(&'static str, NetcomMessage)> {
                 proc_rss_bytes: 1 << 20,
                 mem_total_bytes: 1 << 30,
                 mem_available_bytes: 1 << 29,
+                subscriber_provisioning: Some(version),
             })),
         ),
     ]

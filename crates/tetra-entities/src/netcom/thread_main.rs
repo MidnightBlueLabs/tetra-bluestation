@@ -34,6 +34,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
+use tetra_config::bluestation_bs::SharedProvisioningVersion;
 use tetra_core::SharedTdmaTime;
 use tetra_core::tetra_entities::TetraEntity;
 
@@ -76,6 +77,8 @@ enum QueryOrigin {
     Entity { entity: TetraEntity, int: IntHandle },
     /// The broker itself, checking the endpoint's capabilities after it connected.
     Capabilities { transport: TransportId },
+    /// The broker itself, subscribing to the telemetry an entity needs from the endpoint.
+    Subscription { transport: TransportId },
 }
 
 /// Broker-side view of one transport worker.
@@ -119,6 +122,7 @@ pub struct NetcomControlThread {
     query_receivers: HashMap<TetraEntity, Receiver<NetcomRequest>>,
     query_resp_senders: HashMap<TetraEntity, Sender<NetcomResponse>>,
     telemetry_source: TelemetrySource,
+    remote_telemetry_senders: HashMap<TetraEntity, Sender<TelemetryEvent>>,
 
     transports: Vec<TransportCtx>,
     worker_rx: Receiver<WorkerInbound>,
@@ -135,6 +139,8 @@ pub struct NetcomControlThread {
 
     /// Mirror of the stack's downlink time, reported in `SystemState`.
     dl_time: SharedTdmaTime,
+    /// Mirror of the applied subscriber provisioning version, reported in `SystemState`.
+    provisioning_version: SharedProvisioningVersion,
     system_state: SystemStateTimer,
     /// Last known state of the Brew link, None if Brew is not configured.
     brew: Option<EndpointStatus>,
@@ -281,7 +287,8 @@ impl NetcomControlThread {
             return;
         }
         if self.telemetry_source.registry().has_subscribers(TelemetryEventType::SystemState) {
-            let sample = self.system_state.sample(Some(self.dl_time.load()));
+            let mut sample = self.system_state.sample(Some(self.dl_time.load()));
+            sample.subscriber_provisioning = self.provisioning_version.load();
             self.fan_out_telemetry(TelemetryEvent::SystemState(sample));
         }
     }
@@ -414,9 +421,11 @@ impl NetcomControlThread {
             | NetcomRequest::TelemetryUnsubscribeAll { .. }
             | NetcomRequest::AuthAuthorizeMs { .. }
             | NetcomRequest::AuthVerifyMsResponse { .. }
-            | NetcomRequest::GetGroupStore { .. }
+            | NetcomRequest::GetSubscriberProvisioning { .. }
+            | NetcomRequest::EditSubscriberProvisioning { .. }
             | NetcomRequest::GetCcks { .. }
-            | NetcomRequest::GetSubscribers { .. } => None,
+            | NetcomRequest::ListCcks { .. }
+            | NetcomRequest::GenerateCck { .. } => None,
         }
     }
 
@@ -459,6 +468,11 @@ impl NetcomControlThread {
                 self.deliver_query_response(entity, resp);
             }
             Some(QueryOrigin::Capabilities { .. }) => self.on_remote_capabilities(transport, resp),
+            Some(QueryOrigin::Subscription { .. }) => {
+                if let NetcomResponse::Error { error, .. } = resp {
+                    tracing::error!("{}: telemetry subscription refused: {}", self.label(transport), error.description());
+                }
+            }
             None => tracing::warn!("{}: unsolicited query response (handle {:?})", self.label(transport), ext),
         }
     }
@@ -483,6 +497,11 @@ impl NetcomControlThread {
                 {
                     let why = "no answer to GetCapabilities, using it as configured";
                     tracing::warn!("{}", connectivity::connected_line(&ctx.status, Err(why)));
+                }
+            }
+            QueryOrigin::Subscription { transport } => {
+                if error == NetErrorType::Timeout {
+                    tracing::error!("{}: no answer to the telemetry subscription", self.label(transport));
                 }
             }
         }
@@ -543,6 +562,51 @@ impl NetcomControlThread {
             unserved.sort();
             tracing::error!("{line}, but it does not allow {}, so it is not used for that", unserved.join(", "));
         }
+
+        let kinds: Vec<TelemetryEventType> = SUBSCRIBED_TELEMETRY
+            .iter()
+            .filter(|(kind, usage)| ctx.serves(*usage) && caps.allowed_telemetry.contains(kind))
+            .map(|(kind, _)| *kind)
+            .collect();
+        if !kinds.is_empty() {
+            self.subscribe(transport, kinds);
+        }
+    }
+
+    /// Subscribe to telemetry of the endpoint that an entity needs.
+    fn subscribe(&mut self, transport: TransportId, kinds: Vec<TelemetryEventType>) {
+        let ext = self.ext_handles.next_ext();
+        if let Some((_, evicted)) = self
+            .pending_queries
+            .insert((transport, ext), QueryOrigin::Subscription { transport })
+        {
+            tracing::warn!("query correlation table full, failing oldest entry");
+            self.fail_query(evicted, NetErrorType::Timeout);
+        }
+        let request = NetcomRequest::TelemetrySubscribe { handle: ext.0, kinds };
+        self.send_to_transport(transport, NetcomMessage::Request(request));
+    }
+
+    /// Hand telemetry an endpoint pushed to the entity that subscribed to it. Only an endpoint
+    /// configured for the matching usage may push it.
+    fn handle_remote_telemetry(&mut self, transport: TransportId, event: TelemetryEvent) {
+        let kind = event.get_type();
+        let allowed = SUBSCRIBED_TELEMETRY
+            .iter()
+            .any(|(k, usage)| *k == kind && self.transports.get(transport).is_some_and(|ctx| ctx.serves(*usage)));
+        let entity = match &event {
+            TelemetryEvent::SubscriberProvisioning { .. } if allowed => TetraEntity::Mm,
+            _ => {
+                tracing::warn!("{}: ignoring unrequested {:?} telemetry", self.label(transport), kind);
+                return;
+            }
+        };
+        match self.remote_telemetry_senders.get(&entity) {
+            Some(tx) => {
+                let _ = tx.send(event);
+            }
+            None => tracing::warn!("{:?} is not attached, dropping {:?} telemetry", entity, kind),
+        }
     }
 
     /// How log lines name a transport's endpoint: `netcom host:port`.
@@ -585,6 +649,7 @@ impl NetcomControlThread {
             }
             WorkerEvent::Request(cmd) => self.handle_remote_command(transport, cmd),
             WorkerEvent::Response(resp) => self.handle_remote_query_response(transport, resp),
+            WorkerEvent::Telemetry(event) => self.handle_remote_telemetry(transport, event),
         }
     }
 
@@ -645,6 +710,10 @@ impl NetcomControlThread {
     }
 }
 
+/// Telemetry the broker subscribes to at endpoints configured for a usage, for the entities
+const SUBSCRIBED_TELEMETRY: [(TelemetryEventType, NetcomServiceUsage); 1] =
+    [(TelemetryEventType::SubscriberProvisioning, NetcomServiceUsage::SubscriberService)];
+
 /// How long the broker waits in `select` before running the expiry sweep.
 const PENDING_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -676,7 +745,9 @@ where
         query_receivers,
         query_resp_senders,
         telemetry_source,
+        remote_telemetry_senders,
         dl_time,
+        provisioning_version,
     } = links;
 
     let registry = telemetry_source.registry();
@@ -732,6 +803,7 @@ where
         query_receivers,
         query_resp_senders,
         telemetry_source,
+        remote_telemetry_senders,
         transports: contexts,
         worker_rx,
         _worker_tx: worker_tx,
@@ -740,6 +812,7 @@ where
         pending_cmds: PendingMap::new(PENDING_TTL, PENDING_CAPACITY),
         pending_queries: PendingMap::new(PENDING_TTL, PENDING_CAPACITY),
         dl_time,
+        provisioning_version,
         system_state: SystemStateTimer::new(TELEMETRY_SYSINFO_INTERVAL),
         brew,
         custom_routes,
@@ -781,7 +854,9 @@ mod tests {
             query_receivers,
             query_resp_senders,
             telemetry_source,
+            remote_telemetry_senders,
             dl_time,
+            provisioning_version,
         } = helpers::build_all_links();
         let (worker_tx, worker_rx) = unbounded::<WorkerInbound>();
 
@@ -790,21 +865,13 @@ mod tests {
             NetcomAuthorization::ControlLst,
             NetcomAuthorization::Telemetry,
             NetcomAuthorization::MsAuthQuery,
-            NetcomAuthorization::GroupStoreQuery,
+            NetcomAuthorization::SubscriberProvisioningQuery,
             NetcomAuthorization::CckQuery,
-            NetcomAuthorization::SubscriberStoreQuery,
         ]
         .into_iter()
         .collect();
 
-        let all_usage: HashSet<NetcomServiceUsage> = [
-            NetcomServiceUsage::MsAuthQuery,
-            NetcomServiceUsage::GroupStoreQuery,
-            NetcomServiceUsage::CckQuery,
-            NetcomServiceUsage::SubscriberStoreQuery,
-        ]
-        .into_iter()
-        .collect();
+        let all_usage: HashSet<NetcomServiceUsage> = [NetcomServiceUsage::SubscriberService].into_iter().collect();
 
         let mut contexts = Vec::new();
         let mut outbound_rx = Vec::new();
@@ -842,6 +909,7 @@ mod tests {
             query_receivers,
             query_resp_senders,
             telemetry_source,
+            remote_telemetry_senders,
             transports: contexts,
             worker_rx,
             _worker_tx: worker_tx,
@@ -850,6 +918,7 @@ mod tests {
             pending_cmds: PendingMap::new(PENDING_TTL, PENDING_CAPACITY),
             pending_queries: PendingMap::new(PENDING_TTL, PENDING_CAPACITY),
             dl_time,
+            provisioning_version,
             system_state: SystemStateTimer::new(TELEMETRY_SYSINFO_INTERVAL),
             brew: None,
             custom_routes: CustomRoutes::from([("test.echo/1".to_string(), TetraEntity::Cmce)]),
@@ -1067,7 +1136,7 @@ mod tests {
     fn test_query_is_only_offered_to_an_endpoint_with_matching_usage() {
         let mut f = fixture(2);
         // Incoming command permissions do not select outgoing query destinations.
-        f.broker.transports[0].usage.remove(&NetcomServiceUsage::MsAuthQuery);
+        f.broker.transports[0].usage.remove(&NetcomServiceUsage::SubscriberService);
         f.broker.transports[1].authorizations.clear();
 
         f.broker
@@ -1345,7 +1414,11 @@ mod tests {
             1,
             capabilities(
                 h1,
-                vec![NetcomRequestType::AuthAuthorizeMs, NetcomRequestType::AuthVerifyMsResponse],
+                vec![
+                    NetcomRequestType::AuthAuthorizeMs,
+                    NetcomRequestType::AuthVerifyMsResponse,
+                    NetcomRequestType::GetSubscriberProvisioning,
+                ],
             ),
         );
         assert_eq!(query_lands_on(&mut f), Some(1));
@@ -1380,5 +1453,47 @@ mod tests {
         drop(f.endpoints);
         let handle = thread::spawn(move || broker.run());
         handle.join().expect("broker should exit cleanly");
+    }
+
+    #[test]
+    fn test_subscriber_service_updates_are_subscribed_and_reach_mm() {
+        use tetra_netcom::protocols::netcom::subscriber_provisioning::SubscriberProvisioningVersion;
+        let mut f = fixture(2);
+        f.broker.transports[1].usage.clear();
+        let update = TelemetryEvent::SubscriberProvisioning {
+            version: SubscriberProvisioningVersion {
+                generation: 1,
+                revision: 2,
+            },
+            change: None,
+        };
+        for t in [0, 1] {
+            let handle = connect_and_take_capability_request(&mut f, t);
+            let allowed = NetcomRequestType::for_usage(NetcomServiceUsage::SubscriberService).to_vec();
+            let NetcomResponse::Capabilities { mut capabilities, .. } = capabilities(handle, allowed) else {
+                unreachable!()
+            };
+            capabilities.allowed_telemetry = vec![TelemetryEventType::SubscriberProvisioning];
+            f.broker
+                .handle_remote_query_response(t, NetcomResponse::Capabilities { handle, capabilities });
+            f.broker.handle_worker_inbound(WorkerInbound {
+                transport: t,
+                event: WorkerEvent::Telemetry(update.clone()),
+            });
+        }
+
+        // Only the endpoint configured as the subscriber service is subscribed to and heard
+        assert!(matches!(
+            f.outbound_rx[0].try_recv().unwrap(),
+            NetcomMessage::Request(NetcomRequest::TelemetrySubscribe { kinds, .. })
+                if kinds == vec![TelemetryEventType::SubscriberProvisioning]
+        ));
+        assert!(f.outbound_rx[1].try_recv().is_err());
+        let mm = &f.endpoints[&TetraEntity::Mm];
+        assert!(matches!(
+            mm.try_recv_remote_telemetry(),
+            Some(TelemetryEvent::SubscriberProvisioning { .. })
+        ));
+        assert!(mm.try_recv_remote_telemetry().is_none());
     }
 }

@@ -1,15 +1,14 @@
 use std::time::{Duration, Instant};
 
-use crate::netcom::datastores;
 use crate::netcom::entity::NetcomEntityLink;
 use crate::{MessageQueue, TetraEntityTrait, net_brew};
 use tetra_config::bluestation_bs::{SharedConfig, StackState};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, SecurityClass, TdmaTime, TetraAddress, assert_warn, unimplemented_log};
+use tetra_core::{BitBuffer, SecurityClass, TetraAddress, assert_warn, unimplemented_log};
 use tetra_crypto::components::aie::keys::Dck;
 use tetra_crypto::components::auth::funcs::class3_build_authentication_downlink;
-use tetra_netcom::common::error::NetErrorType;
-use tetra_netcom::protocols::netcom::NetcomServiceUsage;
+use tetra_netcom::protocols::netcom::subscriber_provisioning::{SubscriberProvisioning, UpdateOutcome};
+use tetra_netcom::protocols::netcom::telemetry::TelemetryEvent;
 use tetra_netcom::protocols::netcom::{request::NetcomRequest, response::NetcomResponse};
 use tetra_pdus::mm::fields::authentication_downlink::AuthenticationDownlink;
 use tetra_saps::control::subscriber::MmSubscriberEvent;
@@ -46,163 +45,114 @@ use tetra_pdus::mm::pdus::u_mm_status::UMmStatus;
 ///
 /// - **Registration.** On U-LOCATION UPDATE DEMAND, it asks the authentication centre in the
 ///   subscriber service whether to accept the MS, and authenticates it as the answer requires;
-///   see [`auth_flow`](super::components::auth_flow). Without a Netcom link, it accepts every
-///   registration. An accepted MS is added to the shared subscriber store. U-ITSI DETACH removes
-///   it.
-/// - **Group attachment.** U-ATTACH/DETACH GROUP IDENTITY attaches and detaches the requested
-///   groups.
+///   see [`auth_flow`](super::components::auth_flow). Without a subscriber service, it accepts
+///   every registration. An accepted MS is added to the shared subscriber store. U-ITSI DETACH
+///   removes it.
+/// - **Group attachment.** U-ATTACH/DETACH GROUP IDENTITY, and the groups of a registration,
+///   attach the requested groups the subscriber provisioning allows the MS, and detach the
+///   requested ones.
 /// - **Energy saving mode.** It answers a requested mode change with StayAlive.
 ///
 /// It reports registrations and group changes to CMCE, and to Brew for the addresses Brew routes.
-/// At startup it retrieves those of the group store, the CCKs and the subscriber store that were
-/// not retrieved before the stack started, from the Netcom endpoints configured to serve them. It
-/// retries as long as no endpoint answers. Over Netcom, it answers `GetMsStates` and sends
-/// `MsState` telemetry.
+/// It keeps the subscriber provisioning, retrieved before the stack started, up to date with the
+/// changes the subscriber service pushes, and retrieves it again when it missed one. Over
+/// Netcom, it answers `GetMsStates` and sends `MsState` telemetry.
 pub struct MmBs {
     config: SharedConfig,
     state: StackState,
     control: Option<MmQueries>,
     clients: MmClientMgr,
     auth: AuthFlows,
-    /// When to (re)request the group store; None if not needed or already requested
-    group_store_due: Option<Instant>,
-    /// When to (re)request the CCKs; None if not needed or already requested
-    ccks_due: Option<Instant>,
-    /// When to (re)request the subscriber store; None if not needed or already requested
-    subscriber_store_due: Option<Instant>,
+    /// A subscriber service is configured: it is the authentication centre and pushes the
+    /// provisioning updates
+    uses_subscriber_service: bool,
+    /// When to (re)request the provisioning, after a missed update; None if not needed or in flight
+    resync_due: Option<Instant>,
 }
 
-/// Delay before retrying a boot retrieval that failed because no endpoint could answer
-const RETRIEVAL_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Time to retrieve `what` at boot: if not `retrieved` already, and a netcom endpoint serves it for `usage`
-fn boot_retrieval(config: &SharedConfig, has_control: bool, usage: NetcomServiceUsage, what: &str, retrieved: bool) -> Option<Instant> {
-    if retrieved {
-        tracing::info!("MM {}: retrieved at startup", what);
-        return None;
-    }
-    let served = has_control && datastores::is_served(config, usage);
-    if served {
-        tracing::info!("MM {}: retrieving from subscriber service", what);
-    } else {
-        tracing::info!("MM {}: not retrieved (no [[netcom]] endpoint with usage {:?})", what, usage);
-    }
-    served.then(Instant::now)
-}
-
-/// Time to retry a failed boot retrieval of `what`, None if `error` is permanent
-fn retrieval_retry(now: Instant, what: &str, error: NetErrorType) -> Option<Instant> {
-    match error {
-        NetErrorType::Unavailable(_) | NetErrorType::Timeout => {
-            tracing::debug!(
-                "{} retrieval failed: {}, retrying in {:?}",
-                what,
-                error.description(),
-                RETRIEVAL_RETRY_INTERVAL
-            );
-            Some(now + RETRIEVAL_RETRY_INTERVAL)
-        }
-        error => {
-            tracing::warn!("{} retrieval failed: {}", what, error.description());
-            None
-        }
-    }
-}
+/// Delay before retrying to retrieve the provisioning after a failed attempt
+const RESYNC_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 impl MmBs {
     pub fn new(config: SharedConfig, state: StackState, control: Option<NetcomEntityLink>) -> Self {
-        // Without a control link there is no authentication centre to ask, so
-        // every registration is accepted.
+        let uses_subscriber_service = control.is_some() && config.config().uses_subscriber_service();
         tracing::info!(
             "MM subscriber authorization: {}",
-            if control.is_some() {
-                "authentication centre"
+            if uses_subscriber_service {
+                "authentication centre of the subscriber service"
             } else {
-                "accept all (no control link)"
+                "accept all (no subscriber service)"
             }
         );
 
         let clients = MmClientMgr::new(state.clone(), control.as_ref().map(|c| c.telemetry_sink()));
-        let auth = AuthFlows::new(
-            state.clone(),
-            config.config().security.aie_enabled_algs.clone(),
-            config.config().cell.allow_subscriber_service_unavailable,
-        );
-        let has_control = control.is_some();
-        let groups_retrieved = state.with_groups(|g| g.is_some());
-        let ccks_retrieved = state.with_crypto_state(|cs| cs.ccks_retrieved());
-        let subscribers_retrieved = state.with_full_subscriber_db(|db| db.is_some());
-        let group_store_due = boot_retrieval(
-            &config,
-            has_control,
-            NetcomServiceUsage::GroupStoreQuery,
-            "group store",
-            groups_retrieved,
-        );
-        let ccks_due = boot_retrieval(&config, has_control, NetcomServiceUsage::CckQuery, "CCKs", ccks_retrieved);
-        let subscriber_store_due = boot_retrieval(
-            &config,
-            has_control,
-            NetcomServiceUsage::SubscriberStoreQuery,
-            "subscriber store",
-            subscribers_retrieved,
-        );
+        let auth = AuthFlows::new(state.clone(), config.config().security.aie_enabled_algs.clone());
         Self {
             config,
             state,
             control: control.map(MmQueries::new),
             clients,
             auth,
-            group_store_due,
-            ccks_due,
-            subscriber_store_due,
+            uses_subscriber_service,
+            resync_due: None,
         }
     }
 
-    /// Requests the group store, CCKs and subscriber store when due. The netcom broker answers with an error while no
-    /// endpoint is connected, which may be the case at boot, so they are retried until answered.
-    fn poll_retrievals(&mut self, now: Instant) {
+    /// Applies the provisioning updates the subscriber service pushed, and retrieves the
+    /// provisioning again when one does not follow on the version held.
+    fn poll_provisioning(&mut self, now: Instant) {
         let Some(queries) = &mut self.control else {
             return;
         };
-        if self.group_store_due.is_some_and(|due| now >= due) {
-            tracing::debug!("requesting group store");
-            queries.send(QueryOwner::GroupStore, |handle| NetcomRequest::GetGroupStore { handle });
-            self.group_store_due = None;
+        while let Some(event) = queries.link().try_recv_remote_telemetry() {
+            let TelemetryEvent::SubscriberProvisioning { version, change } = event else {
+                continue;
+            };
+            let outcome = self.state.with_subscriber_provisioning_mut(|s| s.apply_update(version, change));
+            match outcome {
+                UpdateOutcome::Applied => tracing::info!("subscriber provisioning updated to revision {}", version.revision),
+                UpdateOutcome::Known => {}
+                UpdateOutcome::Resync => {
+                    tracing::info!(
+                        "subscriber provisioning: missed changes up to revision {}, retrieving it",
+                        version.revision
+                    );
+                    self.resync_due.get_or_insert(now);
+                }
+            }
         }
-        if self.ccks_due.is_some_and(|due| now >= due) {
-            tracing::debug!("requesting CCKs");
-            queries.send(QueryOwner::Ccks, |handle| NetcomRequest::GetCcks { handle });
-            self.ccks_due = None;
-        }
-        if self.subscriber_store_due.is_some_and(|due| now >= due) {
-            tracing::debug!("requesting subscriber store");
-            queries.send(QueryOwner::SubscriberStore, |handle| NetcomRequest::GetSubscribers { handle });
-            self.subscriber_store_due = None;
-        }
-    }
-
-    fn on_group_store_response(&mut self, now: Instant, response: NetcomResponse) {
-        match response {
-            NetcomResponse::GroupStore { groups, .. } => datastores::store_groups(&self.state, groups),
-            NetcomResponse::Error { error, .. } => self.group_store_due = retrieval_retry(now, "group store", error),
-            other => tracing::warn!("unexpected group store response {:?}", other),
-        }
-    }
-
-    fn on_ccks_response(&mut self, now: Instant, ts: TdmaTime, response: NetcomResponse) {
-        match response {
-            NetcomResponse::Ccks { ccks, .. } => datastores::store_ccks(&self.state, ccks, ts),
-            NetcomResponse::Error { error, .. } => self.ccks_due = retrieval_retry(now, "CCKs", error),
-            other => tracing::warn!("unexpected CCKs response {:?}", other),
+        if self.resync_due.is_some_and(|due| now >= due) {
+            self.resync_due = None;
+            let known = self.state.with_subscriber_provisioning(|s| s.version());
+            queries.send(QueryOwner::Provisioning, |handle| NetcomRequest::GetSubscriberProvisioning {
+                handle,
+                known,
+            });
         }
     }
 
-    fn on_subscriber_store_response(&mut self, now: Instant, response: NetcomResponse) {
-        match response {
-            NetcomResponse::Subscribers { subscribers, .. } => datastores::store_subscribers(&self.state, subscribers),
-            NetcomResponse::Error { error, .. } => self.subscriber_store_due = retrieval_retry(now, "subscriber store", error),
-            other => tracing::warn!("unexpected subscriber store response {:?}", other),
+    fn on_provisioning_response(&mut self, now: Instant, response: NetcomResponse) {
+        let failure = match response {
+            NetcomResponse::SubscriberProvisioning { snapshot: None, .. } => None,
+            NetcomResponse::SubscriberProvisioning {
+                snapshot: Some(snapshot), ..
+            } => match SubscriberProvisioning::from_snapshot(snapshot) {
+                Ok(provisioning) => {
+                    tracing::info!("subscriber provisioning retrieved at revision {}", provisioning.version().revision);
+                    self.state.with_subscriber_provisioning_mut(|s| s.replace(provisioning));
+                    None
+                }
+                Err(e) => Some(format!("invalid subscriber provisioning: {e}")),
+            },
+            NetcomResponse::Error { error, .. } => Some(error.description()),
+            other => Some(format!("unexpected answer {other:?}")),
+        };
+        if let Some(why) = failure {
+            tracing::warn!(
+                "retrieving the subscriber provisioning failed: {why}; retrying in {:?}",
+                RESYNC_RETRY_INTERVAL
+            );
+            self.resync_due = Some(now + RESYNC_RETRY_INTERVAL);
         }
     }
 
@@ -321,9 +271,10 @@ impl MmBs {
             return;
         }
 
+        let auc = self.control.as_mut().filter(|_| self.uses_subscriber_service);
         let actions = self
             .auth
-            .on_u_location_update_demand(prim.received_address.ssi, prim.handle, pdu, self.control.as_mut());
+            .on_u_location_update_demand(prim.received_address.ssi, prim.handle, pdu, auc);
         self.process_auth_actions(queue, actions);
     }
 
@@ -391,9 +342,16 @@ impl MmBs {
             });
         }
         if let Some(gild) = &demand.group_identity_location_demand {
+            let (accepted, any_rejected) = match &gild.group_identity_uplink {
+                Some(giu) => {
+                    let (accepted, any_rejected) = self.accept_groups(issi, giu);
+                    (Some(accepted), any_rejected)
+                }
+                None => (None, false),
+            };
             pdu.group_identity_location_accept = Some(GroupIdentityLocationAccept {
-                group_identity_accept_reject: 0,
-                group_identity_downlink: gild.group_identity_uplink.as_ref().map(|giu| Self::accept_groups(giu)),
+                group_identity_accept_reject: any_rejected as u8,
+                group_identity_downlink: accepted,
             });
         }
         pdu.authentication_downlink = self.build_authentication_downlink(&demand, dck.as_ref());
@@ -648,12 +606,12 @@ impl MmBs {
 
         // Try to attach to requested groups, and retrieve list of accepted GroupIdentityDownlink elements
         // We can unwrap since we did compat check earlier
-        let accepted_gid = self.try_attach_detach_groups(queue, issi, &pdu.group_identity_uplink.unwrap());
+        let (accepted_gid, any_rejected) = self.try_attach_detach_groups(queue, issi, &pdu.group_identity_uplink.unwrap());
 
-        // Build reply PDU
+        // Build reply PDU. Rejected attachments are left out of the list (table 16.44).
         let pdu_response = DAttachDetachGroupIdentityAcknowledgement {
-            group_identity_accept_reject: 0, // Accept
-            reserved: false,                 // TODO FIXME Guessed proper value of reserved field
+            group_identity_accept_reject: any_rejected as u8,
+            reserved: false, // TODO FIXME Guessed proper value of reserved field
             proprietary: None,
             group_identity_downlink: Some(accepted_gid),
             group_identity_security_related_information: None,
@@ -728,12 +686,16 @@ impl MmBs {
         };
     }
 
-    /// Decide the group response without changing subscriber state before acceptance.
-    fn accept_groups(giu_vec: &[GroupIdentityUplink]) -> Vec<GroupIdentityDownlink> {
+    /// Decide the group response without changing subscriber state before acceptance: detachments
+    /// are accepted, attachments only to groups the subscriber provisioning allows the MS. Also
+    /// returns whether any request was rejected.
+    fn accept_groups(&self, issi: u32, giu_vec: &[GroupIdentityUplink]) -> (Vec<GroupIdentityDownlink>, bool) {
         let mut accepted_groups = Vec::new();
+        let mut any_rejected = false;
         for giu in giu_vec.iter() {
             if giu.gssi.is_none() || giu.vgssi.is_some() || giu.address_extension.is_some() {
                 unimplemented_log!("Only support GroupIdentityUplink with address_type 0");
+                any_rejected = true;
                 continue;
             }
 
@@ -749,6 +711,9 @@ impl MmBs {
                     vgssi: None,
                 };
                 accepted_groups.push(gid);
+            } else if !self.state.with_subscriber_provisioning(|p| p.may_attach(issi, gssi)) {
+                tracing::info!("MS {} may not attach to group {}", issi, gssi);
+                any_rejected = true;
             } else {
                 let gid = GroupIdentityDownlink {
                     group_identity_attachment: Some(GroupIdentityAttachment {
@@ -764,7 +729,7 @@ impl MmBs {
             }
         }
 
-        accepted_groups
+        (accepted_groups, any_rejected)
     }
 
     fn try_attach_detach_groups(
@@ -772,8 +737,8 @@ impl MmBs {
         queue: &mut MessageQueue,
         issi: u32,
         giu_vec: &Vec<GroupIdentityUplink>,
-    ) -> Vec<GroupIdentityDownlink> {
-        let accepted_groups = Self::accept_groups(giu_vec);
+    ) -> (Vec<GroupIdentityDownlink>, bool) {
+        let (accepted_groups, any_rejected) = self.accept_groups(issi, giu_vec);
         let mut aff_groups = Vec::new();
         let mut deaff_groups = Vec::new();
         for group in &accepted_groups {
@@ -800,7 +765,7 @@ impl MmBs {
             );
         }
 
-        accepted_groups
+        (accepted_groups, any_rejected)
     }
 
     /// Sends a D-LOCATION UPDATE COMMAND to force the radio to re-register
@@ -961,17 +926,14 @@ impl TetraEntityTrait for MmBs {
     }
 
     fn tick_start(&mut self, queue: &mut MessageQueue) {
-        let ts = self.state.get_dl_time();
         // Expire pending flows before processing queued AuC replies.
         let now = Instant::now();
         let mut actions = self.auth.on_timer_tick(now);
-        self.poll_retrievals(now);
+        self.poll_provisioning(now);
         while let Some((owner, response)) = self.control.as_mut().and_then(|q| q.recv()) {
             match owner {
                 QueryOwner::Auth => actions.extend(self.auth.on_auc_response(response)),
-                QueryOwner::GroupStore => self.on_group_store_response(now, response),
-                QueryOwner::Ccks => self.on_ccks_response(now, ts, response),
-                QueryOwner::SubscriberStore => self.on_subscriber_store_response(now, response),
+                QueryOwner::Provisioning => self.on_provisioning_response(now, response),
             }
         }
         self.process_auth_actions(queue, actions);
@@ -1021,10 +983,11 @@ impl TetraEntityTrait for MmBs {
 mod tests {
     use super::*;
     use crossbeam_channel::{Receiver, Sender};
-    use tetra_config::bluestation_bs::from_toml_str;
-    use tetra_core::AieAlg;
-    use tetra_netcom::protocols::netcom::convert::ToWire;
-    use tetra_netcom::protocols::netcom::subscriber_service::GroupRecord;
+    use tetra_config::bluestation_bs::{SubscriberProvisioningStore, from_toml_str};
+    use tetra_netcom::common::error::NetErrorType;
+    use tetra_netcom::protocols::netcom::subscriber_provisioning::{
+        Ms, MsProfile, SubscriberProvisioningChange, SubscriberProvisioningVersion, TgProfile,
+    };
 
     use crate::netcom::helpers;
 
@@ -1046,201 +1009,171 @@ location_area = 2
 [[netcom]]
 host = "127.0.0.1"
 port = 9003
+usage = ["SubscriberService"]
 "#;
 
-    /// MM with a netcom endpoint for the given usage, plus the broker side of its channels
-    fn setup(usage: &str) -> (MmBs, Receiver<NetcomRequest>, Sender<NetcomResponse>) {
-        setup_with_state(usage, StackState::new())
+    const V: SubscriberProvisioningVersion = SubscriberProvisioningVersion {
+        generation: 3,
+        revision: 10,
+    };
+
+    struct Harness {
+        mm: MmBs,
+        query_rx: Receiver<NetcomRequest>,
+        resp_tx: Sender<NetcomResponse>,
+        telemetry_tx: Sender<TelemetryEvent>,
     }
 
-    fn setup_with_state(usage: &str, state: StackState) -> (MmBs, Receiver<NetcomRequest>, Sender<NetcomResponse>) {
-        let config = SharedConfig::from_parts(from_toml_str(&format!("{CONFIG}usage = [{usage}]\n")).unwrap());
+    /// MM with a subscriber service, and the provisioning: TG 91 and 92, MS profile 1 with
+    /// GSSIs 90..=91, MS 1001 with that profile
+    fn setup() -> Harness {
+        let mut p = SubscriberProvisioning::new(SubscriberProvisioningVersion { revision: 0, ..V });
+        for gssi in [91, 92] {
+            let tg = TgProfile {
+                gssi,
+                label: format!("TG{gssi}"),
+                encryption: None,
+                etee: false,
+                enabled: true,
+            };
+            p.apply(SubscriberProvisioningChange::PutTgProfile(tg)).unwrap();
+        }
+        let profile = MsProfile {
+            id: 1,
+            label: "P".into(),
+            groups: vec![(90, 91)],
+        };
+        p.apply(SubscriberProvisioningChange::PutMsProfile(profile)).unwrap();
+        p.apply(SubscriberProvisioningChange::PutMs(ms(1001))).unwrap();
+        for _ in 0..6 {
+            p.apply(SubscriberProvisioningChange::SetUnknownMsProfile { id: None }).unwrap();
+        }
+        assert_eq!(p.version(), V);
+
+        let state = StackState::new();
+        state.with_subscriber_provisioning_mut(|s| *s = SubscriberProvisioningStore::managed(p));
+        let config = SharedConfig::from_parts(from_toml_str(CONFIG).unwrap());
         let mut links = helpers::build_all_links();
         let query_rx = links.query_receivers.remove(&TetraEntity::Mm).unwrap();
         let resp_tx = links.query_resp_senders.remove(&TetraEntity::Mm).unwrap();
+        let telemetry_tx = links.remote_telemetry_senders.remove(&TetraEntity::Mm).unwrap();
         let mm = MmBs::new(config, state, links.endpoints.remove(&TetraEntity::Mm));
-        (mm, query_rx, resp_tx)
+        Harness {
+            mm,
+            query_rx,
+            resp_tx,
+            telemetry_tx,
+        }
     }
 
-    fn expect_group_store_query(query_rx: &Receiver<NetcomRequest>) -> u32 {
-        let query = query_rx.try_recv().expect("query sent");
-        assert!(matches!(query, NetcomRequest::GetGroupStore { .. }));
-        query.get_handle()
+    fn ms(issi: u32) -> Ms {
+        Ms {
+            issi,
+            label: None,
+            tei: None,
+            enabled: true,
+            has_key: false,
+            profiles: vec![1],
+        }
+    }
+
+    fn revision(revision: u64) -> SubscriberProvisioningVersion {
+        SubscriberProvisioningVersion { revision, ..V }
     }
 
     fn tick(mm: &mut MmBs) {
         mm.tick_start(&mut MessageQueue::new());
     }
 
-    #[test]
-    fn test_group_store_not_requested_without_endpoint() {
-        let (mut mm, query_rx, _resp_tx) = setup("\"MsAuthQuery\"");
-        tick(&mut mm);
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        assert!(query_rx.try_recv().is_err());
-        assert!(mm.state.with_groups(|g| g.is_none()));
-    }
-
-    #[test]
-    fn test_group_store_retried_until_retrieved() {
-        let (mut mm, query_rx, resp_tx) = setup("\"GroupStoreQuery\"");
-        assert!(mm.state.with_groups(|g| g.is_none()), "not retrieved yet");
-
-        tick(&mut mm);
-        let handle = expect_group_store_query(&query_rx);
-        tick(&mut mm);
-        assert!(query_rx.try_recv().is_err(), "one query at a time");
-
-        // No endpoint connected yet at boot
-        let error = NetErrorType::Unavailable("not connected".into());
-        resp_tx.send(NetcomResponse::Error { handle, error }).unwrap();
-        tick(&mut mm);
-        tick(&mut mm);
-        assert!(query_rx.try_recv().is_err(), "wait before retrying");
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        let handle = expect_group_store_query(&query_rx);
-
-        let groups = vec![GroupRecord {
-            gssi: 870000,
-            label: "Ops".into(),
-            aie_alg: Some(AieAlg::Tea2.to_wire()),
-        }];
-        resp_tx.send(NetcomResponse::GroupStore { handle, groups }).unwrap();
-        tick(&mut mm);
-        let group = mm.state.with_groups(|g| g.unwrap().get(870000).cloned());
-        assert_eq!(
-            group.map(|g| (g.label, g.aie_alg)),
-            Some(("Ops".to_string(), Some(AieAlg::Tea2.to_wire())))
-        );
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL * 2);
-        assert!(query_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn test_ccks_retrieved_at_boot() {
-        use tetra_netcom::protocols::netcom::subscriber_service::CckRecord;
-
-        let (mut mm, query_rx, resp_tx) = setup("\"CckQuery\"");
-        tick(&mut mm);
-        let query = query_rx.try_recv().expect("query sent");
-        assert!(matches!(query, NetcomRequest::GetCcks { .. }));
-        assert!(query_rx.try_recv().is_err(), "group store not served by this endpoint");
-
-        let error = NetErrorType::Timeout;
-        resp_tx
-            .send(NetcomResponse::Error {
-                handle: query.get_handle(),
-                error,
-            })
+    fn push(h: &Harness, version: SubscriberProvisioningVersion, change: Option<SubscriberProvisioningChange>) {
+        h.telemetry_tx
+            .send(TelemetryEvent::SubscriberProvisioning { version, change })
             .unwrap();
-        tick(&mut mm);
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        let query = query_rx.try_recv().expect("query retried");
-        assert!(matches!(query, NetcomRequest::GetCcks { .. }));
+    }
 
-        let ccks = vec![CckRecord {
-            cck_id: 1237,
-            key: [7; 10],
-            valid_from: None,
-        }];
-        resp_tx
-            .send(NetcomResponse::Ccks {
-                handle: query.get_handle(),
-                ccks,
-            })
-            .unwrap();
-        tick(&mut mm);
-        assert!(mm.state.with_crypto_state(|cs| cs.ccks_retrieved()));
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL * 2);
-        assert!(query_rx.try_recv().is_err(), "not requested again once retrieved");
+    fn held_revision(h: &Harness) -> u64 {
+        h.mm.state.with_subscriber_provisioning(|s| s.version().unwrap().revision)
     }
 
     #[test]
-    fn test_subscriber_store_retrieved_at_boot() {
-        use tetra_netcom::protocols::netcom::subscriber_service::SubscriberRecord;
-
-        let (mut mm, query_rx, resp_tx) = setup("\"SubscriberStoreQuery\"");
-        tick(&mut mm);
-        let query = query_rx.try_recv().expect("query sent");
-        assert!(matches!(query, NetcomRequest::GetSubscribers { .. }));
-        assert!(query_rx.try_recv().is_err(), "nothing else served by this endpoint");
-
-        let error = NetErrorType::Unavailable("not connected".into());
-        resp_tx
-            .send(NetcomResponse::Error {
-                handle: query.get_handle(),
-                error,
-            })
-            .unwrap();
-        tick(&mut mm);
-        assert!(query_rx.try_recv().is_err(), "wait before retrying");
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        let query = query_rx.try_recv().expect("query retried");
-        assert!(matches!(query, NetcomRequest::GetSubscribers { .. }));
-
-        let subscribers = vec![SubscriberRecord {
-            issi: 1000001,
-            groups: vec![(91, 91)],
-        }];
-        resp_tx
-            .send(NetcomResponse::Subscribers {
-                handle: query.get_handle(),
-                subscribers,
-            })
-            .unwrap();
-        tick(&mut mm);
-        assert!(
-            mm.state
-                .with_full_subscriber_db(|db| db.unwrap().get_groups(1000001).unwrap().contains(91))
-        );
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL * 2);
-        assert!(query_rx.try_recv().is_err(), "not requested again once retrieved");
+    fn test_pushed_changes_are_applied_in_order() {
+        let mut h = setup();
+        push(&h, V, None);
+        push(&h, revision(11), Some(SubscriberProvisioningChange::PutMs(ms(1002))));
+        tick(&mut h.mm);
+        assert_eq!(held_revision(&h), 11);
+        assert!(h.mm.state.with_subscriber_provisioning(|s| s.may_register(1002)));
+        assert!(h.query_rx.try_recv().is_err(), "nothing missed");
     }
 
     #[test]
-    fn test_stores_retrieved_at_startup_not_requested() {
-        use tetra_config::bluestation_bs::{FullSubscriberDb, GroupStore};
-        use tetra_netcom::protocols::netcom::subscriber_service::CckRecord;
+    fn test_missed_change_triggers_retrieval() {
+        let mut h = setup();
+        push(&h, revision(12), Some(SubscriberProvisioningChange::PutMs(ms(1002))));
+        tick(&mut h.mm);
+        let query = h.query_rx.try_recv().expect("provisioning requested");
+        let NetcomRequest::GetSubscriberProvisioning { handle, known } = query else {
+            panic!("unexpected {query:?}");
+        };
+        assert_eq!(known, Some(V));
+        tick(&mut h.mm);
+        assert!(h.query_rx.try_recv().is_err(), "one request at a time");
 
-        let state = StackState::new();
-        state.set_groups(GroupStore::default());
-        state.set_full_subscriber_db(FullSubscriberDb::default());
-        let (mut mm, query_rx, _resp_tx) = setup_with_state("\"GroupStoreQuery\", \"CckQuery\", \"SubscriberStoreQuery\"", state.clone());
-        tick(&mut mm);
-        let query = query_rx.try_recv().expect("CCKs not retrieved yet");
-        assert!(matches!(query, NetcomRequest::GetCcks { .. }));
-        assert!(query_rx.try_recv().is_err());
-
-        state.with_crypto_state(|cs| {
-            cs.set_retrieved_ccks(
-                &[CckRecord {
-                    cck_id: 1,
-                    key: [1; 10],
-                    valid_from: None,
-                }],
-                TdmaTime::default(),
-            )
-        });
-        let (mut mm, query_rx, _resp_tx) = setup_with_state("\"GroupStoreQuery\", \"CckQuery\", \"SubscriberStoreQuery\"", state);
-        tick(&mut mm);
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        assert!(query_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn test_group_store_not_retried_when_unauthorized() {
-        let (mut mm, query_rx, resp_tx) = setup("\"GroupStoreQuery\"");
-        tick(&mut mm);
-        let handle = expect_group_store_query(&query_rx);
-        resp_tx
-            .send(NetcomResponse::Error {
+        let mut p = h.mm.state.with_subscriber_provisioning(|s| s.provisioning().unwrap().clone());
+        p.apply(SubscriberProvisioningChange::PutMs(ms(1002))).unwrap();
+        p.apply(SubscriberProvisioningChange::PutMs(ms(1003))).unwrap();
+        h.resp_tx
+            .send(NetcomResponse::SubscriberProvisioning {
                 handle,
-                error: NetErrorType::Unauthorized,
+                snapshot: Some(p.to_snapshot()),
+                aie_algs: Vec::new(),
             })
             .unwrap();
-        tick(&mut mm);
-        mm.poll_retrievals(Instant::now() + RETRIEVAL_RETRY_INTERVAL);
-        assert!(query_rx.try_recv().is_err());
-        assert!(mm.state.with_groups(|g| g.is_none()));
+        tick(&mut h.mm);
+        assert_eq!(held_revision(&h), 12);
+        assert!(h.mm.state.with_subscriber_provisioning(|s| s.may_register(1003)));
+    }
+
+    #[test]
+    fn test_failed_retrieval_is_retried() {
+        let mut h = setup();
+        push(&h, revision(12), None);
+        tick(&mut h.mm);
+        let handle = h.query_rx.try_recv().expect("provisioning requested").get_handle();
+        let error = NetErrorType::Unavailable("not connected".into());
+        h.resp_tx.send(NetcomResponse::Error { handle, error }).unwrap();
+        tick(&mut h.mm);
+        assert!(h.query_rx.try_recv().is_err(), "wait before retrying");
+        h.mm.poll_provisioning(Instant::now() + RESYNC_RETRY_INTERVAL);
+        assert!(h.query_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn test_only_allowed_groups_are_attached() {
+        let h = setup();
+        let request = |gssi, detach: bool| GroupIdentityUplink {
+            class_of_usage: (!detach).then_some(4),
+            group_identity_detachment_uplink: detach.then_some(0),
+            gssi: Some(gssi),
+            address_extension: None,
+            vgssi: None,
+        };
+        // 91 allowed; 92 has a talkgroup profile but is outside the MS profile; 90 is in it but
+        // has no talkgroup profile; detaching is always accepted
+        let (accepted, any_rejected) = h.mm.accept_groups(
+            1001,
+            &[request(91, false), request(92, false), request(90, false), request(92, true)],
+        );
+        let gssis: Vec<_> = accepted
+            .iter()
+            .map(|g| (g.gssi.unwrap(), g.group_identity_detachment_uplink.is_some()))
+            .collect();
+        assert_eq!(gssis, vec![(91, false), (92, true)]);
+        assert!(any_rejected);
+
+        let (_, any_rejected) = h.mm.accept_groups(1001, &[request(91, false)]);
+        assert!(!any_rejected);
+        let (accepted, _) = h.mm.accept_groups(4242, &[request(91, false)]);
+        assert!(accepted.is_empty(), "unknown MS");
     }
 }

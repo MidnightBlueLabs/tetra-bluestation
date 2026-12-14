@@ -37,6 +37,9 @@ export const api = {
   history: (params) => request('GET', `/history?${params}`),
   historyFacets: () => request('GET', '/history/facets'),
   logout: () => request('POST', '/auth/logout'),
+  provisioning: () => request('GET', '/provisioning'),
   // Closed set of dashboard actions; see WebAction on the server.
   action: (nodeKey, action) => request('POST', `/nodes/${encodeURIComponent(nodeKey)}/actions`, action),
+  // Subscriber provisioning actions, sent by the server to the subscriber service managing it.
+  provisioningAction: (action) => request('POST', '/provisioning/actions', action),
 };

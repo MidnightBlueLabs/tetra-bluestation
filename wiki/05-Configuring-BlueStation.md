@@ -8,9 +8,10 @@ a hosts file.
 
 - [Overview](#overview)
 - [Step 1: `infra_helper init`](#step-1-infra_helper-init)
-- [Step 2: `infra_helper add bs`](#step-2-infra_helper-add-bs)
-- [Step 3: `infra_helper generate-configs`](#step-3-infra_helper-generate-configs)
-- [Step 4: add your radios (optional)](#step-4-add-your-radios-optional)
+- [Step 2: `infra_helper network`](#step-2-infra_helper-network)
+- [Step 3: `infra_helper add bs`](#step-3-infra_helper-add-bs)
+- [Step 4: `infra_helper generate-configs`](#step-4-infra_helper-generate-configs)
+- [Step 5: add your radios (optional)](#step-5-add-your-radios-optional)
 - [Editing the config files](#editing-the-config-files)
 - [Remote hosts](#remote-hosts): [distribute](#distributing-the-node-folders) · [listen addresses](#let-the-servers-listen-on-the-network) · [hosts file](#making-hostnames-resolve-the-hosts-file) · [port forwarding](#port-forwarding)
 - [Changing the network later](#changing-the-network-later)
@@ -20,10 +21,11 @@ a hosts file.
 ## Overview
 
 ```text
-infra_helper init            →  CA, MCC/MNC, which services, their hostnames
-infra_helper add bs          →  one base station: SDR, frequencies  (repeat per base station)
+infra_helper init            →  CA, which services, their hostnames
+infra_helper network         →  MCC/MNC and the frequency plan shared by all base stations
+infra_helper add bs          →  one base station: SDR, main carrier  (repeat per base station)
 infra_helper generate-configs →  the config folder of every node
-infra_helper add-ms          →  one subscriber record per radio (optional, needs a subscriber service)
+control service dashboard    →  radios, profiles and keys (optional, needs a subscriber service)
 ```
 
 Everything `infra_helper` knows is kept in **one file**, `secrets.toml`, in the infrastructure
@@ -55,18 +57,19 @@ It generates your CA and asks, in this order (defaults in brackets, press Enter 
 
 | Prompt | Answer |
 | --- | --- |
-| `Mobile Country Code (MCC) (0-1023) [204]` | Your MCC from [planning](01-Planning-your-network.md#determining-mcc-and-mnc). |
-| `Mobile Network Code (MNC) (0-16383) [1337]` | Your MNC. |
-| `Do you want a subscriber_service node?` | Yes if you want a list of allowed radios and/or radio authentication. |
+| `Do you want a subscriber_service node?` | Yes if you want a list of allowed radios, per-group rules, radio authentication and/or encryption. |
 | `Hostname or IP address clients use to reach ss01 [ss01.localhost]` | See [below](#choosing-hostnames). |
-| `Do you want a base station to allow clients if it can't connect to subscriber-service?` | Yes keeps the cell usable when the subscriber service is down. |
-| `Do you want the subscriber-service to allow unknown radios on the network?` | Yes: any radio may register unless disabled. No: only the radios you add. |
+| `Admit radios without an MS record?` | Yes: any radio may register unless you disable its MS record. No: only the radios you add in the dashboard. |
+| `Which groups may they use? [all]` | Only asked after yes: `all`, or GSSIs and ranges such as `91, 2000000-2000099`. |
+| `Should GSSIs without a talkgroup profile be usable (default talkgroup profile)?` | Yes lets every GSSI be used without creating a talkgroup profile for it first. No: only GSSIs with their own talkgroup profile. |
+| `Encryption of these groups: none, TEA1, TEA2 or TEA3 [none]` | Only asked after yes. Calls to an encrypted group are rejected (never run in clear) by cells that can't provide its algorithm. |
 | `Do you want a network_core node?` | Yes for your own Brew backend. **No** if you use TetraPack or nothing. |
 | `Do you want to use TetraPack instead?` | Only asked when you declined the core. Then asks for your TetraPack username and password. |
 | `Do you want a control node?` | Yes for telemetry and the dashboard. |
 | `Password for web user admin` | Password of the dashboard user `admin`. Leave **empty** to run control headless. |
 
-Only the services you accept get a folder and credentials. You can add a declined one later with
+The subscriber service answers only seed its database when it is first created (see
+[Step 5](#step-5-add-your-radios-optional)). Only the services you accept get a folder and credentials. You can add a declined one later with
 `infra_helper add subscriber-service`, `add network-core` or `add control`. A hotspot can decline everything: you then get a stand-alone base station.
 
 ### Choosing hostnames
@@ -86,7 +89,34 @@ Note:
 - There is exactly one name per server. 
 - A changed name needs a new certificate: `infra_helper remove nc01`, then `add network-core`.
 
-## Step 2: `infra_helper add bs`
+## Step 2: `infra_helper network`
+
+Set the network identity and the frequency plan that all your base stations share. Run it
+after `init` and before adding any node: `add` refuses to run without it.
+
+```bash
+infra_helper network
+```
+
+| Prompt | Answer |
+| --- | --- |
+| `Mobile Country Code (MCC) (0-1023) [204]` | Your MCC from [planning](01-Planning-your-network.md#determining-mcc-and-mnc). |
+| `Mobile Network Code (MNC) (0-16383) [1337]` | Your MNC. |
+| `Frequency band (100 MHz units, supported 0-8) [4]` | The band of your downlink frequencies. |
+| `Carrier offset in Hz (0, 6250, -6250, 12500) [0]` | Usually 0. |
+| `Duplex spacing index (0-7) [4]` | It prints the standard spacings for your band first. |
+| `Custom duplex delta in Hz (requires matching radio programming) [standard table]` | Leave empty unless your radios have a non-standard spacing programmed. |
+| `Reverse operation (uplink above downlink)? [y/N]` | Normally no. |
+
+See [Determining your frequencies](01-Planning-your-network.md#determining-your-frequencies)
+for what these mean. You can run `infra_helper network` again at any time: it offers your
+saved settings as defaults and shows the resulting frequencies of every existing base station
+for confirmation. It only saves the settings in `secrets.toml`; run
+[`generate-configs`](#step-4-infra_helper-generate-configs) afterwards to apply them to the
+existing `bs.toml` files. Changing the MCC or MNC revokes an
+[encryption approval](#air-interface-encryption); run `approve-aie` again.
+
+## Step 3: `infra_helper add bs`
 
 Add one base station per cell; run it again for more.
 
@@ -97,20 +127,25 @@ infra_helper add bs
 | Prompt | Answer |
 | --- | --- |
 | `SDR device arguments [automatic selection]` | Leave **empty** to use the first supported SDR it finds. Otherwise a SoapySDR string, for example `driver=lime,serial=123456789` or `driver=plutosdr,uri=ip:192.168.42.42`. Find it on the BS host with `SoapySDRUtil --find`; no SDR is needed while provisioning. |
-| `Frequency band (100 MHz units, supported 0-8) [4]` | The band of your downlink frequency. |
-| `Main carrier number (25 kHz steps, 0-3999) [1521]` | The carrier number. |
-| `Carrier offset in Hz (0, 6250, -6250, 12500) [0]` | Usually 0. |
-| `Duplex spacing index (0-7) [4]` | It prints the standard spacings for your band first. |
-| `Custom duplex delta in Hz` | Leave empty unless your radios have a non-standard spacing programmed. |
-| `Reverse operation (uplink above downlink)? [y/N]` | Normally no. |
-| `Use these uplink and downlink frequencies? [Y/n]` | It prints both; answer no to re-enter. |
+| `Main carrier number (25 kHz steps, 0-3999) [1521]` | The carrier of this base station. Give each base station its own carrier. |
+| `Use these downlink and uplink frequencies? [Y/n]` | It first shows how both follow from the carrier and the network settings. Answer no to choose another carrier, or to stop. |
 
-The default answers give a downlink of 438.025 MHz and an uplink of 433.025 MHz. These are
-placeholders: [choose your own](01-Planning-your-network.md#determining-your-frequencies).
+For example, with the defaults:
+
+```text
+    Downlink = band x 100 MHz + carrier x 25 kHz + carrier offset
+             = 4 x 100000000 + 1521 x 25000 + 0 = 438025000 Hz (438.025 MHz)
+    Uplink   = downlink - duplex spacing (duplex spacing index 4 of band 4: 5000000 Hz; uplink below downlink)
+             = 438025000 - 5000000 = 433025000 Hz (433.025 MHz)
+```
+
+These defaults are placeholders: [choose your own](01-Planning-your-network.md#determining-your-frequencies).
+If the band, carrier offset, duplex spacing or reverse operation is wrong, stop and run
+[`infra_helper network`](#step-2-infra_helper-network) again, then `add bs`.
 The first base station gets ID `bs01`, then `bs02` and so on. It automatically gets passwords for 
 every service it needs to connect to. 
 
-## Step 3: `infra_helper generate-configs`
+## Step 4: `infra_helper generate-configs`
 
 ```bash
 infra_helper generate-configs        # prebuilt release: add --example-config /opt/bluestation-bin/example_configs
@@ -126,15 +161,16 @@ my_infra/
     remote-servers.toml           the servers it connects to, with credentials
     ca-cert.pem                   your CA certificate
     RUN.txt                       the start command
-  ss01/   subscriber-service.toml, subscriber-service-{db,groups,keys}.toml,
-          authorized-clients.toml, remote-servers.toml, ca-cert.pem, server.pem, server-key.pem, RUN.txt
+  ss01/   subscriber-service.toml (with your answers as [bootstrap]), authorized-clients.toml,
+          remote-servers.toml, ca-cert.pem, server.pem, server-key.pem, RUN.txt
+          (subscriber-service.sqlite is created by the service on its first start)
   nc01/   network-core.toml, authorized-clients.toml, remote-servers.toml, ca-cert.pem, server.pem, server-key.pem, RUN.txt
   ctl01/  control.toml, authorized-clients.toml, ca-cert.pem, server.pem, server-key.pem,
           webserver-cert.pem, webserver-key.pem, RUN.txt
 ```
 
 Only the nodes you defined get a folder. Run `generate-configs` again after **every** change
-(`add`, `remove`, `add-ms`): it writes only what changed and lists the nodes to restart, for example:
+(`network`, `add`, `remove`, `approve-aie`): it writes only what changed and lists the nodes to restart, for example:
 
 ```text
 [+] Generated my_infra/bs03
@@ -142,33 +178,38 @@ Only the nodes you defined get a folder. Run `generate-configs` again after **ev
 [i] Restart these nodes to apply the changes: ctl01, nc01, ss01
 ```
 
-Two kinds of files exist:
+Three kinds of files exist:
 
 | Kind | Files | Behaviour |
 | --- | --- | --- |
 | **Owned by the helper** | `remote-servers.toml`, `authorized-clients.toml`, certificates and keys, `RUN.txt` | Regenerated whenever the content differs. **Do not edit.** |
-| **Seeded, then yours** | `bs.toml`, `subscriber-service.toml`, `network-core.toml`, `control.toml`, the subscriber databases | Copied from the examples **only when missing**. Your edits are kept. |
+| **Seeded, then yours** | `bs.toml`, `subscriber-service.toml`, `network-core.toml`, `control.toml` | Copied from the examples when missing. When an existing one differs (your edits, or changed settings such as after `infra_helper network`), it lists them and asks `Overwrite them, discarding their local edits? [y/N]`. Yes regenerates them and **replaces your edits**; no (the default) keeps them all. |
+| **Owned by the services** | `subscriber-service.sqlite`, the control service's database | Never touched by the helper. |
 
 `infra_helper show` lists the nodes and certificate expiry (never any secrets). Everything on the
 generated links uses TLS and authentication; certificates are valid for 100 years (the dashboard
 certificate for 825 days, renewed by `generate-configs`).
 
-## Step 4: add your radios (optional)
+## Step 5: add your radios (optional)
 
-With a subscriber service you can register the radios that may use the network:
+With a subscriber service, the radios that may use the network are managed in the **control
+service dashboard**, on its *Subscriber provisioning* page. On its first start the subscriber
+service creates its database, `ss01/subscriber-service.sqlite`, from the answers you gave to
+`init` (the `[bootstrap]` section of `subscriber-service.toml`, ignored once the database
+exists). From then on, change everything in the dashboard:
 
-```bash
-infra_helper add-ms          # once per radio
-infra_helper generate-configs
-```
+| Item | What it holds |
+| --- | --- |
+| **Talkgroup profiles** | One per GSSI: a label, its encryption (clear or an approved algorithm), whether its calls are end-to-end encrypted, and whether it is enabled. Until encryption is approved (`approve-aie`), encryption shows as "clear" and can't be set. The optional **default talkgroup profile** applies to every GSSI without a profile of its own. |
+| **MS profiles** | A label and a set of groups: `all`, or GSSIs and ranges such as `100, 200-210`. One of them can be the profile of unknown radios (radios without an MS record); without it, those are refused. |
+| **MSes** | One per radio: the ISSI, an optional label and TEI, whether it is enabled, at least one MS profile, and optionally the authentication key K (32 hex digits, must equal the key programmed in the radio). Keys can be set or wiped, never read back. |
+| **CCKs** | The Common Cipher Keys for encryption, by ID only. *Generate new CCK* makes a new one; base stations use the newest when they start. |
 
-It asks for the **SSI** (the ISSI of the radio, 0–16777215), an optional TEI, whether the radio is
-enabled, an optional 128-bit authentication key K (32 hex digits, must equal the key programmed
-in the radio), and the allowed groups (`all`, a list such as `[91, 2000001]`, ranges such as
-`[[100, 199]]`, or `[]`). Then restart the subscriber service. Once you have added a radio this way,
-`subscriber-service-db.toml` is kept in sync with `secrets.toml`, so do not edit it by hand any more.
-Group labels and per-group encryption (`subscriber-service-groups.toml`) are separate files that
-you edit yourself.
+A radio may use a group if the GSSI is in one of its MS profiles **and** has a talkgroup
+profile (its own or the default one). Changes reach the base stations right away and apply from
+the radio's next registration or group attachment. Without a subscriber service, every radio
+may use every group, in clear. Details: the
+[subscriber service README](../bins/bluestation-subscriber-service/README.md).
 
 ## Editing the config files
 
@@ -221,8 +262,9 @@ rsync -a my_infra/ss01/ admin@core-host:/opt/bluestation/ss01/
 rsync -a my_infra/ctl01/ admin@core-host:/opt/bluestation/ctl01/
 ```
 
-Make your edits to seeded files (`bs.toml` etc.) **on the administration machine**, so the
-helper keeps them, and copy again after every `generate-configs`. The folders contain private
+Make your edits to seeded files (`bs.toml` etc.) **on the administration machine**, and copy
+again after every `generate-configs`. When `generate-configs` asks to overwrite edited files,
+answer no to keep your edits, or yes and make them again. The folders contain private
 keys and passwords: the helper makes them `700`/`600`, so the account that runs the node must own
 them (`chown -R`), and transfer them over SSH only.
 
@@ -296,13 +338,14 @@ TetraPack needs only outgoing TCP port 443 from the base station.
 
 | I want to… | Do this |
 | --- | --- |
+| Add radios, change their groups or the admission of unknown radios | The control service dashboard ([Step 5](#step-5-add-your-radios-optional)). The `[bootstrap]` answers only apply to a new database |
 | Add a base station | `infra_helper add bs`, `generate-configs`, copy the new folder and the updated server folders, restart the listed nodes |
 | Add or remove a server | `infra_helper add control` (etc.) or `remove <id>`, `generate-configs`. Every node linked to it is updated |
 | Revoke a node's access | `infra_helper remove <id>`, `generate-configs`, restart the nodes listed |
 | Replace TetraPack with your core | `infra_helper add network-core` and answer yes to replacing TetraPack |
-| Change the MCC/MNC | Edit `[network]` in `secrets.toml`, then `generate-configs --overwrite` (replaces your edits of the main configs and revokes encryption approvals) |
-| Regenerate main configs from the examples | `infra_helper generate-configs --overwrite` |
-| Change the SDR or frequencies of a base station | Edit `bs.toml`, keeping `tx_freq`/`rx_freq` and `[cell_info]` consistent, or `remove` and re-add it |
+| Change the MCC/MNC or the frequency plan (band, offset, duplex spacing, reverse operation) | `infra_helper network`, then `generate-configs` and confirm overwriting the listed `bs.toml` files (this replaces your edits of them); restart the listed base stations. A changed MCC/MNC revokes encryption approvals: run `approve-aie` again |
+| Regenerate main configs from the examples | `infra_helper generate-configs` and confirm overwriting the files it lists |
+| Change the SDR or carrier of a base station | Edit `bs.toml`, keeping `tx_freq`/`rx_freq` and `[cell_info]` consistent, or `remove` and re-add it |
 | Create a credential by hand | `infra_helper generate-credential` (see its [README](../bins/infra_helper/README.md)) |
 
 Other tasks can be achieved to regenerating the config files or editing the config files by hand. 
@@ -310,19 +353,24 @@ Other tasks can be achieved to regenerating the config files or editing the conf
 ## Air interface encryption
 
 Encryption (TEA1/2/3, security class 3) may only be used by licensed parties, and is only
-possible with a network core (not TetraPack). If you are sure you want to and are allowed 
+possible with a subscriber service and a network core (not TetraPack). If you are sure you want to and are allowed 
 to use it, approve it for **all** base stations using the following command:
 
 ```bash
 infra_helper approve-aie                 # asks for the algorithms; "none" revokes
-infra_helper generate-configs
+infra_helper generate-configs            # confirm overwriting the configs it lists
 ```
 
 It shows a notice and asks you to type a confirmation phrase. The approval is tied to the node
-ID, MCC, MNC and algorithms. It also sets `security_class = 3` and generates random Common
-Cipher Keys: one for all base stations (`cck_id` and `cck` in `[cell_info]`) and one with the
-next CCK-id for the subscriber service, which hands it out to the base stations. Radios need
-matching keys. Details: the [infra_helper README](../bins/infra_helper/README.md).
+ID, MCC, MNC and algorithms. `approve-aie` only records it in `secrets.toml` and doesn't touch
+the generated configs: `generate-configs` writes it into the `bs.toml` files with
+`security_class = 3` (or removes it and sets class 1 after `none`) and updates the subscriber
+service's `aie_enabled_algs`, after you confirm overwriting them. Restart the nodes it lists. Class 3 needs a subscriber
+service: it generates the Common Cipher Keys (CCKs), which the base stations retrieve when they
+start; radios receive the CCK over the air when they register, sealed with their DCK (from authentication).
+Which groups are encrypted, and with which algorithm, is set in their talkgroup profiles
+([Step 5](#step-5-add-your-radios-optional)). Details: the
+[infra_helper README](../bins/infra_helper/README.md).
 
 ## Without `infra_helper`
 

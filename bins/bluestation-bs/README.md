@@ -34,10 +34,10 @@ closes its Brew and Netcom connections. Log output goes to stdout (level `info`)
 `debug_log` for a verbose log file. Relative file paths in the config (`remote_servers_file`
 and `ca_cert`) resolve from the directory of the config file.
 
-At startup the base station connects to its Netcom endpoints and Brew server, and waits at
-most 2 seconds in total for the subscriber, group and key data and for Brew before it starts
-transmitting. Anything missing is retrieved or connected at runtime, and Brew keeps
-retrying, with local services in the meantime.
+At startup the base station connects to its Netcom endpoints and Brew server. With a
+subscriber service, it does not start transmitting until it has retrieved the subscriber
+provisioning (and, in class 3, the CCKs) from it, however long that takes. It waits at most
+2 seconds for Brew, which keeps retrying, with local services in the meantime.
 
 **Air interface encryption.** TEA encryption (security class 3) needs a one-time approval by
 the operator, which is stored in the config:
@@ -48,19 +48,21 @@ bluestation-bs --approve-aie /path/to/bs.toml [--aie-algs TEA1,TEA3]
 
 This shows the notice, asks for confirmation, and writes `node_id`,
 `security.aie_enabled_algs` and `security.aie_approval` into the file; the base station is
-not started. Then set `security_class = 3` and a CCK. (`infra_helper approve-aie` does all
-of this for an infrastructure, with randomly generated CCKs.) Changing `node_id`, `net_info.mcc`,
+not started. Then set `security_class = 3`. Class 3 also needs a subscriber service, which
+provides the CCK. (`infra_helper approve-aie` followed by `generate-configs` does all of this for an infrastructure.) Changing `node_id`, `net_info.mcc`,
 `net_info.mnc` or `aie_enabled_algs` revokes the approval. The TEA algorithms are compiled
 in by default (cargo feature `aie-all`; `aie-tea1`, `aie-tea2` and `aie-tea3` select
 individual ones).
 
 **Generating a config.** `infra_helper` is the recommended way to set up a base station
-that is part of a network. `infra_helper add bs` asks for the SDR, band, carrier, offset and
-duplex settings and calculates the frequencies; `generate-configs` writes the node folder
+that is part of a network. `infra_helper network` sets the MCC/MNC, band, offset and duplex
+settings shared by all base stations;
+`infra_helper add bs` asks for the SDR and carrier and shows how the frequencies are derived;
+`generate-configs` writes the node folder
 (e.g. `bs01/`) with `bs.toml`, `remote-servers.toml` (the `[brew]` and `[[netcom]]` links to
 the network's services, with credentials and CA), the CA certificate and a `RUN.txt`.
 `infra_helper approve-aie` approves encryption for all base stations at once. The
-`bs.toml` itself is only seeded from the example; later runs keep your edits. See the
+`bs.toml` itself is only seeded from the example; later runs ask before overwriting it. See the
 [infra_helper README](../infra_helper/README.md). A stand-alone base station can start from
 the [example config](../../example_configs/bs/bs.toml).
 
@@ -68,13 +70,17 @@ the [example config](../../example_configs/bs/bs.toml).
 
 All links are initiated by the base station; it listens on nothing. Each is optional.
 
-- **Subscriber service** (`[[netcom]]`, `usage`): answers MS authentication
-  (`MsAuthQuery`) and supplies the group store (`GroupStoreQuery`), the Common Cipher Keys
-  (`CckQuery`) and the subscriber list (`SubscriberStoreQuery`). Which of them the base
-  station asks of an endpoint is set by `usage`, and must match what the service authorizes
-  for this base station. If the authentication query cannot be answered, class 1
-  registrations are refused unless `allow_subscriber_service_unavailable` is set; class 3
-  always requires authentication.
+- **Subscriber service** (`[[netcom]]`, `usage = ["SubscriberService"]`): authenticates
+  radios and provides the subscriber provisioning (which radios may register, which groups
+  they may use and which groups require encryption) and the Common Cipher Keys. The base
+  station only starts its radio once it has retrieved the provisioning and, in class 3, the
+  CCKs; it retries for as long as the service can't be reached. It then follows the
+  changes the service pushes. The service must grant this base station `MsAuthQuery` and
+  `SubscriberProvisioningQuery`, and `CckQuery` in class 3. When the service can't be
+  reached later, class 1 registrations of radios the provisioning admits and that have no
+  key are accepted; class 3 always requires authentication. Without a subscriber service,
+  every radio may register and use every group, all in clear, and class 3 is not
+  available. See the [subscriber service README](../bluestation-subscriber-service/README.md).
 - **Control service** (`[[netcom]]`, `authorizations`): the base station reports telemetry
   (`Telemetry`) and accepts commands the endpoint is granted: sending an SDS
   (`ControlSendSds`) and forcing LST mode (`ControlLst`).
@@ -150,8 +156,6 @@ Optional cell parameters (many are broadcast only and not acted on yet):
 | `colour_code` | `0` | Colour code 0–63, distinguishes adjacent cells on a frequency. |
 | `local_ssi_ranges` | `[[0, 90]]` | SSI ranges `[first, last]` (inclusive) kept inside the cell: no Brew traffic for them, and Brew traffic for them is dropped. Overrides Brew settings. |
 | `timezone` | none | IANA timezone; enables time broadcast to the MSs. |
-| `allow_subscriber_service_unavailable` | `false` | Accept class 1 registrations when the first subscriber-service query is unavailable or times out. Refusals and authentication failures still reject; class 3 still needs authentication. |
-| `cck_id`, `cck` | none | Common Cipher Key: ID and exactly 20 hex digits; set both. Required for class 3; a CCK from the subscriber service replaces it. |
 | `late_entry_supported` | `false` | Allow late entry into ongoing group calls. |
 | `neighbor_cell_broadcast` | `0` | Neighbour cell broadcast setting (2 bits). |
 | `subscriber_class` | `65535` | Subscriber classes allowed on the cell (bitmap). |
@@ -168,7 +172,7 @@ Optional cell parameters (many are broadcast only and not acted on yet):
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `security_class` | `1` | `1`: authentication only. `3`: air interface encryption (needs `node_id`, the approval, a CCK and a compiled-in algorithm). Class 2 is unsupported. |
+| `security_class` | `1` | `1`: authentication only. `3`: air interface encryption (needs `node_id`, the approval, a subscriber service and a compiled-in algorithm). Class 2 is unsupported. |
 | `aie_enabled_algs` | `["TEA1", "TEA3"]` | Algorithms radios may use in class 3 (`TEA1`–`TEA3`). Changing it revokes the approval. |
 | `aie_approval` | none | Written by `--approve-aie`; do not edit. |
 
@@ -198,5 +202,5 @@ One entry per endpoint, unique by host and port.
 | `use_tls` | `false` | Connect with TLS (`wss`). |
 | `ca_cert` | none | PEM CA certificate for a private CA; requires `use_tls = true`. |
 | `username`, `password` | none | HTTP Basic Auth credentials; set both or neither. |
-| `usage` | `[]` | What the base station queries the endpoint for: `MsAuthQuery`, `GroupStoreQuery`, `CckQuery`, `SubscriberStoreQuery`. |
+| `usage` | `[]` | What the base station uses the endpoint for: `SubscriberService` (authentication, the subscriber provisioning and the CCKs). |
 | `authorizations` | `[]` | What the endpoint may ask of the base station: `Telemetry`, `ControlSendSds`, `ControlLst`, and `CustomRequest` for a modified stack. |

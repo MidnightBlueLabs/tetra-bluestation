@@ -12,6 +12,8 @@ tetra-core = { workspace = true }
 tetra-crypto = { workspace = true }
 tetra-netcom = { workspace = true }
 ctrlc = { workspace = true, features = ["termination"] }
+crossbeam-channel = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
 
 clap = { workspace = true }
 serde = { workspace = true }

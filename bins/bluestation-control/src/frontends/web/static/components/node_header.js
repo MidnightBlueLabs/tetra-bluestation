@@ -1,6 +1,7 @@
 // Title block shared by all node views: name, status, and how the node is connected to us.
 import { h } from './dom.js';
 import { ago, dateTime, duration, nodeTypeName, status } from './format.js';
+import { syncBadge } from './provisioning.js';
 
 export function nodeHeader(detail) {
   const s = detail.summary;
@@ -17,6 +18,9 @@ export function nodeHeader(detail) {
     );
   } else {
     facts.push(['Last seen', s.last_seen_ms ? `${dateTime(s.last_seen_ms)} (${ago(s.last_seen_ms)})` : 'never']);
+  }
+  if (s.provisioning) {
+    facts.push(['Subscriber provisioning', h('a', { href: '#/provisioning', class: 'plain-link' }, syncBadge(s.provisioning))]);
   }
   const uptime = detail.system?.data?.uptime_s;
   if (uptime !== undefined && detail.system.freshness === 'live') {

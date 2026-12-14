@@ -86,7 +86,8 @@ struct PendingStch {
 
 impl UmacBs {
     pub fn new(config: SharedConfig, state: StackState) -> Self {
-        let precomps = Self::generate_precomps(&config, false);
+        let cck_id = state.with_crypto_state(|cs| cs.cck_current().map(|cck| cck.cck_id));
+        let precomps = Self::generate_precomps(&config, false, cck_id);
         let aie = UmacAieHelper::new(config.clone(), state.clone());
         Self {
             self_component: TetraEntity::Umac,
@@ -103,8 +104,9 @@ impl UmacBs {
 
     /// Precomputes SYNC, SYSINFO messages (and subfield variants) for faster TX msg building
     /// Precomputed PDUs are passed to scheduler
-    /// Needs to be re-invoked if any network parameter changes
-    pub fn generate_precomps(config: &SharedConfig, system_wide_services: bool) -> PrecomputedUmacPdus {
+    /// Needs to be re-invoked if any network parameter changes. `cck_id` is the current CCK of a
+    /// class 3 cell.
+    pub fn generate_precomps(config: &SharedConfig, system_wide_services: bool, cck_id: Option<u16>) -> PrecomputedUmacPdus {
         // TODO FIXME make more/all parameters configurable
         let c = config.config();
         let ext_services = SysinfoExtendedServices {
@@ -154,12 +156,7 @@ impl UmacBs {
         };
 
         // If enabled, add cck_id to the second sysinfo msg. It will be updated dynamically.
-        let (cck_id, hf) = if c.security.security_class == SecurityClass::Class3 {
-            let cck = c.cell.cck.as_ref().unwrap(); // Class3 always has a CCK
-            (Some(cck.cck_id), None)
-        } else {
-            (Some(0), None)
-        };
+        let (cck_id, hf) = (Some(cck_id.unwrap_or(0)), None);
 
         let sysinfo2 = MacSysinfo {
             main_carrier: sysinfo1.main_carrier,

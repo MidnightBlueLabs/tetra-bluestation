@@ -59,6 +59,8 @@ pub enum WorkerEvent {
     Request(NetcomRequest),
     /// An answer to a request the broker issued on this transport.
     Response(NetcomResponse),
+    /// Telemetry the peer pushed, for the broker to route.
+    Telemetry(TelemetryEvent),
 }
 
 /// A [`WorkerEvent`] tagged with its originating transport.
@@ -213,9 +215,7 @@ impl<T: NetworkTransport> TransportWorker<T> {
                     self.mark_disconnected("undecodable frame");
                     return;
                 }
-                Ok(NetcomMessage::Telemetry(event)) => {
-                    tracing::warn!("{}: ignoring unrequested {:?} telemetry", self.label, event.get_type());
-                }
+                Ok(NetcomMessage::Telemetry(event)) => self.emit(WorkerEvent::Telemetry(event)),
             }
         }
     }
@@ -247,6 +247,16 @@ impl<T: NetworkTransport> TransportWorker<T> {
                 if let Some(kind) = kinds.iter().find(|k| !self.profile.supports_telemetry(**k)) {
                     let reason = format!("telemetry {:?} is not supported by this node", kind);
                     self.reply_error(handle, NetErrorType::InvalidArgument(reason));
+                    return;
+                }
+                if let Some(kind) = kinds.iter().find(|k| !self.authorizations.contains(&k.authorization())) {
+                    tracing::warn!(
+                        "{}: refused {:?} telemetry: the peer lacks {:?}",
+                        self.label,
+                        kind,
+                        kind.authorization()
+                    );
+                    self.reply_error(handle, NetErrorType::Unauthorized);
                     return;
                 }
                 self.subscriptions.extend(kinds);
@@ -293,7 +303,7 @@ impl<T: NetworkTransport> TransportWorker<T> {
         if !self.subscriptions.contains(&event.get_type()) {
             return;
         }
-        self.send_outbound(NetcomMessage::Telemetry(event));
+        self.send_outbound(NetcomMessage::Telemetry(event.for_peer(&self.authorizations)));
     }
 
     fn send_outbound(&mut self, msg: NetcomMessage) {
@@ -394,9 +404,8 @@ mod tests {
             NetcomAuthorization::ControlLst,
             NetcomAuthorization::Telemetry,
             NetcomAuthorization::MsAuthQuery,
-            NetcomAuthorization::GroupStoreQuery,
+            NetcomAuthorization::SubscriberProvisioningQuery,
             NetcomAuthorization::CckQuery,
-            NetcomAuthorization::SubscriberStoreQuery,
         ]
         .into_iter()
         .collect()
@@ -728,5 +737,64 @@ mod tests {
         ));
         assert!(h.worker.subscriptions.is_empty(), "a rejected subscribe changes nothing");
         assert!(h.inbound_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_subscriber_provisioning_telemetry_needs_its_authorization_and_hides_teis() {
+        use crate::protocols::netcom::subscriber_provisioning::{Ms, SubscriberProvisioningChange, SubscriberProvisioningVersion};
+        let profile = NodeProfile {
+            node_type: crate::protocols::netcom::node::NodeType::SubscriberService,
+            supported_requests: vec![crate::protocols::netcom::request::NetcomRequestType::TelemetrySubscribe],
+            supported_telemetry: vec![TelemetryEventType::SubscriberProvisioning],
+        };
+        let subscribe = NetcomRequest::TelemetrySubscribe {
+            handle: 1,
+            kinds: vec![TelemetryEventType::SubscriberProvisioning],
+        };
+        let mut h = build_with_profile([NetcomAuthorization::Telemetry].into(), profile.clone());
+        h.worker.try_connect();
+        assert!(matches!(
+            request(&mut h, subscribe.clone()),
+            NetcomMessage::Response(NetcomResponse::Error {
+                error: NetErrorType::Unauthorized,
+                ..
+            })
+        ));
+
+        let event = TelemetryEvent::SubscriberProvisioning {
+            version: SubscriberProvisioningVersion {
+                generation: 1,
+                revision: 2,
+            },
+            change: Some(SubscriberProvisioningChange::PutMs(Ms {
+                issi: 1,
+                label: None,
+                tei: Some(42),
+                enabled: true,
+                has_key: false,
+                profiles: vec![1],
+            })),
+        };
+        let tei_sent = |authorization| {
+            let mut h = build_with_profile(
+                [NetcomAuthorization::SubscriberProvisioningQuery, authorization].into(),
+                profile.clone(),
+            );
+            h.worker.try_connect();
+            assert!(matches!(
+                request(&mut h, subscribe.clone()),
+                NetcomMessage::Response(NetcomResponse::Ok { .. })
+            ));
+            h.worker.maybe_send_telemetry(event.clone());
+            match sent(&h.worker).pop() {
+                Some(NetcomMessage::Telemetry(TelemetryEvent::SubscriberProvisioning {
+                    change: Some(SubscriberProvisioningChange::PutMs(ms)),
+                    ..
+                })) => ms.tei,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(tei_sent(NetcomAuthorization::Telemetry), None);
+        assert_eq!(tei_sent(NetcomAuthorization::SubscriberProvisioningManage), Some(42));
     }
 }

@@ -93,6 +93,7 @@ fn system_state() -> SystemState {
         proc_rss_bytes: 0,
         mem_total_bytes: 0,
         mem_available_bytes: 0,
+        subscriber_provisioning: None,
     }
 }
 
@@ -136,7 +137,7 @@ fn test_client_runtime_serves_capabilities_and_subscribed_telemetry() {
     };
     let mut custom = CustomHandlers::new();
     custom.register_raw("test.echo/1", |raw_data| Ok(raw_data.to_uppercase()));
-    let client = NetcomClient::start(&[endpoint], profile, custom);
+    let client = NetcomClient::start(&[endpoint], profile, vec![std::sync::Arc::new(custom)]);
 
     let next = || report_rx.recv_timeout(Duration::from_secs(5)).expect("dashboard saw nothing");
     match next() {
